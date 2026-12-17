@@ -8,9 +8,9 @@
 - [ ] Тег обычного релиза на GitHub `vX.Y.Z` — тот же номер.
 
 ## 2. Сборка (Windows x64, Git Bash + WinLibs GCC UCRT64)
-- [ ] `VIDEO=1 bash build.sh` → `build/astra-ds-video.exe` (при необходимости `OUT=build-video`).
+- [ ] `bash build.sh` → `build/astra-ds-video.exe` (единственная сборка форка; при необходимости `OUT=build-video`).
 - [ ] `--version` показывает новую версию; `--imgtest` — 0 FAIL; `--selftest` — 0 FAIL (в этой базе код возврата 57005 — норма).
-- [ ] Ветка `main` форка обновлена исходниками ровно этой сборки (без `main.c.bak_diag`, бэкапов, ключей и токенов).
+- [ ] Ветка `main` форка обновлена исходниками ровно этой сборки (только Video) (без `main.c.bak_diag`, бэкапов, ключей и токенов).
 
 ## 3. Подпись (ключи — вне репозитория, `$HOME/astra-ds-signing/`, в git не класть)
 - [ ] Один раз, если ещё нет: `bash tools/protect_keys.sh` (пароль задаёт владелец; запасной ключ — на отдельный носитель).
