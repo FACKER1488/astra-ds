@@ -10944,15 +10944,15 @@ static bool att_raster_partial(Ovl *o, int w, int h) {
         if (!anim && !o->ro) return false;        /* статика — только по настройке «картинки в чате» */
         if (!img_allowed(o->url) || img_hold()) return false;
     }
-    int fpw = 0, fph = 0, vpw = 0, vph = 0;
+    int fpw = 0, fph = 0, vpw = 0, vph_ = 0;
     giv_px_size(o->w, o->ph, &fpw, &fph);
-    giv_px_size(w, h, &vpw, &vph);
-    if (fpw < 1 || fph < 1 || vpw < 1 || vph < 1 || vpw != fpw || (i64)fpw * fph > PIC_PX) return false;
+    giv_px_size(w, h, &vpw, &vph_);
+    if (fpw < 1 || fph < 1 || vpw < 1 || vph_ < 1 || vpw != fpw || (i64)fpw * fph > PIC_PX) return false;
     int cw = 1, ch = 1;
     giv_px_size(1, 1, &cw, &ch);
     if (cw < 1 || ch < 1) return false;
     int cy = o->r0 * ch;
-    if (cy < 0 || cy + vph > fph) return false;
+    if (cy < 0 || cy + vph_ > fph) return false;
     int pi = pic_buf(o->url, fpw, fph, C_FEED);
     if (pi < 0) { Qr_slot++; return false; }
     int r;
@@ -10961,12 +10961,12 @@ static bool att_raster_partial(Ovl *o, int w, int h) {
     if (r == IMG_BG_NONE) { Qr_load++; return false; }
     picpool[pi].used = frame_no;                  /* полный буфер заявлен в этом кадре — не вытеснять */
     char tag[2100];
-    snprintf(tag, sizeof tag, "cp:%d:%d:%s", cy, vph, o->url);
-    int cpi = pic_buf(tag, vpw, vph, C_FEED);
+    snprintf(tag, sizeof tag, "cp:%d:%d:%s", cy, vph_, o->url);
+    int cpi = pic_buf(tag, vpw, vph_, C_FEED);
     if (cpi < 0) { Qr_slot++; return false; }
-    memcpy(picpool[cpi].buf, picpool[pi].buf + (size_t)cy * (size_t)fpw, (size_t)vpw * (size_t)vph * 4);
-    if (giv_pic(o->x, o->y, w, h, picpool[cpi].buf, vpw, vph) < 0) { Qr_giv++; return false; }
-    if (anim) anim_slot_note_partial(o->url, o->x, o->y, w, h, vpw, vph, pi, cpi, fpw, fph, cy);
+    memcpy(picpool[cpi].buf, picpool[pi].buf + (size_t)cy * (size_t)fpw, (size_t)vpw * (size_t)vph_ * 4);
+    if (giv_pic(o->x, o->y, w, h, picpool[cpi].buf, vpw, vph_) < 0) { Qr_giv++; return false; }
+    if (anim) anim_slot_note_partial(o->url, o->x, o->y, w, h, vpw, vph_, pi, cpi, fpw, fph, cy);
     Qr_ok++;
     return true;
 }

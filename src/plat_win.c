@@ -161,6 +161,8 @@ static void diag_crash_log(EXCEPTION_POINTERS *ep) {
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *e) {
 #ifdef ASTRA_DIAG
     diag_crash_log(e);
+#else
+    (void)e;
 #endif
     /* Сначала затираем токен и ключи, затем умираем сами — до того, как WER снимет дамп. */
     if (g_on_crash) g_on_crash();

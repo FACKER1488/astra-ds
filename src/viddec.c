@@ -156,7 +156,6 @@ struct VidDec {
     i64 pf_send, pf_recv, pf_xfer, pf_conv;
     int pf_n, pf_maxsend, pf_maxrecv, pf_maxxfer, pf_maxconv;
 };
-static void av_quiet(void *a, int l, const char *f, va_list v) { (void)a; (void)l; (void)f; (void)v; }
 /* Только ошибки libavcodec — в журнал окна: без них причина отказа GPU-декодера не видна
  * (av_log_set_level(AV_LOG_ERROR) не даёт разбирать причину по одному коду ошибки). */
 static void av_log_err(void *a, int l, const char *f, va_list v) {
