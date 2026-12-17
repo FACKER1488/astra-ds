@@ -140,13 +140,7 @@ static const char READY[] =
     "{\"id\":\"2700\",\"properties\":{\"name\":\"Курсы\",\"owner_id\":\"1006\"},\"roles\":[{\"id\":\"2700\",\"permissions\":\"3263553\"}],"
     "\"channels\":[{\"id\":\"3750\",\"type\":0,\"name\":\"лекции\",\"position\":0}]}],"
     /* папки — в protobuf, как у настоящего клиента (гоняет разбор user_settings_proto) */
-    /* Порядок guild_folders нарочно не совпадает с порядком guilds выше: папка без имени (2600, 2700), затем
-     * «Игры» (2100, 2500); «Уютного уголка» (2000) в guild_folders нет — он сверху, как новый.
-     * Дальше серверы, которые приходят после READY: одиночный 2200, папка из одного [2201] (оранжевая, без имени),
-     * «Тройка» [2202 2205 2203] (фиолетовая), «Четвёрка» [2204 2206 2207 2208] — на плитках свёрнутых папок видно
-     * 1, 2, 3 и 4 мини-значка. Полоса: 2000, [2600 2700], [Игры 2100 2500], 2200, [2201], [2202 2205 2203],
-     * [2204 2206 2207 2208] (проверяет selftest). */
-    "\"user_settings_proto\":\"GAVygwIKFgoQKAoAAAAAAACMCgAAAAAAABICCAIKKQoQNAgAAAAAAADECQAAAAAAABICCAEaCgoI0JjQs9GA0YsiBQjcyu4BCgoKCJgIAAAAAAAAChUKCJkIAAAAAAAAEgIIAyIFCKL8mQcKNQoYmggAAAAAAACdCAAAAAAAAJsIAAAAAAAAEgIIBBoOCgzQotGA0L7QudC60LAiBQi2s+0ECjoKIJwIAAAAAAAAnggAAAAAAACfCAAAAAAAAKAIAAAAAAAAEgIIBRoSChDQp9C10YLQstGR0YDQutCwEijQBwAAAAAAADQIAAAAAAAAxAkAAAAAAAAoCgAAAAAAAIwKAAAAAAAA\","
+    "\"user_settings_proto\":\"GAVybQopChA0CAAAAAAAAMQJAAAAAAAAEgIIARoKCgjQmNCz0YDRiyIFCNzK7gEKFgoQKAoAAAAAAACMCgAAAAAAABICCAISKNAHAAAAAAAANAgAAAAAAADECQAAAAAAACgKAAAAAAAAjAoAAAAAAAA=\","
     "\"merged_members\":[[{\"user_id\":\"1000\",\"roles\":[\"2004\"]},{\"user_id\":\"1004\",\"roles\":[\"2001\"]},"
     "{\"user_id\":\"1005\",\"roles\":[\"2003\"]},{\"user_id\":\"1006\",\"roles\":[\"2002\"]}],[{\"user_id\":\"1000\",\"roles\":[]}],"
     /* №128: в «Шахматном клубе» (2500) правила ещё не приняты — писать нельзя, есть «Принять правила» */
@@ -302,11 +296,19 @@ static const char *msgs_for(u64 ch) {
         "{\"id\":\"9098\",\"author\":{\"id\":\"1002\",\"username\":\"bob\",\"global_name\":\"Боб\"},\"content\":\"\",\"timestamp\":\"2026-11-08T12:01:00+00:00\","
         "\"attachments\":[{\"filename\":\"SPOILER_a.png\",\"url\":\"https://cdn.discordapp.com/attachments/1/9/SPOILER_a.png\"}]},"
         "{\"id\":\"9097\",\"webhook_id\":\"55\",\"author\":{\"id\":\"55\",\"username\":\"GitHub\"},\"content\":\"новый коммит\",\"timestamp\":\"2026-11-08T12:00:00+00:00\"}]";
-    case 3006: return "["   /* рисунки: картинки, одна под спойлером — проверка пропуска спойлера в просмотре */
+    case 3006: return "["   /* рисунки: картинки, одна под спойлером — проверка пропуска спойлера в просмотре; клип — плеер */
+        "{\"id\":\"9705\",\"author\":{\"id\":\"1002\",\"username\":\"bob\",\"global_name\":\"Боб\"},\"guild_id\":\"2000\",\"member\":{\"roles\":[\"2002\"]},\"content\":\"и клип на десерт\",\"timestamp\":\"2026-11-08T13:05:00+00:00\","
+        "\"attachments\":[{\"filename\":\"клип.mp4\",\"url\":\"https://cdn.discordapp.com/attachments/1/14/clip.mp4\"}]},"
+        "{\"id\":\"9703\",\"author\":{\"id\":\"1001\",\"username\":\"alice\",\"global_name\":\"Алиса\"},\"content\":\"\",\"timestamp\":\"2026-11-08T13:04:00+00:00\","
+        "\"sticker_items\":[{\"id\":\"1228092333061443654\",\"name\":\"CatJam\",\"format_type\":1}]},"
+        "{\"id\":\"9702\",\"author\":{\"id\":\"1002\",\"username\":\"bob\",\"global_name\":\"Боб\"},\"content\":\"два стикера сразу\",\"timestamp\":\"2026-11-08T13:03:30+00:00\","
+        "\"sticker_items\":[{\"id\":\"1499467683470780446\",\"name\":\"Party\",\"format_type\":1},{\"id\":\"1518424956448233483\",\"name\":\"Hmm\",\"format_type\":2}]},"
         "{\"id\":\"9700\",\"author\":{\"id\":\"1001\",\"username\":\"alice\",\"global_name\":\"Алиса\"},\"content\":\"ещё одна\",\"timestamp\":\"2026-11-08T13:02:00+00:00\","
         "\"attachments\":[{\"filename\":\"cat2.png\",\"url\":\"https://cdn.discordapp.com/attachments/1/12/cat2.png\"}]},"
         "{\"id\":\"9695\",\"author\":{\"id\":\"1002\",\"username\":\"bob\",\"global_name\":\"Боб\"},\"content\":\"осторожно, спойлер\",\"timestamp\":\"2026-11-08T13:01:00+00:00\","
         "\"attachments\":[{\"filename\":\"SPOILER_end.png\",\"url\":\"https://cdn.discordapp.com/attachments/1/11/SPOILER_end.png\"}]},"
+        "{\"id\":\"9692\",\"author\":{\"id\":\"1002\",\"username\":\"bob\",\"global_name\":\"Боб\"},\"content\":\"вот гифка\",\"timestamp\":\"2026-11-08T13:00:30+00:00\","
+        "\"attachments\":[{\"filename\":\"мультик.gif\",\"url\":\"https://cdn.discordapp.com/attachments/1/15/happy.gif\"}]},"
         "{\"id\":\"9690\",\"author\":{\"id\":\"1001\",\"username\":\"alice\",\"global_name\":\"Алиса\"},\"content\":\"\",\"timestamp\":\"2026-11-08T13:00:00+00:00\","
         "\"attachments\":[{\"filename\":\"meme2.jpg\",\"url\":\"https://cdn.discordapp.com/attachments/1/10/meme2.jpg\"}]}]";
     case 4002: return "["   /* запрос на переписку: превью/аватар — только после «Принять» (решает интерфейс) */
@@ -595,7 +597,9 @@ static void dm_member(Buf *b, const DemoMem *m) {
     buf_printf(b, "],\"nick\":null,\"presence\":{\"user\":{\"id\":\"%llu\"},\"status\":\"%s\",\"client_status\":{\"desktop\":\"%s\"},\"activities\":[",
                (unsigned long long)m->id, m->st, m->st);
     if (m->at == 4) buf_printf(b, "{\"type\":4,\"name\":\"Custom Status\",\"state\":\"%s\"}", m->act);
-    else if (m->at >= 0 && m->act) buf_printf(b, "{\"type\":%d,\"name\":\"%s\"}", m->at, m->act);
+    else if (m->at >= 0 && m->act)
+        buf_printf(b, "{\"type\":%d,\"name\":\"%s\",\"timestamps\":{\"start\":%lld}}", m->at, m->act,
+                   (long long)(wall_ms() - (i64)(60 + m->id % 170) * 60000));   /* играет от часа до ~4 ч */
     buf_puts(b, "]}}}");
 }
 void demo_memlist(u64 gid, const char *list_id, const int *chunk, int n) {

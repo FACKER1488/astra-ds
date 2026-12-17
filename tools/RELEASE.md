@@ -1,34 +1,28 @@
-# Выпуск релиза Astra DS — чек-лист
+# Выпуск релиза форка FACKER1488/astra-ds (Astra DS Video, Windows x64)
 
-Каждый пункт — при каждом релизе, вручную. Сеть во время работы клиента для этого не используется
-(номер сборки и версию браузера клиент сам не узнаёт и не скачивает).
+Каждый пункт — при каждом релизе, вручную. Сеть во время работы клиента для этого не используется.
 
-## 1. Отпечаток клиента (src/net.c)
-- [ ] `client_build_number` (сейчас **668923**) — текущий номер сборки веб-клиента Discord
-      (виден в настоящем браузере: DevTools → любой запрос к API → заголовок `X-Super-Properties`, base64).
-- [ ] Версия Chrome (сейчас **152**) — в строке User-Agent (`Chrome/152.0.0.0`) и в `browser_version`
-      (`152.0.0.0`): текущая стабильная версия Chrome. Обе строки менять вместе.
-- Версия Chrome должна совпадать с профилем impersonate в `src/login.c` (`chrome152`): менять вместе с библиотекой в `third_party/impcurl/`.
+## 1. Версия
+- [ ] `ASTRA_VERSION` в `src/mc.h` — строго больше прошлого релиза (обновление видит только строго большую версию, отката нет).
+- [ ] `ASTRA_VERSION_DISPLAY` для `ASTRA_VIDEO` показывает `X.Y.Z (Beta)`; в манифест и тег идёт строго `X.Y.Z`.
+- [ ] Тег обычного релиза на GitHub `vX.Y.Z` — тот же номер.
 
-## 2. Версия
-- [ ] `ASTRA_VERSION` в `src/mc.h` — строго больше прошлого релиза (иначе обновление его не увидит: отката нет).
-- [ ] Тег релиза на GitHub `vX.Y.Z` — тот же номер.
+## 2. Сборка (Windows x64, Git Bash + WinLibs GCC UCRT64)
+- [ ] `VIDEO=1 bash build.sh` → `build/astra-ds-video.exe` (при необходимости `OUT=build-video`).
+- [ ] `--version` показывает новую версию; `--imgtest` — 0 FAIL; `--selftest` — 0 FAIL (в этой базе код возврата 57005 — норма).
+- [ ] Ветка `main` форка обновлена исходниками ровно этой сборки (без `main.c.bak_diag`, бэкапов, ключей и токенов).
 
-## 3. Сборки (4 файла)
-- [ ] Windows: `bash build.sh` → `astra-ds.exe`; `VIDEO=1 OUT=build-video bash build.sh` → `astra-ds-video.exe`.
-- [ ] Linux: то же на Linux → `astra-ds`, `astra-ds-video`.
-- [ ] Каждая: `--selftest` — 0 FAIL; `--version` показывает новую версию (Video — «Astra DS Video … (демонстрация экрана и камера)»).
-- Обычная сборка не содержит кода видео (`src/streamtest.c` компилируется только при `VIDEO=1`).
-
-## 4. Подпись (ключи — вне репозитория, `E:/projects/astra-ds-signing/`, зашифрованы паролем)
+## 3. Подпись (ключи — вне репозитория, `$HOME/astra-ds-signing/`, в git не класть)
 - [ ] Один раз, если ещё нет: `bash tools/protect_keys.sh` (пароль задаёт владелец; запасной ключ — на отдельный носитель).
-- [ ] Для каждого из 4 файлов:
-      `bash tools/sign_release.sh ФАЙЛ ПРОДУКТ ПЛАТФОРМА X.Y.Z`
-      ПРОДУКТ: `astra-ds` | `astra-ds-video`; ПЛАТФОРМА: `win-x64` | `linux-x64`.
-      Скрипт спросит пароль ключа и создаст `manifest-ПРОДУКТ-ПЛАТФОРМА.json` и `.json.sig`.
-- [ ] Проверка встроенным ключом: `ST_UPD_MANIFEST=путь/manifest-….json astra-ds --selftest` — строка
-      «манифест из sign_release.sh проходит встроенным ключом» — ok (для Video — сборкой Video).
+- [ ] `bash tools/sign_release.sh ФАЙЛ astra-ds-video win-x64 X.Y.Z` (нужен терминал для пароля ключа; для незашифрованного ключа — `SIGN_PLAIN_OK=1`).
+      Скрипт создаст `manifest-astra-ds-video-win-x64.json` и `.json.sig` (Ed25519, 64 сырых байта на точные байты JSON).
+- [ ] Проверка встроенным ключом: `ST_UPD_MANIFEST=путь/manifest-astra-ds-video-win-x64.json astra-ds-video.exe --selftest` — строка «манифест из sign_release.sh проходит встроенным ключом» — ok.
+      Открытые ключи встроены в `UP_KEYS[2][32]` в `src/update.c`; приватные — только вне репозитория.
 
-## 5. Выкладка на GitHub (релиз `vX.Y.Z`, Flaim92/astra-ds)
-- [ ] 4 программы (имена — как в поле `file` манифестов), 4 манифеста, 4 подписи.
-- [ ] Описание релиза — коротко, по-русски (клиент показывает его в окне обновления, до 4096 байт).
+## 4. Выкладка на GitHub (FACKER1488/astra-ds)
+- [ ] Prerelease с тегом `updates` (target `main`, prerelease=true): вложения `astra-ds-video.exe`,
+      `manifest-astra-ds-video-win-x64.json`, `manifest-astra-ds-video-win-x64.json.sig`.
+      Клиент всегда качает обновление по `releases/download/updates/...`.
+- [ ] Обычный релиз `vX.Y.Z` (target `main`, latest): вложения `astra-ds-video.exe` и `SHA256SUMS.txt`.
+      Описание релиза — коротко, по-русски (клиент показывает его в окне обновления, до 4096 байт).
+- [ ] Проверить: `releases/latest` отдаёт `vX.Y.Z`; файлы из `updates` доступны; версия и sha256 exe совпадают с манифестом.

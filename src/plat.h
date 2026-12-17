@@ -56,6 +56,9 @@ typedef struct PlatThread PlatThread;
 PlatThread *thread_start(int (*fn)(void *), void *arg);
 void thread_join(PlatThread *t);
 void thread_audio_priority(void);
+/* Приоритет текущего потока: >0 — выше обычного (приём сетевых пакетов: метки прихода не должны
+ * запаздывать из-за планировщика), <0 — ниже (тяжёлое декодирование). */
+void thread_prio(int above);
 typedef struct PlatMutex PlatMutex;
 PlatMutex *mutex_new(void);
 void mutex_lock(PlatMutex *m);
@@ -82,6 +85,11 @@ bool keyring_save_old(const char *entry, const char *data, size_t n);         /*
 int keyring_load_raw(const char *entry, bool old, char *out, size_t cap);     /* самопроверка: чтение без миграции */
 const char *keyring_name(void);
 
+/* ---------- автозапуск с Windows ----------
+ * Windows: HKCU\Software\Microsoft\Windows\CurrentVersion\Run, значение «Astra DS» = путь exe с --autostarted.
+ * Другие системы: ничего (возвращается false, кроме on=false — «и так выключен»). */
+void plat_autostart_apply(bool on);
+
 /* ---------- дочерняя программа (Xray) ----------
  * Файл программы открывается так, чтобы проверенное содержимое нельзя было подменить до запуска:
  * Windows — с запретом записи и удаления, пока открыт; Linux — запуск через fexecve по тому же fd. */
@@ -101,10 +109,26 @@ long proc_rss_kb(PlatProc *p);                 /* резидентная пам�
 int tcp_free_port(void);                       /* свободный порт на 127.0.0.1, -1 ошибка */
 int tcp_local_ready(int port, int timeout_ms); /* 127.0.0.1:port принимает? 1 да, 0 нет, -1 ошибка */
 
+/* ---------- диалог выбора файла ----------
+ * Windows: системный диалог «Открыть» (comdlg32); path получает выбранный путь в UTF-8.
+ * Другие системы: false (путь вводят вручную). title и filter — UTF-8; filter — пары
+ * «описание\0шаблон\0», в конце двойной \0; filter_n — ДЛИНА фильтра в байтах (внутри есть
+ * NUL — strlen обрежет всё после первой пары). Модально: до ответа поток ui приостановлен. */
+bool plat_file_open(char *path, size_t n, const char *title, const char *filter, size_t filter_n);
+
+/* Папка «Загрузки» (сохранение вложений): Windows — известная папка FOLDERID_Downloads,
+ * прочие — XDG_DOWNLOAD_DIR или ~/Downloads. Путь без хвостового разделителя.
+ * false — определить не удалось. */
+bool plat_downloads_dir(char *out, size_t n);
+bool plat_file_exists(const char *path);        /* обычный файл существует (не каталог) */
+void plat_set_title(const char *utf8);          /* заголовок окна (окно): «Astra DS (N)»; терминал — нет */
+bool plat_write_file(const char *path, const char *data, size_t n);   /* utf8-путь, записать целиком (перезапись) */
+
 /* ---------- терминал ---------- */
 enum {
     K_NONE, K_CHAR, K_ENTER, K_TAB, K_BTAB, K_BS, K_DEL, K_UP, K_DOWN, K_LEFT, K_RIGHT,
-    K_HOME, K_END, K_PGUP, K_PGDN, K_ESC, K_INS, K_F1, K_F2, K_F3, K_F4, K_F5, K_F6, K_F7, K_F8,
+    K_HOME, K_END, K_PGUP, K_PGDN, K_ESC, K_INS, K_NUMLOCK, K_CAPS, K_SCROLL, K_PAUSE,
+    K_F1, K_F2, K_F3, K_F4, K_F5, K_F6, K_F7, K_F8,
     K_F9, K_F10, K_F11, K_F12, K_RESIZE,
     K_MOUSE                                     /* мышь: x, y — клетка (с 0), button — см. ниже */
 };

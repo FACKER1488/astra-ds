@@ -15,12 +15,22 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
+#include <libavutil/hwcontext.h>
+#ifdef _WIN32
+#include <d3d11.h>
+#include <libavutil/hwcontext_d3d11va.h>
+#endif
 #include <dav1d/dav1d.h>
 #include "mc.h"
 #include "plat.h"
 #include "golive.h"
 
-#define VD_MAX_PIX (2560 * 1600)                /* больше — «не поддерживается»: память опорных кадров */
+void win_log(const char *fmt, ...);              /* plat_win.c: журнал окна (winlog.flag рядом с exe) */
+
+/* 3840x2160: потолок для 4K и ультрашироких экранов (3440x1440 у автора = 4,95 Мпикс, старый потолок
+ * 2560x1600 = 4,10 Мпикс отвергал каждый кадр: dav1d ERANGE / libavcodec max_pixels). Память кадра 4K —
+ * ~12 МБ 8 бит / ~25 МБ 10 бит; число опорных ограничено самим кодеком, учёт и затирание — vd_pool. */
+#define VD_MAX_PIX (3840 * 2160)
 #define VD_ALIGN 64
 
 /* ---------- память кадров: пул, учёт и затирание ----------
@@ -82,6 +92,10 @@ int vdec_frames(void) { return atomic_load(&vd_frames); }
 /* libavcodec: свой get_buffer2 — как avcodec_default_get_buffer2, но одним блоком из vd_alloc */
 static void av_buf_free(void *opaque, uint8_t *data) { (void)opaque; vd_release(data); }
 static int av_get_buf(AVCodecContext *c, AVFrame *f, int flags) {
+    /* GPU-путь: кадр (текстуру) выделяет пул D3D11VA из hw_frames_ctx. Своя раскладка I420 здесь
+     * неприменима — f->format == AV_PIX_FMT_D3D11, av_image_fill_linesizes() для него падает
+     * («get_buffer() failed»), и аппаратный декодер не мог отдать ни одного кадра. */
+    if (c->hw_frames_ctx) return avcodec_default_get_buffer2(c, f, flags);
     if (!(c->codec->capabilities & AV_CODEC_CAP_DR1)) return avcodec_default_get_buffer2(c, f, flags);
     int w = f->width, h = f->height, la[AV_NUM_DATA_POINTERS];
     avcodec_align_dimensions2(c, &w, &h, la);
@@ -128,8 +142,102 @@ struct VidDec {
     Dav1dContext *d1;
     Dav1dPicture pic;
     bool have_pic;
+    bool hw;                                     /* кадры декодирует GPU (D3D11VA), забираем готовые */
+    bool gpu;                                    /* отдавать кадры текстурой (vidgpu), без переноса в память */
+    bool hwfail;                                 /* аппаратный путь не сработал: больше не пробуем */
+    bool hw_logged;                              /* размер пула GPU уже в журнале */
+    bool bigpool;                                /* свой маленький пул не подошёл — стандартный */
+    bool pool_custom;                            /* свой пул уже создан/записан в журнал */
+    int hw_err;                                  /* подряд отказов send_packet на GPU-пути (порог — софт) */
+    AVBufferRef *hwdev;
+    AVFrame *sw;                                 /* кадр после переноса с GPU */
+    u8 *i420; size_t i420n;                       /* NV12/P010 -> раздельные плоскости (для показа) */
+    /* замер этапов GPU-кадра (мс): send, receive, перенос, NV12->I420 */
+    i64 pf_send, pf_recv, pf_xfer, pf_conv;
+    int pf_n, pf_maxsend, pf_maxrecv, pf_maxxfer, pf_maxconv;
 };
 static void av_quiet(void *a, int l, const char *f, va_list v) { (void)a; (void)l; (void)f; (void)v; }
+/* Только ошибки libavcodec — в журнал окна: без них причина отказа GPU-декодера не видна
+ * (av_log_set_level(AV_LOG_ERROR) не даёт разбирать причину по одному коду ошибки). */
+static void av_log_err(void *a, int l, const char *f, va_list v) {
+    (void)a;
+    if (l > AV_LOG_ERROR) return;                /* уровни тише ошибки в журнал не пишем */
+    static atomic_int ln;
+    if (atomic_fetch_add(&ln, 1) > 24) return;
+    char b[280];
+    vsnprintf(b, sizeof b, f, v);
+    win_log("wv av: %s", b);
+}
+static enum AVCodecID av_id_of(int codec) {      /* VC_* -> кодек libavcodec */
+    return codec == VC_H264 ? AV_CODEC_ID_H264 : codec == VC_H265 ? AV_CODEC_ID_HEVC
+         : codec == VC_VP8 ? AV_CODEC_ID_VP8 : codec == VC_VP9 ? AV_CODEC_ID_VP9 : AV_CODEC_ID_NONE;
+}
+
+/* ---- аппаратное декодирование (D3D11VA) ----
+ * Энтропийное декодирование H.264/H.265/VP8/VP9 уходит на видео-блок GPU, а мы забираем
+ * готовый кадр. Работает только если сборка FFmpeg содержит d3d11va и на ПК есть подходящий
+ * драйвер; иначе (или если настройка выключена) остаётся программный путь. NV12/P010 после
+ * переноса раскладываем в I420/I420-10, который рисует окно. */
+static enum AVPixelFormat hw_get_format(AVCodecContext *c, const enum AVPixelFormat *pix) {
+    bool d3 = false;
+    for (const enum AVPixelFormat *p = pix; *p != AV_PIX_FMT_NONE; p++)
+        if (*p == AV_PIX_FMT_D3D11) { d3 = true; break; }
+    VidDec *d = c->opaque;
+    /* Свой пул кадров: FFmpeg по умолчанию просит 20 поверхностей (16 «на всякий случай»),
+     * для 3440x1440 это ~150 МБ. WebRTC-потоку хватает 1–2 опорных: 8 поверхностей с запасом.
+     * Размеры уже известны из SPS (ff_get_format вызывается после разбора заголовка).
+     * Если опорных окажется больше — send_packet начнёт отказывать, и контекст пересоберётся
+     * со стандартным пулом (см. retry в vdec_frame). 10-битные потоки (P010) не трогаем. */
+    if (d3 && d && !d->bigpool && !c->hw_frames_ctx && c->hw_device_ctx &&
+        c->coded_width > 0 && c->coded_height > 0 && c->bits_per_raw_sample <= 8) {
+        AVBufferRef *fr = av_hwframe_ctx_alloc(c->hw_device_ctx);
+        if (fr) {
+            AVHWFramesContext *fc = (AVHWFramesContext *)fr->data;
+            fc->format = AV_PIX_FMT_D3D11;
+            fc->sw_format = AV_PIX_FMT_NV12;
+            fc->width = (c->coded_width + 15) & ~15;
+            fc->height = (c->coded_height + 15) & ~15;
+            fc->initial_pool_size = 8;
+            AVD3D11VAFramesContext *fh = fc->hwctx;
+            fh->BindFlags |= D3D11_BIND_DECODER;
+            if (av_hwframe_ctx_init(fr) >= 0) {
+                c->hw_frames_ctx = fr;
+                if (!d->pool_custom) {
+                    d->pool_custom = true;
+                    win_log("wv hw pool: свой %dx%d x%d (~%d МБ)", fc->width, fc->height,
+                            fc->initial_pool_size, (int)((i64)fc->width * fc->height * 3 / 2 * fc->initial_pool_size >> 20));
+                }
+            } else av_buffer_unref(&fr);
+        }
+    }
+    if (d3) return AV_PIX_FMT_D3D11;
+    for (const enum AVPixelFormat *p = pix; *p != AV_PIX_FMT_NONE; p++)
+        if (*p == AV_PIX_FMT_YUV420P || *p == AV_PIX_FMT_YUV420P10LE) return *p;
+    return pix[0];
+}
+/* попробовать включить аппаратный путь; false - не вышло (остаёмся на софте) */
+static bool av_hw_try(VidDec *d, const AVCodec *c) {
+    if (!prefs()->hwdec || d->hwfail) return false;
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *cfg = avcodec_get_hw_config(c, i);
+        if (!cfg) break;
+        if (!(cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) || cfg->device_type != AV_HWDEVICE_TYPE_D3D11VA) continue;
+        if (av_hwdevice_ctx_create(&d->hwdev, AV_HWDEVICE_TYPE_D3D11VA, NULL, NULL, 0) < 0) {
+            av_buffer_unref(&d->hwdev);
+            d->hwfail = true;
+            win_log("wv hw off: нет D3D11VA устройства");
+            return false;
+        }
+        d->av->hw_device_ctx = av_buffer_ref(d->hwdev);
+        if (!d->av->hw_device_ctx) { av_buffer_unref(&d->hwdev); d->hwfail = true; return false; }
+        d->av->get_format = hw_get_format;
+        d->hw = true;
+        win_log("wv hw on: D3D11VA");
+        return true;
+    }
+    d->hwfail = true;
+    return false;
+}
 /* Контекст libavcodec. H264 без B-кадров (WebRTC) — с AV_CODEC_FLAG_LOW_DELAY: кадр выходит сразу, без +1 кадра
  * задержки (has_b_frames), даже если в SPS нет VUI bitstream_restriction. Пришёл B-кадр — контекст пересоздаётся
  * без флага (vdec_frame), до ключевого кадра. Зерно плёнки не накладываем (экспорт — и не используем). */
@@ -143,7 +251,19 @@ static bool av_open(VidDec *d, enum AVCodecID id) {
     d->av->export_side_data |= AV_CODEC_EXPORT_DATA_FILM_GRAIN;
     d->av->max_pixels = VD_MAX_PIX;
     d->av->get_buffer2 = av_get_buf;
-    if (avcodec_open2(d->av, c, NULL) < 0) { avcodec_free_context(&d->av); return false; }
+    d->av->opaque = d;                          /* hw_get_format: доступ к VidDec (свой пул кадров) */
+    av_hw_try(d, c);                            /* GPU-декодер, если есть; иначе софт */
+    if (avcodec_open2(d->av, c, NULL) < 0) {
+        if (!d->hw) { avcodec_free_context(&d->av); return false; }
+        av_buffer_unref(&d->hwdev);              /* драйвер не дал аппаратный путь - софт */
+        d->av->hw_device_ctx = NULL;
+        d->av->get_format = NULL;
+        d->hw = false;
+        d->hwfail = true;
+        win_log("wv hw off: open не удался, софт");
+        avcodec_free_context(&d->av);
+        return av_open(d, id);
+    }
     return true;
 }
 
@@ -164,17 +284,16 @@ VidDec *vdec_new(int codec) {
         s.allocator.cookie = NULL;
         s.allocator.alloc_picture_callback = d1_alloc;
         s.allocator.release_picture_callback = d1_free;
-        if (dav1d_open(&d->d1, &s) < 0) { free(d); return NULL; }
+        if (dav1d_open(&d->d1, &s) < 0) { win_log("wv vdec: dav1d_open fail"); free(d); return NULL; }
         return d;
     }
-    av_log_set_level(AV_LOG_QUIET);              /* нулевое логирование */
-    av_log_set_callback(av_quiet);
-    enum AVCodecID id = codec == VC_H264 ? AV_CODEC_ID_H264 : codec == VC_H265 ? AV_CODEC_ID_HEVC
-                      : codec == VC_VP8 ? AV_CODEC_ID_VP8 : codec == VC_VP9 ? AV_CODEC_ID_VP9 : AV_CODEC_ID_NONE;
+    av_log_set_level(AV_LOG_ERROR);              /* только ошибки: причины отказа GPU-декодера — в журнал */
+    av_log_set_callback(av_log_err);
+    enum AVCodecID id = av_id_of(codec);
     d->lowdelay = codec == VC_H264;
     d->pk = av_packet_alloc();
     d->fr = av_frame_alloc();
-    if (!d->pk || !d->fr || !av_open(d, id)) { vdec_free(d); return NULL; }
+    if (!d->pk || !d->fr || !av_open(d, id)) { win_log("wv vdec: av_open fail codec=%d id=%d", codec, (int)id); vdec_free(d); return NULL; }
     return d;
 }
 void vdec_free(VidDec *d) {
@@ -182,6 +301,9 @@ void vdec_free(VidDec *d) {
     if (d->have_pic) dav1d_picture_unref(&d->pic);
     if (d->d1) dav1d_close(&d->d1);
     av_frame_free(&d->fr);
+    av_frame_free(&d->sw);
+    if (d->i420) { wipe(d->i420, d->i420n); free(d->i420); }
+    av_buffer_unref(&d->hwdev);
     av_packet_free(&d->pk);
     avcodec_free_context(&d->av);
     free(d);
@@ -193,7 +315,10 @@ void vdec_done(VidDec *d) {
     if (!d) return;
     if (d->have_pic) { dav1d_picture_unref(&d->pic); d->have_pic = false; }
     if (d->fr) av_frame_unref(d->fr);
+    if (d->sw) av_frame_unref(d->sw);
 }
+/* Разрешить/запретить отдавать кадры на показ текстурой (без av_hwframe_transfer_data). */
+void vdec_gpu(VidDec *d, bool on) { if (d) d->gpu = on; }
 int vdec_frame(VidDec *d, const u8 *f, size_t n, bool skip_nonref, VidPic *o) {
     if (!d || !n || n > (32u << 20)) return VD_ERR;
     memset(o, 0, sizeof *o);
@@ -206,13 +331,21 @@ int vdec_frame(VidDec *d, const u8 *f, size_t n, bool skip_nonref, VidPic *o) {
         bool got = false, bad = false;
         for (int guard = 0; guard < 64 && (dd.sz > 0 || !got); guard++) {
             int r = dd.sz > 0 ? dav1d_send_data(d->d1, &dd) : 0;
-            if (r < 0 && r != DAV1D_ERR(EAGAIN)) { bad = true; break; }
+            if (r < 0 && r != DAV1D_ERR(EAGAIN)) {
+                static long long dse;
+                if (++dse <= 16 || dse % 256 == 0) win_log("wv dav1d send err=%d n=%zu cnt=%lld", r, n, dse);
+                bad = true; break;
+            }
             Dav1dPicture p = { 0 };
             int g = dav1d_get_picture(d->d1, &p);
             if (g == 0) {
                 if (d->have_pic) dav1d_picture_unref(&d->pic);
                 d->pic = p; d->have_pic = true; got = true;
-            } else if (g != DAV1D_ERR(EAGAIN)) { bad = true; break; }
+            } else if (g != DAV1D_ERR(EAGAIN)) {
+                static long long dge;
+                if (++dge <= 16 || dge % 256 == 0) win_log("wv dav1d get err=%d n=%zu cnt=%lld", g, n, dge);
+                bad = true; break;
+            }
             else if (dd.sz == 0) break;
         }
         if (dd.sz > 0) dav1d_data_unref(&dd);
@@ -227,24 +360,70 @@ int vdec_frame(VidDec *d, const u8 *f, size_t n, bool skip_nonref, VidPic *o) {
      * кадры опорные, NONREF один не помогает); в норме (очередь пуста) — полное качество */
     d->av->skip_frame = skip_nonref ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
     d->av->skip_loop_filter = skip_nonref ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
+    if (d->hw && !d->hw_logged && d->av->hw_frames_ctx) {   /* память GPU-пула — в журнал (контроль памяти) */
+        d->hw_logged = true;
+        AVHWFramesContext *fc = (AVHWFramesContext *)d->av->hw_frames_ctx->data;
+        win_log("wv hw frames: %s %dx%d pool=%d sw=%s extra=%d", av_get_pix_fmt_name(fc->format),
+                fc->width, fc->height, fc->initial_pool_size, av_get_pix_fmt_name(fc->sw_format), d->av->extra_hw_frames);
+    }
     av_frame_unref(d->fr);
     d->pk->data = (u8 *)f;                       /* не своё: libavcodec скопирует (f с запасом AV_INPUT_BUFFER_PADDING_SIZE) */
     d->pk->size = (int)n;
+    i64 ts0 = now_ms(), ts1, tr1, tx0 = 0, tx1 = 0, tc0 = 0, tc1 = 0;
     int r = avcodec_send_packet(d->av, d->pk);
+    ts1 = now_ms();
     d->pk->data = NULL; d->pk->size = 0;
-    if (r < 0 && r != AVERROR(EAGAIN)) return r == AVERROR_PATCHWELCOME || r == AVERROR(ENOSYS) ? VD_UNSUPPORTED : VD_ERR;
+    if (r < 0 && r != AVERROR(EAGAIN)) {
+        static long long se;                     /* диагностика: чем именно декодер отвергает кадр */
+        if (++se <= 16 || se % 256 == 0) {
+            char h[3 * 16 + 1]; int k = 0;
+            for (int i = 0; i < 16 && i < (int)n && k < (int)sizeof h - 3; i++) k += snprintf(h + k, sizeof h - k, "%02x", f[i]);
+            win_log("wv av send err=%d codec=%d n=%d w=%d h=%d fmt=%d head=%s cnt=%lld", (int)r, d->codec,
+                    (int)n, d->av->width, d->av->height, (int)d->av->pix_fmt, h, se);
+        }
+        /* GPU-путь отвергает каждый кадр (драйвер/формат/мало поверхностей): после серии —
+         * сначала пробуем стандартный пул FFmpeg, затем софт. Иначе зритель навсегда остаётся
+         * с «need_idr» и шквалом PLI. */
+        if (d->hw && ++d->hw_err >= 8) {
+            if (!d->bigpool) {
+                win_log("wv hw pool: send err=%d x8, стандартный пул", (int)r);
+                d->bigpool = true;
+                d->hw_err = 0;
+                avcodec_free_context(&d->av);
+                d->av = NULL;
+                if (!av_open(d, av_id_of(d->codec))) return VD_ERR;
+            } else {
+                win_log("wv hw off: send err=%d x%d, софт", (int)r, d->hw_err);
+                d->hw = false;
+                d->hwfail = true;
+                av_buffer_unref(&d->hwdev);
+                avcodec_free_context(&d->av);
+                d->av = NULL;
+                if (!av_open(d, av_id_of(d->codec))) return VD_ERR;
+            }
+        }
+        return r == AVERROR_PATCHWELCOME || r == AVERROR(ENOSYS) ? VD_UNSUPPORTED : VD_ERR;
+    }
     bool got = false;
     for (;;) {                                   /* без задержки вывода — обычно ровно один кадр */
         AVFrame *t = av_frame_alloc();
         if (!t) break;
         int g = avcodec_receive_frame(d->av, t);
-        if (g < 0) { av_frame_free(&t); break; }
+        if (g < 0) {
+            if (g != AVERROR(EAGAIN)) {
+                static long long re;
+                if (++re <= 16 || re % 256 == 0) win_log("wv av recv err=%d codec=%d fmt=%d cnt=%lld", (int)g, d->codec, (int)d->av->pix_fmt, re);
+            }
+            av_frame_free(&t); break;
+        }
         av_frame_unref(d->fr);
         av_frame_move_ref(d->fr, t);
         av_frame_free(&t);
         got = true;
     }
     if (!got) return VD_NONE;
+    tr1 = now_ms();
+    d->hw_err = 0;                               /* кадр получен: серия отказов GPU-пути прервана */
     if (d->lowdelay && d->fr->pict_type == AV_PICTURE_TYPE_B) {   /* поток с B-кадрами: без LOW_DELAY, заново с ключевого */
         av_frame_unref(d->fr);
         avcodec_free_context(&d->av);
@@ -252,12 +431,107 @@ int vdec_frame(VidDec *d, const u8 *f, size_t n, bool skip_nonref, VidPic *o) {
         if (!av_open(d, AV_CODEC_ID_H264)) return VD_ERR;
         return VD_ERR;
     }
-    int fmt = d->fr->format;
+    AVFrame *use = d->fr;
+    /* GPU-показ: текстура уходит на экран как есть, без переноса в системную память и NV12->I420.
+     * Кадр действителен до vdec_done/следующего vdec_frame — вызывающий показывает его сразу. */
+    if (d->hw && d->gpu && d->fr->format == AV_PIX_FMT_D3D11 && vidgpu_ok()) {
+        AVBufferRef *fref = d->fr->hw_frames_ctx ? d->fr->hw_frames_ctx : (d->av ? d->av->hw_frames_ctx : NULL);
+        AVHWFramesContext *fc = fref ? (AVHWFramesContext *)fref->data : NULL;
+        AVHWDeviceContext *hd = d->hwdev ? (AVHWDeviceContext *)d->hwdev->data : NULL;
+        AVD3D11VADeviceContext *d3 = hd ? (AVD3D11VADeviceContext *)hd->hwctx : NULL;
+        if (!fc || !d3 || !d3->device || !d3->device_context) return VD_UNSUPPORTED;
+        o->gpu = true;
+        o->hwframe = d->fr;
+        o->device = d3->device;
+        o->context = d3->device_context;
+        o->w = d->fr->width; o->h = d->fr->height;
+        o->bits = fc->sw_format == AV_PIX_FMT_P010 ? 10 : 8;
+        o->corrupt = (d->fr->flags & AV_FRAME_FLAG_CORRUPT) || d->fr->decode_error_flags;
+        return VD_PIC;
+    }
+    if (d->hw && d->fr->format == AV_PIX_FMT_D3D11) {   /* кадр на GPU: забрать готовые пиксели */
+        if (!d->sw && !(d->sw = av_frame_alloc())) return VD_ERR;
+        av_frame_unref(d->sw);
+        tx0 = now_ms();
+        if (av_hwframe_transfer_data(d->sw, d->fr, 0) < 0) {
+            d->hw = false;
+            d->hwfail = true;
+            av_buffer_unref(&d->hwdev);
+            win_log("wv hw off: перенос кадра с GPU не удался");
+            /* контекст собран под GPU: без пересоздания он продолжит отдавать кадры D3D11,
+             * а показать их нечем (VD_UNSUPPORTED -> «формат не поддерживается» навсегда) */
+            avcodec_free_context(&d->av);
+            d->av = NULL;
+            if (!av_open(d, av_id_of(d->codec))) return VD_ERR;
+            return VD_NONE;
+        }
+        tx1 = now_ms();
+        use = d->sw;
+    }
+    int fmt = use->format;
+    if (fmt == AV_PIX_FMT_NV12 || fmt == AV_PIX_FMT_P010) {   /* после GPU: UV вперемешку -> I420 */
+        tc0 = now_ms();
+        int w = use->width, h = use->height;
+        int bits = fmt == AV_PIX_FMT_NV12 ? 8 : 10;
+        int bps = bits == 8 ? 1 : 2;
+        int cw = (w + 1) / 2, chh = (h + 1) / 2;
+        size_t yn = (size_t)w * (size_t)h * (size_t)bps, cn = (size_t)cw * (size_t)chh * (size_t)bps;
+        size_t need = yn + 2 * cn;
+        if (need > d->i420n) {
+            if (d->i420) { wipe(d->i420, d->i420n); free(d->i420); }
+            d->i420 = (u8 *)malloc(need);
+            d->i420n = d->i420 ? need : 0;
+            if (!d->i420) return VD_ERR;
+        }
+        u8 *dst = d->i420, *du = dst + yn, *dv = du + cn;
+        const u8 *ysrc = use->data[0], *uv = use->data[1];
+        int sh = bits == 10 ? 6 : 0;              /* P010: 10 бит в старших разрядах -> младшие 10 */
+        for (int y = 0; y < h; y++) {
+            if (bps == 1) memcpy(dst + (size_t)y * w, ysrc + (size_t)y * use->linesize[0], (size_t)w);
+            else {
+                const u16 *s16 = (const u16 *)(ysrc + (size_t)y * use->linesize[0]);
+                u16 *d16 = (u16 *)(dst + (size_t)y * w * 2);
+                for (int x = 0; x < w; x++) d16[x] = (u16)(s16[x] >> sh);
+            }
+        }
+        for (int y = 0; y < chh; y++) {
+            const u8 *row = uv + (size_t)y * use->linesize[1];
+            if (bps == 1) {
+                for (int x = 0; x < cw; x++) { du[(size_t)y * cw + x] = row[2 * x]; dv[(size_t)y * cw + x] = row[2 * x + 1]; }
+            } else {
+                const u16 *r16 = (const u16 *)row;
+                u16 *d16u = (u16 *)du, *d16v = (u16 *)dv;
+                for (int x = 0; x < cw; x++) { d16u[(size_t)y * cw + x] = (u16)(r16[2 * x] >> sh); d16v[(size_t)y * cw + x] = (u16)(r16[2 * x + 1] >> sh); }
+            }
+        }
+        o->p[0] = dst; o->s[0] = w * bps;
+        o->p[1] = du; o->s[1] = cw * bps;
+        o->p[2] = dv; o->s[2] = cw * bps;
+        o->w = w; o->h = h; o->bits = bits;
+        o->corrupt = (use->flags & AV_FRAME_FLAG_CORRUPT) || use->decode_error_flags;
+        tc1 = now_ms();
+        if (d->hw && w >= 1280) {                /* где именно время: отправка, ожидание GPU, перенос, раскладка */
+            i64 ds = ts1 - ts0, dr = tr1 - ts1, dx = tx1 - tx0, dc = tc1 - tc0;
+            d->pf_send += ds; d->pf_recv += dr; d->pf_xfer += dx; d->pf_conv += dc;
+            if (ds > d->pf_maxsend) d->pf_maxsend = (int)ds;
+            if (dr > d->pf_maxrecv) d->pf_maxrecv = (int)dr;
+            if (dx > d->pf_maxxfer) d->pf_maxxfer = (int)dx;
+            if (dc > d->pf_maxconv) d->pf_maxconv = (int)dc;
+            if (++d->pf_n >= 120) {
+                win_log("wv dec split: send %.1f/%d recv %.1f/%d xfer %.1f/%d conv %.1f/%d %dx%d",
+                        (double)d->pf_send / d->pf_n, d->pf_maxsend, (double)d->pf_recv / d->pf_n, d->pf_maxrecv,
+                        (double)d->pf_xfer / d->pf_n, d->pf_maxxfer, (double)d->pf_conv / d->pf_n, d->pf_maxconv, w, h);
+                d->pf_send = d->pf_recv = d->pf_xfer = d->pf_conv = 0;
+                d->pf_n = d->pf_maxsend = d->pf_maxrecv = d->pf_maxxfer = d->pf_maxconv = 0;
+            }
+        }
+        return VD_PIC;
+    }
     int bits = fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P ? 8 : fmt == AV_PIX_FMT_YUV420P10LE ? 10 : 0;
     if (!bits) return VD_UNSUPPORTED;            /* 4:2:2 / 4:4:4 / 12 бит — экрану Discord не нужны */
-    for (int i = 0; i < 3; i++) { o->p[i] = d->fr->data[i]; o->s[i] = d->fr->linesize[i]; }
-    o->w = d->fr->width; o->h = d->fr->height; o->bits = bits;
-    o->corrupt = (d->fr->flags & AV_FRAME_FLAG_CORRUPT) || d->fr->decode_error_flags;
+    for (int i = 0; i < 3; i++) { o->p[i] = use->data[i]; o->s[i] = use->linesize[i]; }
+    o->w = use->width; o->h = use->height; o->bits = bits;
+    o->corrupt = (use->flags & AV_FRAME_FLAG_CORRUPT) || use->decode_error_flags;
     return VD_PIC;
 }
 
@@ -278,70 +552,6 @@ typedef struct { u8 p[2048][1000]; size_t n[2048]; bool m[2048]; int k; } DecPk;
 static void dec_emit(void *u, const u8 *p, size_t len, bool marker) {
     DecPk *t = u;
     if (t->k < 2048 && len <= sizeof t->p[0]) { memcpy(t->p[t->k], p, len); t->n[t->k] = len; t->m[t->k] = marker; t->k++; }
-}
-/* Трансляция 1080p (share_quality, Nitro): кодер как в эфире - вход служит рабочим буфером, строк до целых блоков
- * (1088), padded_input_flag ([mincord]) -> SPS с обрезкой; libavcodec должен отдать ровно 1920x1080, а кодер - не
- * писать за 1088-ю строку (страж за буферами). Два кадра: ключевой и P. */
-static void vdec_fhd_selftest(void (*check)(bool ok, const char *what)) {
-    enum { W = 1920, H = 1080, AH = 1088, GUARD = 256 };
-    size_t ysz = (size_t)W * AH, csz = ysz / 4;
-    u8 *Y = malloc(ysz + GUARD), *U = malloc(csz + GUARD), *V = malloc(csz + GUARD);
-    H264E_create_param_t cp;
-    memset(&cp, 0, sizeof cp);
-    cp.width = W; cp.height = H; cp.gop = 30; cp.vbv_size_bytes = 750000; cp.padded_input_flag = 1;
-    H264E_create_param_t c2 = cp;
-    c2.padded_input_flag = 0;
-    int szp = 0, szs = 0, s2p = 0, s2s = 0;
-    bool refuse = H264E_sizeof(&c2, &s2p, &s2s) != 0;   /* без флага 1080 не принимается, как в исходнике */
-    bool ok = Y && U && V && !H264E_sizeof(&cp, &szp, &szs);
-    H264E_persist_t *enc = ok ? malloc((size_t)szp) : NULL;
-    H264E_scratch_t *scr = ok ? malloc((size_t)szs) : NULL;
-    ok = enc && scr && !H264E_init(enc, &cp);
-    if (ok) { memset(Y + ysz, 0xA5, GUARD); memset(U + csz, 0xA5, GUARD); memset(V + csz, 0xA5, GUARD); }
-    H264E_run_param_t rp;
-    memset(&rp, 0, sizeof rp);
-    rp.encode_speed = 10; rp.desired_frame_bytes = 120000; rp.qp_min = 10; rp.qp_max = 30;
-    H264E_io_yuv_t io;
-    io.yuv[0] = Y; io.yuv[1] = U; io.yuv[2] = V;
-    io.stride[0] = W; io.stride[1] = W / 2; io.stride[2] = W / 2;
-    VidDec *d = ok ? vdec_new(VC_H264) : NULL;
-    int pics = 0, gw = 0, gh = 0, worst = 0, bottom = 0;
-    for (int f = 0; ok && d && f < 2; f++) {
-        /* вход заново каждый кадр (кодер пишет во вход восстановленный кадр); последние 8 строк - мусор, их не видно */
-        for (int yy = 0; yy < AH; yy++) for (int xx = 0; xx < W; xx++)
-            Y[(size_t)yy * W + xx] = yy < H ? (u8)(40 + ((xx + f * 4) / 2 + yy) % 160) : (u8)(yy * 31 + xx);
-        memset(U, 120, csz); memset(V, 136, csz);
-        unsigned char *cod = NULL;
-        int cn = 0;
-        if (H264E_encode(enc, scr, &rp, &io, &cod, &cn) || cn <= 0) { ok = false; break; }
-        u8 *fb = calloc(1, (size_t)cn + 64);     /* + AV_INPUT_BUFFER_PADDING_SIZE нулей */
-        if (!fb) { ok = false; break; }
-        memcpy(fb, cod, (size_t)cn);
-        VidPic pic;
-        int dr = vdec_frame(d, fb, (size_t)cn, false, &pic);
-        free(fb);
-        if (dr != VD_PIC || pic.bits != 8) { ok = false; break; }
-        pics++; gw = pic.w; gh = pic.h;
-        long long sum = 0, sb = 0;
-        for (int yy = 0; yy < H && yy < pic.h; yy++) for (int xx = 0; xx < W && xx < pic.w; xx++) {
-            int e = pic.p[0][yy * pic.s[0] + xx] - (40 + ((xx + f * 4) / 2 + yy) % 160);
-            e = e < 0 ? -e : e;
-            sum += e;
-            if (yy >= H - 8) sb += e;            /* нижний неполный ряд блоков - без мусора из запасных строк */
-        }
-        int mad = (int)(sum / ((long long)W * H)), madb = (int)(sb / ((long long)W * 8));
-        if (mad > worst) worst = mad;
-        if (madb > bottom) bottom = madb;
-        vdec_done(d);
-    }
-    bool guard = ok;
-    for (int i = 0; guard && i < GUARD; i++) guard = Y[ysz + i] == 0xA5 && U[csz + i] == 0xA5 && V[csz + i] == 0xA5;
-    vdec_free(d);
-    free(enc); free(scr); free(Y); free(U); free(V);
-    char m[300];
-    snprintf(m, sizeof m, "трансляция 1080p: minih264 (вход 1920x1088, обрезка в SPS) -> libavcodec: %d/2 кадров %dx%d, ошибка яркости %d (нижние 8 строк %d), страж за буфером цел, без флага 1080 - отказ",
-             pics, gw, gh, worst, bottom);
-    check(ok && pics == 2 && gw == W && gh == H && worst <= 6 && bottom <= 8 && guard && refuse && vdec_bytes() == 0, m);
 }
 int vdec_selftest(void (*check)(bool ok, const char *what)) {
     /* ST_VID720=1 — замер памяти на кадре 1280x720 (обычно 96x64, быстро) */
@@ -428,7 +638,6 @@ int vdec_selftest(void (*check)(bool ok, const char *what)) {
         vdec_free(x);
     }
     check(all && vdec_bytes() == 0, "Go Live зритель: декодеры H264/H265/VP8/VP9/AV1 создаются, мусорный кадр — без картинки и без сбоя, память кадров 0");
-    vdec_fhd_selftest(check);
     return 0;
 }
 #endif

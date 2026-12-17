@@ -1,8 +1,9 @@
 /* Паник-кей: тройное нажатие выбранной клавиши за 1,5 с (без других клавиш между нажатиями).
- * Срабатывание: затереть токен в памяти, остановить голос, очистить экран и буфер прокрутки,
- * погасить Xray и затереть ссылку VLESS, удалить токен и ссылку из хранилища, выйти немедленно
- * (_exit / TerminateProcess — без обработчиков выхода и без ожидания потоков).
- * Аккаунт Discord не трогается.
+ * Срабатывание (video): окно исчезает из захвата экрана — WDA_EXCLUDEFROMCAPTURE, та же настройка,
+ * что «Скрывать окно от снимков экрана и трансляций». Зрители демок и снимков окно не видят, на своём
+ * мониторе оно остаётся. Токены, голос, туннель и клиент не трогаются; вернуть окно — снять настройку.
+ * panic_now() (затереть токен и ссылку VLESS, очистить экран, выйти) остаётся для флага --panic
+ * и для сборки без видео.
  *
  * Имена клавиш: F1..F12, Ctrl+A..Ctrl+Z, Esc, Tab, Enter, одиночный символ (например "`" или "ё").
  * Занятые клиентом клавиши разрешены: одиночное нажатие работает как обычно, паника — только при
@@ -84,6 +85,27 @@ bool panic_init(const char *name) {
 
 const char *panic_key_name(void) { return pname; }
 
+/* Назначение паник-клавиши из «Горячих клавиш»: Key -> имя для panic_init.
+ * Поддерживается то же, что разбирает panic_init: F1..F12, Ctrl+буква, Esc/Tab/Enter,
+ * одиночный печатный символ. Мышь, Alt/Shift и прочее — отказ. */
+bool panic_set_combo(const Key *k) {
+    char nm[32];
+    if (!k || k->code == K_NONE) { armed = false; pname[0] = 0; presses = 0; memset(&pk, 0, sizeof pk); return true; }
+    if (k->code >= K_F1 && k->code <= K_F12) snprintf(nm, sizeof nm, "F%d", 1 + k->code - K_F1);
+    else if (k->code == K_ESC) snprintf(nm, sizeof nm, "Esc");
+    else if (k->code == K_TAB) snprintf(nm, sizeof nm, "Tab");
+    else if (k->code == K_ENTER) snprintf(nm, sizeof nm, "Enter");
+    else if (k->code == K_CHAR && k->ctrl && !k->alt && !k->shift &&
+             ((k->ch >= 'a' && k->ch <= 'z') || (k->ch >= 'A' && k->ch <= 'Z'))) {
+        snprintf(nm, sizeof nm, "Ctrl+%c", (char)((k->ch >= 'a' && k->ch <= 'z' ? k->ch : k->ch + 32) - 32));
+    } else if (k->code == K_CHAR && !k->ctrl && !k->alt && !k->shift && k->ch > 0x20 && k->ch != 0x7F) {
+        int n = utf8_enc(k->ch, nm);
+        if (n < 1 || n > 8) return false;
+        nm[n] = 0;
+    } else return false;
+    return panic_init(nm);
+}
+
 static bool matches(const Key *k) {
     if (k->code != pk.code) return false;
     if (pk.code == K_CHAR) {
@@ -93,13 +115,29 @@ static bool matches(const Key *k) {
     return !k->ctrl && !k->alt;
 }
 
-bool panic_key(const Key *k) {
-    if (!armed || !k || k->code == K_NONE || k->code == K_RESIZE) return false;
-    if (!matches(k)) { presses = 0; return false; }   /* другая клавиша между нажатиями — сначала */
+/* Срабатывание паник-кея: спрятать окно из захвата экрана. */
+static void panic_act(void) {
+    if (dry) { dry_hits++; return; }
+#ifdef ASTRA_VIDEO
+    app_hide_capture_set(true);                  /* та же настройка, что пункт в «Настройках» */
+    bool ok = term_capture_exclude(true);
+    share_self_excluded(ok);                     /* свои окна больше не считаются перекрытием */
+    ui_notice("%s", ok ? ui_tr("окно скрыто от снимков экрана и трансляций")
+                       : ui_tr("скрыть окно не вышло: система не поддерживает"));
+#else
+    panic_now();                                 /* вне video-сборки прятать нечего: прежнее поведение */
+#endif
+}
+
+/* 0 — не паник-клавиша (серия сбрасывается); 1 — нажатие засчитано, обычное действие придержать
+ * до исхода серии; 2 — паника сработала: это нажатие и придержанные до него выбросить. */
+int panic_key(const Key *k) {
+    if (!armed || !k || k->code == K_NONE || k->code == K_RESIZE) return 0;
+    if (!matches(k)) { presses = 0; return 0; }   /* другая клавиша между нажатиями — сначала */
     i64 now = now_ms();
-    if (!presses || now - first_at > PANIC_WINDOW_MS) { presses = 1; first_at = now; return true; }
-    if (++presses >= 3) { presses = 0; panic_now(); }
-    return true;
+    if (!presses || now - first_at > PANIC_WINDOW_MS) { presses = 1; first_at = now; return 1; }
+    if (++presses >= 3) { presses = 0; panic_act(); return 2; }
+    return 1;
 }
 
 /* ---------- очистка терминала ---------- */
@@ -164,6 +202,8 @@ void panic_now(void) {
     voice_settings_forget();                    /* настройки голоса: не дописать заново при выходе */
     keyring_delete("update-checked");           /* дата проверки обновлений (АО-5) */
     keyring_delete("upd_told");                 /* разовое уведомление об автопроверке */
+    prefs_wipe();                               /* настройки программы и горячие клавиши: запись «app»;
+                                                 * автозапуск Windows — снять тоже (машина без следов) */
 #ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), 0);
     ExitProcess(0);
@@ -181,6 +221,15 @@ int panic_selftest(void (*check)(bool ok, const char *what)) {
                  panic_init("`") && panic_init("\xD1\x91") && pk.ch == 0x451 &&
                  !panic_init("F13") && !panic_init("F0") && !panic_init("Ctrl+1") && !panic_init("ab") && !panic_init(" ") && !panic_init("");
     check(names, "паник-кей: имена клавиш (F1..F12, Ctrl+буква, Esc, Tab, Enter, символ)");
+    {   /* назначение из окна «Горячие клавиши»: Key -> имя (и снятие) */
+        Key f5 = { .code = K_F5 }, esc = { .code = K_ESC }, tab = { .code = K_TAB }, ent = { .code = K_ENTER };
+        Key yo = { .code = K_CHAR, .ch = 0x451 }, sh = { .code = K_CHAR, .ch = 'a', .shift = true }, none = { .code = K_NONE };
+        bool combos = panic_set_combo(&f5) && !strcmp(pname, "F5") && panic_set_combo(&esc) && !strcmp(pname, "Esc") &&
+                      panic_set_combo(&tab) && !strcmp(pname, "Tab") && panic_set_combo(&ent) && !strcmp(pname, "Enter") &&
+                      panic_set_combo(&yo) && !strcmp(pname, "\xD1\x91") && !panic_set_combo(&sh) &&
+                      panic_set_combo(&none) && !pname[0] && !armed;
+        check(combos, "паник-кей: назначение из «Горячих клавиш» (F-клавиши, Esc/Tab/Enter, символ; снятие)");
+    }
     dry = true;
     dry_hits = 0;
     panic_init("F12");

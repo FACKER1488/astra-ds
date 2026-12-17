@@ -7,11 +7,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gui.h"
+void win_log(const char *fmt, ...);              /* plat_win.c: журнал окна */
+#if defined(ASTRA_VIDEO) || defined(ASTRA_RASTER)
+#include "plat.h"                               /* мьютексы растр-картинок (просмотр/аватар крупно) */
+#endif
 #ifdef ASTRA_VIDEO
 #include <stdatomic.h>
-#include "plat.h"
 #include "golive.h"
 #include "cam.h"
+#include "../third_party/stb_image_resize2.h"
+void win_log(const char *fmt, ...);             /* plat_win.c: журнал окна (winlog.flag рядом с exe) */
+#endif
+#if !defined(ASTRA_VIDEO) && defined(ASTRA_RASTER)
+static void giv_frame_begin(void);              /* кадр вывода: растр-картинки без видео-сборки */
+static void giv_commit(void);
 #endif
 
 Grid G;
@@ -72,14 +81,36 @@ void grid_resize(int cols, int rows) {
     for (size_t i = 0; i < n; i++) ch[i] = ' ';
     if (G.ch) {
         /* построчный вход держит низ экрана: при уменьшении высоты срезаются верхние строки */
-        int sy = !G.ui && G.rows > rows ? G.rows - rows : 0;
-        int cw = cols < G.cols ? cols : G.cols;
-        for (int y = 0; y < rows && y + sy < G.rows; y++) {
-            size_t d = (size_t)y * cols, s = (size_t)(y + sy) * G.cols;
+        int oc = G.cols, orows = G.rows;
+        int sy = !G.ui && orows > rows ? orows - rows : 0;
+        int cw = cols < oc ? cols : oc;
+        for (int y = 0; y < rows && y + sy < orows; y++) {
+            size_t d = (size_t)y * cols, s = (size_t)(y + sy) * oc;
             memcpy(ch + d, G.ch + s, (size_t)cw * sizeof *ch);
             memcpy(at + d, G.at + s, (size_t)cw);
             memcpy(fg + d, G.fg + s, (size_t)cw);
             memcpy(bg + d, G.bg + s, (size_t)cw);
+        }
+        if (G.ui) {
+            /* Новые клетки при протяжке — копия края старой сетки, а не bg=0 (тема #313338):
+             * иначе до ближайшего кадра интерфейса по краю вспыхивала серая полоса. */
+            int copy_rows = rows < orows ? rows : orows;
+            for (int y = 0; y < copy_rows; y++) {
+                size_t d = (size_t)y * cols, s = (size_t)y * oc + (size_t)(oc - 1);
+                for (int x = oc; x < cols; x++) {
+                    ch[d + x] = G.ch[s]; at[d + x] = G.at[s]; fg[d + x] = G.fg[s]; bg[d + x] = G.bg[s];
+                }
+            }
+            if (rows > orows) {
+                size_t s = (size_t)(orows - 1) * cols;
+                for (int y = orows; y < rows; y++) {
+                    size_t d = (size_t)y * cols;
+                    memcpy(ch + d, ch + s, (size_t)cols * sizeof *ch);
+                    memcpy(at + d, at + s, (size_t)cols);
+                    memcpy(fg + d, fg + s, (size_t)cols);
+                    memcpy(bg + d, bg + s, (size_t)cols);
+                }
+            }
         }
         G.cy -= sy;
         free(G.ch); free(G.at); free(G.fg); free(G.bg); free(G.dirty);
@@ -94,13 +125,17 @@ void grid_resize(int cols, int rows) {
 
 /* ---------- слои мелкой сетки (картинки), формат — в gui.h ---------- */
 static u64 lay_tick;
-static size_t lay_bytes(const Layer *l) { return (size_t)(l->k * l->w) * (size_t)(l->k * l->h) * 7; }
+static size_t lay_bytes(const Layer *l) {
+    size_t n = (size_t)(l->k * l->w) * (size_t)(l->k * l->h);
+    return n * 7 + (l->px ? n * 4 : 0);
+}
 static void lay_mark(const Layer *l) {
     for (int y = l->y; y < l->y + l->h && y < G.rows; y++) if (G.dirty) G.dirty[y] = 1;
 }
 static void lay_drop(int i) {
     lay_mark(&G.lay[i]);
     free(G.lay[i].c);
+    free(G.lay[i].px);
     memmove(&G.lay[i], &G.lay[i + 1], (size_t)(G.nlay - i - 1) * sizeof *G.lay);
     G.nlay--;
 }
@@ -130,7 +165,33 @@ static void lay_commit(int x, int y, int w, int h, int k, u8 *c, u32 hash) {
     }
     for (int i = G.nlay - 1; i >= 0; i--)
         if ((G.lay[i].x == x && G.lay[i].y == y && G.lay[i].w == w) || lay_overlap(&G.lay[i], x, y, w, h)) lay_drop(i);
-    Layer nl = { x, y, w, h, k, hash, false, ++lay_tick, c };
+    Layer nl = { x, y, w, h, k, hash, false, ++lay_tick, c, NULL };
+    /* все клетки сплошные (цвет без символа) — соберём битмап: окно нарисует его одним blit'ом,
+     * иначе на каждую подклетку приходился отдельный текстовый вызов GDI (гифки жгли процесс) */
+    {
+        size_t nc = (size_t)(k * w) * (size_t)(k * h);
+        bool solid = nc > 0;
+        size_t bad = 0;
+        for (size_t q = 0; solid && q < nc; q++) {
+            const u8 *e = c + q * 7;
+            if ((e[0] != ' ' && e[0] != 0) || e[1] != e[4] || e[2] != e[5] || e[3] != e[6]) { solid = false; bad = q; }
+        }
+        if (solid) {
+            nl.px = (u32 *)malloc(nc * sizeof(u32));
+            if (nl.px)
+                for (size_t q = 0; q < nc; q++) {
+                    const u8 *e = c + q * 7;
+                    nl.px[q] = (u32)e[1] << 16 | (u32)e[2] << 8 | e[3];
+                }
+        } else {
+            static int notsolid;                 /* диагностика: почему слой не сплошной */
+            if (++notsolid <= 6 || notsolid % 512 == 0) {
+                const u8 *e = c + bad * 7;
+                win_log("layer not solid #%d k=%d %dx%d bad=%zu/%zu ch=%d fg=%d,%d,%d bg=%d,%d,%d", notsolid, k, w, h,
+                        bad, nc, (int)e[0], e[1], e[2], e[3], e[4], e[5], e[6]);
+            }
+        }
+    }
     size_t total = lay_bytes(&nl);
     for (int i = 0; i < G.nlay; i++) total += lay_bytes(&G.lay[i]);
     while (G.nlay && (G.nlay >= LAYER_MAX || total > LAYER_BYTES)) {
@@ -320,6 +381,8 @@ static void csi(char f) {
                     layers_reap();
 #ifdef ASTRA_VIDEO
                     gvid_commit();              /* кадр вывода окончен: прямоугольник видео этого render() */
+#elif defined(ASTRA_RASTER)
+                    giv_commit();               /* кадр вывода окончен: прямоугольник растр-картинки */
 #endif
                     gb_flush();
                 }
@@ -660,6 +723,8 @@ void gui_shutdown(void) {
 void gui_size(int *w, int *h) {
 #ifdef ASTRA_VIDEO
     gvid_frame_begin();                         /* render() начинается с term_size: новый кадр — видео пока не заявлено */
+#elif defined(ASTRA_RASTER)
+    giv_frame_begin();                          /* то же для растр-картинок (просмотр) в обычной сборке */
 #endif
     *w = G.cols; *h = G.rows;
 }
@@ -693,9 +758,10 @@ void gui_atexit(void) {
 /* ---------- растровое видео поверх сетки (просмотр трансляции) ----------
  * ui.c в каждом render() (после term_size -> gui_size) зовёт g_video_area, пока панель видна; в конце кадра вывода
  * (ESC[?2026l) прямоугольник фиксируется (gvid_commit): не звали в этом кадре — видео скрыто. Поток зрителя кладёт
- * кадр (gvid_put_i420): I420 -> BGRA с масштабом «ближайший сосед» сразу в буфер размера вписанной картинки (не
- * больше исходного кадра — дальше растягивает окно), под мьютексом; будит перерисовку только области видео, не чаще
-* частотой источника (до 30 к/с). Бэкенд рисует его поверх клеток (поля — чёрные). Буфер живёт, пока видео видно; скрыто/конец — затирается. */
+ * кадр (gvid_put_i420): I420 -> BGRA с фильтрацией по коэффициенту масштаба сразу в буфер вписанной картинки
+ * (до 2x исходного — дальше растягивает окно), под мьютексом; будит перерисовку только области видео, не чаще
+ * частотой источника (до 100 к/с — 60 к/с идёт целиком). Бэкенд рисует его поверх клеток (поля — чёрные).
+ * Буфер живёт, пока видео видно; скрыто/конец — затирается. */
 static struct {
     PlatMutex *mu;
     atomic_bool want;                           /* область видна */
@@ -726,12 +792,23 @@ void g_video_area(int x, int y, int w, int h) {
 }
 static void gcam_frame_begin(void);
 static void gcam_commit(void);
-void gvid_frame_begin(void) { GV.pend_set = false; gcam_frame_begin(); }
+static void giv_frame_begin(void);
+static void giv_commit(void);
+static void gpic_frame_begin(void);
+static void gpic_commit(void);
+void gvid_frame_begin(void) { giv_frame_begin(); GV.pend_set = false; gcam_frame_begin(); gpic_frame_begin(); }
 void gvid_commit(void) {
     gcam_commit();                              /* плитки камер (cam.h) */
+    giv_commit();                               /* растр-картинки: область этого render() */
+    gpic_commit();                              /* растровые превью ленты: не перезаявленные — освободить */
     if (!GV.mu) return;
     int nc[4] = { 0, 0, 0, 0 };
-    if (GV.pend_set && gb_video_ok()) memcpy(nc, GV.pend, sizeof nc);
+    /* Область видео заявляется не в каждом проходе отрисовки (второй проход бывает без панели),
+     * и отмена на один проход приводила к тому, что кадры потока выбрасывались по несколько раз
+     * в секунду. Отменяем только если заявки не было дольше 150 мс. */
+    static i64 area_t;
+    if (GV.pend_set) area_t = now_ms();
+    if ((GV.pend_set || now_ms() - area_t < 150) && gb_video_ok()) memcpy(nc, GV.pend, sizeof nc);
     int cw = 1, chh = 1;
     gb_cell_px(&cw, &chh);
     int np[4] = { nc[0] * cw, nc[1] * chh, nc[2] * cw, nc[3] * chh };
@@ -746,6 +823,15 @@ void gvid_commit(void) {
     mutex_unlock(GV.mu);
     memcpy(GV.cur, nc, sizeof nc);
     atomic_store(&GV.want, np[2] > 0 && np[3] > 0);
+    vidgpu_area(np[0], np[1], np[2], np[3]);    /* GPU-показ: визуал над областью (0 — скрыть) */
+    {   /* диагностика «видео замерло после возврата из трея»: заявленная область и видимость окна меняются редко */
+        static int lw = -1, lpx = -1, lpy = -1, lpw = -1, lph = -1;
+        int w = GV.want ? 1 : 0;
+        if (w != lw || np[0] != lpx || np[1] != lpy || np[2] != lpw || np[3] != lph) {
+            win_log("gvid area want=%d px=%d,%d %dx%d shown=%d", w, np[0], np[1], np[2], np[3], gb_video_shown() ? 1 : 0);
+            lw = w; lpx = np[0]; lpy = np[1]; lpw = np[2]; lph = np[3];
+        }
+    }
     if (!same) {
         if (op[2] > 0) gb_video_inval(op[0], op[1], op[2], op[3]);
         if (np[2] > 0) gb_video_inval(np[0], np[1], np[2], np[3]);
@@ -770,6 +856,7 @@ void gvid_close(void) {
     gv_drop_buf();
     mutex_unlock(GV.mu);
     if (had && op[2] > 0) gb_video_inval(op[0], op[1], op[2], op[3]);   /* клетки под видео — снова видны */
+    vidgpu_hide();                              /* растр/камера поверх: визуал не должен закрывать */
 }
 size_t gvid_bytes(void) {
     if (!GV.mu) return 0;
@@ -779,8 +866,13 @@ size_t gvid_bytes(void) {
     return n;
 }
 static inline u8 gv_clip(int v) { return (u8)(v < 0 ? 0 : v > 255 ? 255 : v); }
-static inline u32 gv_px(int Yv, int Uv, int Vv) {   /* BT.601, узкий диапазон, точно */
+/* Цветовая матрица: BT.601 для SD, BT.709 для HD (720p+) — трансляции экрана HD кодируются
+ * в 709, по 601 цвета уезжали (кожа/серый/белый текст выглядели грязно). */
+static int gv_m709;
+static inline u32 gv_px(int Yv, int Uv, int Vv) {
     int c = 298 * (Yv - 16), d = Uv - 128, e = Vv - 128;
+    if (gv_m709)
+        return (u32)gv_clip((c + 459 * e + 128) >> 8) << 16 | (u32)gv_clip((c - 55 * d - 136 * e + 128) >> 8) << 8 | gv_clip((c + 541 * d + 128) >> 8);
     return (u32)gv_clip((c + 409 * e + 128) >> 8) << 16 | (u32)gv_clip((c - 100 * d - 208 * e + 128) >> 8) << 8 | gv_clip((c + 516 * d + 128) >> 8);
 }
 #if defined(__SSE2__)
@@ -801,10 +893,82 @@ static inline void gv_sse2_8(u32 *o, const u8 *yp, const u8 *up, const u8 *vp) {
     _mm_storeu_si128((__m128i *)o, _mm_unpacklo_epi16(bg, r0));
     _mm_storeu_si128((__m128i *)(o + 4), _mm_unpackhi_epi16(bg, r0));
 }
+/* То же для BT.709 (HD): коэффициенты 74/115/14/34/135 в масштабе 64. */
+static inline void gv_sse2_8_709(u32 *o, const u8 *yp, const u8 *up, const u8 *vp) {
+    __m128i z = _mm_setzero_si128();
+    __m128i y = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)yp), z), _mm_set1_epi16(16));
+    __m128i u = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)up), z), _mm_set1_epi16(128));
+    __m128i v = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)vp), z), _mm_set1_epi16(128));
+    __m128i c = _mm_adds_epi16(_mm_mullo_epi16(y, _mm_set1_epi16(74)), _mm_set1_epi16(32));
+    __m128i r = _mm_adds_epi16(c, _mm_mullo_epi16(v, _mm_set1_epi16(115)));
+    __m128i g = _mm_subs_epi16(c, _mm_adds_epi16(_mm_mullo_epi16(u, _mm_set1_epi16(14)), _mm_mullo_epi16(v, _mm_set1_epi16(34))));
+    __m128i b = _mm_adds_epi16(c, _mm_mullo_epi16(u, _mm_set1_epi16(135)));
+    __m128i Rv = _mm_packus_epi16(_mm_srai_epi16(r, 6), z), Gv = _mm_packus_epi16(_mm_srai_epi16(g, 6), z), Bv = _mm_packus_epi16(_mm_srai_epi16(b, 6), z);
+    __m128i bg = _mm_unpacklo_epi8(Bv, Gv), r0 = _mm_unpacklo_epi8(Rv, z);
+    _mm_storeu_si128((__m128i *)o, _mm_unpacklo_epi16(bg, r0));
+    _mm_storeu_si128((__m128i *)(o + 4), _mm_unpackhi_epi16(bg, r0));
+}
 #endif
-/* ближайший сосед по таблице индексов x (одна на ширину), строка выборки -> BT.601 (SSE2 по 8 точек);
- * xi — fw чисел, row — fw * 3 + 48 байт (Y | U | V с запасом под чтение по 8). Общее у трансляции и плиток камер. */
+/* ---------- масштаб кадра: фильтрация вместо «ближайшего соседа» ----------
+ * 1280x720 вписывалось в область окна выбором каждого N-го пикселя: тонкие штрихи букв пропадали
+ * («пиксели в буквах»), текст демки читался хуже, чем в Discord. Теперь Y и половинные U/V
+ * передискретизирует stb_image_resize2 (SSE2/AVX2): уменьшение — box (площадь, без алиасинга),
+ * увеличение — Catmull-Rom (резче билинейного), затем BT.601/709 SSE2. Общее у трансляции и плиток камер.
+ * Ручной треугольный фильтр стоил 9,8 мс/кадр (и всё это время держал GV.mu) — stb три плоскости 1,3 мс. */
+static void gv_conv_row(u32 *o, const u8 *y, const u8 *u, const u8 *v, int n) {
+    int dx = 0;
+#if defined(__SSE2__)
+    if (gv_m709) for (; dx + 8 <= n; dx += 8) gv_sse2_8_709(o + dx, y + dx, u + dx, v + dx);
+    else for (; dx + 8 <= n; dx += 8) gv_sse2_8(o + dx, y + dx, u + dx, v + dx);
+#endif
+    for (; dx < n; dx++) o[dx] = gv_px(y[dx], u[dx], v[dx]);
+}
+/* плоскость u8 (1 канал), шаг исходника ss — байт; 0 — не вышло (память/параметры) */
+static int gv_stb_plane(const u8 *s, int sw, int sh, int ss, u8 *d, int dw, int dh, stbir_filter f) {
+    STBIR_RESIZE r;
+    stbir_resize_init(&r, s, sw, sh, ss, d, dw, dh, dw, STBIR_1CHANNEL, STBIR_TYPE_UINT8);
+    if (!stbir_set_filters(&r, f, f)) return 0;
+    return stbir_resize_extended(&r);
+}
+/* Хрома из половинного разрешения в полное. H.264 (и MPEG-2) — siting LEFT: по горизонтали отсчёт
+ * хромы совпадает с чётным столбцом яркости, по вертикали — посередине между строками. Поэтому
+ * по X: чётный пиксель = отсчёт, нечётный = среднее двух; по Y: 3/4 ближней строки + 1/4 соседней.
+ * «Ближайший» (ru[i>>1]) давал блочные цветные края букв. Края кадра — зажим к крайнему отсчёту. */
+static void gv_uv_row(u8 *tu, const u8 *r0, const u8 *r1, int n, int cw) {
+    for (int i = 0; i < n; i++) {
+        int a = i >> 1, b = (i & 1) ? a + 1 : a;
+        if (b >= cw) b = cw - 1;
+        if (i & 1) tu[i] = (u8)((3 * (r0[a] + r0[b]) + r1[a] + r1[b] + 4) >> 3);
+        else tu[i] = (u8)((3 * r0[a] + r1[a] + 2) >> 2);
+    }
+}
+/* I420 -> BGRA с фильтрацией (fw x fh). false — нет памяти, вызывающий пойдёт «ближайшим». */
+static bool gv_scale_stb(const u8 *y, const u8 *u, const u8 *v, int ys, int uvs, int w, int h, u32 *buf, int fw, int fh, u8 *row) {
+    int cw = (w + 1) / 2, ch = (h + 1) / 2, dcw = (fw + 1) / 2, dch = (fh + 1) / 2;
+    u8 *py = malloc((size_t)fw * fh), *pu = malloc((size_t)dcw * dch), *pv = malloc((size_t)dcw * dch);
+    bool ok = py && pu && pv;
+    stbir_filter f = fw < w || fh < h ? STBIR_FILTER_BOX : STBIR_FILTER_CATMULLROM;   /* уменьшение — площадь, увеличение — резче билинейного */
+    if (ok) ok = gv_stb_plane(y, w, h, ys, py, fw, fh, f) && gv_stb_plane(u, cw, ch, uvs, pu, dcw, dch, f) && gv_stb_plane(v, cw, ch, uvs, pv, dcw, dch, f);
+    if (ok) {
+        u8 *tu = row, *tv = row + fw;
+        for (int j = 0; j < fh; j++) {
+            int m = j >> 1, m2 = (j & 1) ? m + 1 : m - 1;
+            if (m2 < 0) m2 = 0;
+            if (m2 >= dch) m2 = dch - 1;
+            gv_uv_row(tu, pu + (size_t)m * dcw, pu + (size_t)m2 * dcw, fw, dcw);
+            gv_uv_row(tv, pv + (size_t)m * dcw, pv + (size_t)m2 * dcw, fw, dcw);
+            gv_conv_row(buf + (size_t)j * fw, py + (size_t)j * fw, tu, tv, fw);
+        }
+    }
+    free(py); free(pu); free(pv);
+    return ok;
+}
+/* «ближайший» по таблице индексов x (одна на ширину), строка выборки -> BT.601 (SSE2 по 8 точек);
+ * xi — fw чисел, row — fw * 3 + 48 байт (Y | U | V с запасом под чтение по 8). Для 10 бит и 1:1;
+ * при обычном I420 с масштабом — gv_scale_stb (сглаживание, чтобы буквы не рассыпались). */
 static void gv_scale(const u8 *y, const u8 *u, const u8 *v, int ys, int uvs, int w, int h, int bits, u32 *buf, int fw, int fh, int *xi, u8 *row) {
+    gv_m709 = h >= 720;                        /* HD-потоки кодируются в BT.709 */
+    if (bits == 8 && (fw != w || fh != h) && gv_scale_stb(y, u, v, ys, uvs, w, h, buf, fw, fh, row)) return;
     u32 sx_step = (u32)(((u64)w << 16) / (u32)fw), sy_step = (u32)(((u64)h << 16) / (u32)fh);
     { u32 sx = sx_step / 2; for (int dx = 0; dx < fw; dx++, sx += sx_step) xi[dx] = (int)(sx >> 16); }
     u8 *ty = row, *tu = row + fw + 16, *tv = row + 2 * fw + 32;
@@ -821,24 +985,33 @@ static void gv_scale(const u8 *y, const u8 *u, const u8 *v, int ys, int uvs, int
             const uint16_t *Y16 = (const uint16_t *)Yr, *U16 = (const uint16_t *)Ur, *V16 = (const uint16_t *)Vr;
             for (int dx = 0; dx < fw; dx++) { ty[dx] = (u8)(Y16[xi[dx]] >> 2); tu[dx] = (u8)(U16[xi[dx] >> 1] >> 2); tv[dx] = (u8)(V16[xi[dx] >> 1] >> 2); }
         }
-        int dx = 0;
-#if defined(__SSE2__)
-        for (; dx + 8 <= fw; dx += 8) gv_sse2_8(o + dx, ty + dx, tu + dx, tv + dx);
-#endif
-        for (; dx < fw; dx++) o[dx] = gv_px(ty[dx], tu[dx], tv[dx]);
+        gv_conv_row(o, ty, tu, tv, fw);
     }
 }
 /* bits 8 — отсчёт u8, 10 — u16 (младшие 10 бит); шаги ys/uvs — в байтах */
 static bool gv_put(const u8 *y, const u8 *u, const u8 *v, int ys, int uvs, int w, int h, int bits) {
-    if (!gvid_wanted() || w < 2 || h < 2 || (bits != 8 && bits != 10)) return false;
+    if (!gvid_wanted() || w < 2 || h < 2 || (bits != 8 && bits != 10)) {
+        if (w >= 2 && h >= 2 && (bits == 8 || bits == 10)) {   /* кадр есть, а показывать нельзя — почему */
+            static long long gr;
+            if (++gr <= 6 || gr % 512 == 0)
+                win_log("gv put off want=%d shown=%d mu=%d pw=%d cnt=%lld", gvid_wanted() ? 1 : 0,
+                        gb_video_shown() ? 1 : 0, GV.mu ? 1 : 0, GV.pw, gr);
+        }
+        return false;
+    }
     i64 now = now_ms();
     mutex_lock(GV.mu);
     if (GV.pw <= 0 || GV.ph <= 0) { mutex_unlock(GV.mu); return false; }
-    if (GV.last && now - GV.last < 25) { mutex_unlock(GV.mu); return true; }   /* не чаще 40 к/с: трансляция Discord до 30 к/с идёт без пропусков (запас на неровный приход кадров) */
+    if (GV.last && now - GV.last < 10) { mutex_unlock(GV.mu); return true; }   /* до 100 к/с: 60 к/с идёт целиком (при 25 мс терялся каждый второй кадр) */
     int pw = GV.pw, ph = GV.ph, fw, fh;
     if ((i64)w * ph > (i64)h * pw) { fw = pw; fh = (int)((i64)h * pw / w); }   /* вписать с пропорциями */
     else { fh = ph; fw = (int)((i64)w * ph / h); }
-    if (fw > w || fh > h) { fw = w; fh = h; }   /* не больше исходного: увеличивает окно (Windows) */
+    i64 limw = (i64)w * 2, limh = (i64)h * 2;   /* больше исходного — до 2x: окно крупно, но без 4K-растра в памяти */
+    if (fw > limw || fh > limh) {
+        double k = fw > limw ? (double)limw / fw : 1.0;
+        if (fh > limh && (double)limh / fh < k) k = (double)limh / fh;
+        fw = (int)((double)fw * k); fh = (int)((double)fh * k);
+    }
     if (fw < 1) fw = 1;
     if (fh < 1) fh = 1;
     size_t need = (size_t)fw * fh * 4;
@@ -851,11 +1024,23 @@ static bool gv_put(const u8 *y, const u8 *u, const u8 *v, int ys, int uvs, int w
         GV.bcap = need;
         GV.auxw = fw;
     }
+    i64 gs0 = now_ms();
     gv_scale(y, u, v, ys, uvs, w, h, bits, GV.buf, fw, fh, GV.xi, GV.row);
+    i64 gs1 = now_ms();
+    {   /* замер масштабирования (I420 -> BGRA в окно): где узкое место при 1440p */
+        static i64 acc, mx; static int n;
+        i64 dt = gs1 - gs0;
+        acc += dt; if (dt > mx) mx = dt;
+        if (++n >= 120) {
+            win_log("gv perf: scale avg=%.1f max=%d n=%d %dx%d->%dx%d", (double)acc / n, (int)mx, n, w, h, fw, fh);
+            acc = 0; mx = 0; n = 0;
+        }
+    }
     GV.bw = fw; GV.bh = fh;
     GV.last = now;
     int a[4] = { GV.px, GV.py, GV.pw, GV.ph };
     mutex_unlock(GV.mu);
+    vidgpu_put_cpu();                           /* этот кадр живёт в растре окна: визуал GPU скрыть */
     gb_video_inval(a[0], a[1], a[2], a[3]);
     return true;
 }
@@ -1055,4 +1240,294 @@ int gcam_paint_lock(GvPaint *o, int max) {
     return n;
 }
 void gcam_paint_unlock(void) { if (GC.mu) mutex_unlock(GC.mu); }
+#endif
+#if defined(ASTRA_VIDEO) || defined(ASTRA_RASTER)
+
+/* ---------- растр-картинки (просмотр/аватар крупно; договор в gui.h) ----------
+ * ui.c в каждом render() зовёт giv_area — область в клетках; в конце кадра вывода (gvid_commit)
+ * прямоугольник фиксируется: не заявили в этом кадре — растр скрыт, клетки видны («загрузка...»).
+ * Готовая картинка (img.c) кладётся целиком (giv_put): буфер ровно на область, поля — фон
+ * просмотра. Бэкенд берёт растр при рисовании (giv_paint_lock) и blit'ит последним — просмотр
+ * поверх всего. Мьютекс — единый стиль с трансляцией; вызовы — из главного потока. */
+static struct {
+    PlatMutex *mu;
+    int px, py, pw, ph;                         /* область в пикселях (под mu) */
+    u32 *buf; int bw, bh; size_t bcap;          /* растр ровно на область (под mu) */
+    bool pend_set; int pend[4];                 /* главный поток: вызов в текущем render() */
+    int cur[4];                                 /* главный поток: зафиксированный прямоугольник в клетках */
+} GIV;
+static void giv_frame_begin(void) { GIV.pend_set = false; }
+static void giv_drop_buf(void) {                /* под mu */
+    if (GIV.buf) { wipe(GIV.buf, GIV.bcap); free(GIV.buf); }
+    GIV.buf = NULL;
+    GIV.bw = GIV.bh = 0;
+    GIV.bcap = 0;
+}
+void giv_px_size(int cw, int ch, int *pw, int *ph) {
+    int a = 1, b = 1;
+    gb_cell_px(&a, &b);
+    *pw = cw * a;
+    *ph = ch * b;
+}
+void giv_area(int x, int y, int w, int h) {
+    if (!GIV.mu) GIV.mu = mutex_new();
+    if (!G.ch) return;
+    if (w <= 0 || h <= 0) {                     /* 0 — явная отмена заявки этого кадра */
+        GIV.pend[0] = GIV.pend[1] = GIV.pend[2] = GIV.pend[3] = 0;
+        GIV.pend_set = true;
+        return;
+    }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > G.cols) w = G.cols - x;
+    if (y + h > G.rows) h = G.rows - y;
+    if (w <= 0 || h <= 0) { GIV.pend[0] = GIV.pend[1] = GIV.pend[2] = GIV.pend[3] = 0; GIV.pend_set = true; return; }
+    GIV.pend[0] = x;
+    GIV.pend[1] = y;
+    GIV.pend[2] = w;
+    GIV.pend[3] = h;
+    GIV.pend_set = true;
+}
+static void giv_commit(void) {
+    if (!GIV.mu) return;
+    int nc[4] = { 0, 0, 0, 0 };
+    if (GIV.pend_set) memcpy(nc, GIV.pend, sizeof nc);
+    int cw = 1, chh = 1;
+    gb_cell_px(&cw, &chh);
+    int np[4] = { nc[0] * cw, nc[1] * chh, nc[2] * cw, nc[3] * chh };
+    mutex_lock(GIV.mu);
+    int op[4] = { GIV.px, GIV.py, GIV.pw, GIV.ph };
+    bool same = !memcmp(op, np, sizeof op);
+    if (!same) {
+        GIV.px = np[0];
+        GIV.py = np[1];
+        GIV.pw = np[2];
+        GIV.ph = np[3];
+        if (!GIV.pw) giv_drop_buf();            /* скрыто — растр не держим */
+        else if (GIV.buf && (GIV.bw != GIV.pw || GIV.bh != GIV.ph)) giv_drop_buf();   /* область изменилась: растр старого размера */
+    }
+    mutex_unlock(GIV.mu);
+    memcpy(GIV.cur, nc, sizeof nc);
+    if (!same) {
+        if (op[2] > 0) gb_video_inval(op[0], op[1], op[2], op[3]);
+        if (np[2] > 0) gb_video_inval(np[0], np[1], np[2], np[3]);
+    }
+}
+bool giv_put(const u32 *pix, int w, int h) {
+    if (!GIV.mu) GIV.mu = mutex_new();
+    if (!pix || w < 1 || h < 1) return false;
+    int a[4] = { 0, 0, 0, 0 };
+    if (GIV.pend_set) memcpy(a, GIV.pend, sizeof a);
+    else if (GIV.cur[2] > 0) memcpy(a, GIV.cur, sizeof a);
+    int cw = 1, chh = 1;
+    gb_cell_px(&cw, &chh);
+    int r[4] = { a[0] * cw, a[1] * chh, a[2] * cw, a[3] * chh };
+    if (r[2] != w || r[3] != h) return false;   /* область не заявлена или заявлена другой площади */
+    size_t need = (size_t)w * (size_t)h * 4;
+    mutex_lock(GIV.mu);
+    if (need > GIV.bcap || !GIV.buf) {
+        giv_drop_buf();
+        GIV.buf = malloc(need);
+        if (!GIV.buf) { mutex_unlock(GIV.mu); return false; }
+        GIV.bcap = need;
+    }
+    memcpy(GIV.buf, pix, need);
+    GIV.bw = w;
+    GIV.bh = h;
+    mutex_unlock(GIV.mu);
+    gb_video_inval(r[0], r[1], r[2], r[3]);
+    return true;
+}
+void giv_drop(void) {
+    if (!GIV.mu) return;
+    mutex_lock(GIV.mu);
+    int op[4] = { GIV.px, GIV.py, GIV.pw, GIV.ph };
+    bool had = GIV.buf != NULL;
+    giv_drop_buf();
+    mutex_unlock(GIV.mu);
+    if (had && op[2] > 0) gb_video_inval(op[0], op[1], op[2], op[3]);
+}
+/* бэкенд (главный поток, рисование): true — растр есть, мьютекс держится до giv_paint_unlock */
+bool giv_paint_lock(GvPaint *o) {
+    if (!GIV.mu) return false;
+    mutex_lock(GIV.mu);
+    if (!GIV.buf || GIV.pw <= 0 || GIV.ph <= 0 || !GIV.bw) { mutex_unlock(GIV.mu); return false; }
+    o->x = GIV.px;
+    o->y = GIV.py;
+    o->w = GIV.pw;
+    o->h = GIV.ph;
+    o->buf = GIV.buf;
+    o->bw = GIV.bw;
+    o->bh = GIV.bh;
+    return true;
+}
+void giv_paint_unlock(void) { mutex_unlock(GIV.mu); }
+bool giv_ok(void) { return gb_video_ok(); }     /* рисует только оконный бэкенд с растром */
+#else
+/* Без растра (терминал, --tui): картинку рисует слой мелкой сетки, как раньше. */
+void giv_px_size(int cw, int ch, int *pw, int *ph) { (void)cw; (void)ch; *pw = *ph = 0; }
+void giv_area(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
+bool giv_put(const u32 *pix, int w, int h) { (void)pix; (void)w; (void)h; return false; }
+void giv_drop(void) {}
+bool giv_ok(void) { return false; }
+#endif
+
+#ifdef ASTRA_VIDEO
+/* ---------- растровые превью ленты (несколько слотов; договор в gui.h) ----------
+ * Превью вложений в ленте — в оконном виде настоящими пикселями, а не клетками: ui.c в каждом
+ * render() заявляет область слота (giv_pic) и отдаёт готовый растр со своего пула буферов.
+ * Жизненный цикл как у GV/GIV: заявка действует один кадр — в начале кадра все слоты сбрасываются
+ * (gpic_frame_begin), в конце (gvid_commit) не перезаявленные освобождаются (буфер затирается и
+ * свободен). Бэкенд (vid_rects/vid_paint gui_win.c) берёт список слотов giv_pics_lock и blit'ит
+ * их после камер, но до GIV: просмотр/аватар крупно поверх превью. Мьютекс один на все слоты. */
+/* Растровые превью ленты: gui.c (render) заявляет область слота (giv_pic) и отдаёт готовый растр со
+ * своего пула буферов... */
+#define GIV_PICS 48                              /* растровых превью в кадре (превью + аватары ленты и списков); сверх — клетки (слой мелкой сетки) */
+typedef struct {
+    int px, py, pw, ph;                          /* область в пикселях (под mu) */
+    u32 *buf; int bw, bh; size_t bcap;           /* растр ровно на область (под mu) */
+    bool want;                                   /* заявлен в текущем кадре */
+} GpSlot;
+static struct { PlatMutex *mu; GpSlot s[GIV_PICS]; } GP;
+static void gpic_frame_begin(void) {
+    for (int i = 0; i < GIV_PICS; i++) GP.s[i].want = false;   /* want выставит giv_pic этого кадра */
+}
+static void gpic_drop(GpSlot *t) {                /* под mu */
+    if (t->buf) { wipe(t->buf, t->bcap); free(t->buf); }
+    t->buf = NULL;
+    t->bw = t->bh = 0;
+    t->bcap = 0;
+    t->px = t->py = t->pw = t->ph = 0;
+}
+static void gpic_commit(void) {
+    if (!GP.mu) return;
+    mutex_lock(GP.mu);
+    for (int i = 0; i < GIV_PICS; i++) {
+        GpSlot *t = &GP.s[i];
+        if (t->want || !t->buf) continue;
+        int a[4] = { t->px, t->py, t->pw, t->ph };
+        gpic_drop(t);
+        if (!gb_scroll_covers(a[0], a[1], a[2], a[3]))   /* уехавший со сдвигом слот уже перерисован */
+            gb_video_inval(a[0], a[1], a[2], a[3]);      /* гневно перерисовать: там снова клетки */
+    }
+    mutex_unlock(GP.mu);
+}
+int giv_pic(int x, int y, int w, int h, const u32 *pix, int bw, int bh) {
+    if (!GP.mu) GP.mu = mutex_new();
+    if (!pix || w < 1 || h < 1 || bw < 1 || bh < 1 || !G.ch) return -1;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > G.cols) w = G.cols - x;
+    if (y + h > G.rows) h = G.rows - y;
+    if (w <= 0 || h <= 0) return -1;
+    int cw = 1, chh = 1;
+    gb_cell_px(&cw, &chh);
+    int px = x * cw, py = y * chh, pw = w * cw, ph = h * chh;
+    if (pw != bw || ph != bh) return -1;        /* растр обязан быть ровно на область */
+    mutex_lock(GP.mu);
+    int slot = -1;
+    for (int i = 0; i < GIV_PICS && slot < 0; i++) {   /* тот же кадр: та же область — свой слот */
+        GpSlot *t = &GP.s[i];
+        if (t->want && t->px == px && t->py == py && t->pw == pw && t->ph == ph) slot = i;
+    }
+    if (slot < 0) for (int i = 0; i < GIV_PICS; i++) if (!GP.s[i].want) { slot = i; break; }
+    if (slot < 0) { mutex_unlock(GP.mu); return -1; }   /* все слоты заняты: этот — клетками */
+    GpSlot *t = &GP.s[slot];
+    size_t need = (size_t)pw * (size_t)ph * 4;
+    bool moved = t->px != px || t->py != py || t->pw != pw || t->ph != ph;
+    bool same = t->buf && t->bcap >= need && t->bw == bw && t->bh == bh &&
+                !moved && !memcmp(t->buf, pix, need);   /* тот же кадр: не копируем и не перерисовываем */
+    if (!same) {
+        if (need > t->bcap || !t->buf) {
+            gpic_drop(t);
+            t->buf = malloc(need);
+            if (!t->buf) { mutex_unlock(GP.mu); return -1; }
+            t->bcap = need;
+        }
+        memcpy(t->buf, pix, need);
+        t->bw = bw;
+        t->bh = bh;
+        t->px = px;
+        t->py = py;
+        t->pw = pw;
+        t->ph = ph;
+        t->want = true;
+        mutex_unlock(GP.mu);
+        /* При листании слот переезжает вместе с текстом: ScrollWindowEx уже сдвинул его пиксели,
+         * лишний invalidate собрал бы область обновления на всю ленту. Сменился сам кадр в той же
+         * клетке (GIF) - invalidate нужен; после сдвига координаты совпадут и он придёт сам. */
+        if (!(moved && gb_scroll_busy())) gb_video_inval(px, py, pw, ph);
+        return slot;
+    }
+    t->want = true;
+    mutex_unlock(GP.mu);
+    return slot;
+}
+/* бэкенд (главный поток, рисование): список растровых превью; мьютекс держится до giv_pics_unlock */
+int giv_pics_lock(GvPaint *o, int max) {
+    if (!GP.mu) return 0;
+    mutex_lock(GP.mu);
+    int n = 0;
+    for (int i = 0; i < GIV_PICS && n < max; i++) {
+        GpSlot *t = &GP.s[i];
+        if (!t->buf || !t->bw || t->pw <= 0 || t->ph <= 0) continue;
+        o[n].x = t->px; o[n].y = t->py; o[n].w = t->pw; o[n].h = t->ph;
+        o[n].buf = t->buf; o[n].bw = t->bw; o[n].bh = t->bh;
+        n++;
+    }
+    return n;
+}
+void giv_pics_unlock(void) { if (GP.mu) mutex_unlock(GP.mu); }
+/* Окно/меню поверх (ui.c ovl_cut): слоты растр-картинок под ним убрать немедленно. Слоты объявляются
+ * в том же кадре ДО отрисовки окна (g_listav зовёт av_raster_at прямо при рисовке списка) — без этого
+ * аватары списков оставались бы поверх открытого меню/карточки/диалога. Слоты пересоздаются каждый
+ * кадр, так что постоянного выигрыша/потери тут нет. */
+int giv_pic_cut(int x, int y, int w, int h) {
+    int cut = 0;
+    if (!GP.mu || w <= 0 || h <= 0) return 0;
+    int cw = 1, chh = 1;
+    gb_cell_px(&cw, &chh);
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > G.cols) w = G.cols - x;
+    if (y + h > G.rows) h = G.rows - y;
+    if (w <= 0 || h <= 0) return 0;
+    int px = x * cw, py = y * chh, pw = w * cw, ph = h * chh;
+    mutex_lock(GP.mu);
+    for (int i = 0; i < GIV_PICS; i++) {
+        GpSlot *t = &GP.s[i];
+        if (!t->buf || t->pw <= 0 || t->ph <= 0) continue;
+        if (t->px >= px + pw || t->px + t->pw <= px || t->py >= py + ph || t->py + t->ph <= py) continue;
+        int a[4] = { t->px, t->py, t->pw, t->ph };
+        t->want = false;                          /* слот свободен для кадра и больше не рисуется */
+        gpic_drop(t);
+        gb_video_inval(a[0], a[1], a[2], a[3]);   /* гневно перерисовать: там снова клетки */
+        cut++;
+    }
+    mutex_unlock(GP.mu);
+    return cut;
+}
+/* Освободить все буферы слотов (экономия памяти при скрытии окна): под мьютексом, как рисование, —
+ * параллельного доступа нет. Освобождённые области — перерисовать: там снова клетки. */
+void giv_pics_free_all(void) {
+    if (!GP.mu) return;
+    mutex_lock(GP.mu);
+    for (int i = 0; i < GIV_PICS; i++) {
+        GpSlot *t = &GP.s[i];
+        if (!t->buf) continue;
+        int a[4] = { t->px, t->py, t->pw, t->ph };
+        gpic_drop(t);
+        if (a[2] > 0 && a[3] > 0) gb_video_inval(a[0], a[1], a[2], a[3]);
+    }
+    mutex_unlock(GP.mu);
+}
+#else
+/* Без видео: растровых превью ленты нет — ui.c рисует слоем мелкой сетки, как раньше. */
+int giv_pic(int x, int y, int w, int h, const u32 *pix, int bw, int bh) {
+    (void)x; (void)y; (void)w; (void)h; (void)pix; (void)bw; (void)bh; return -1;
+}
+int giv_pics_lock(GvPaint *o, int max) { (void)o; (void)max; return 0; }
+void giv_pics_unlock(void) {}
+void giv_pics_free_all(void) {}
+int giv_pic_cut(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; return 0; }
 #endif

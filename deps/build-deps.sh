@@ -506,16 +506,26 @@ build_ffmpeg() {
     sed -i 's|^static H274FilmGrainDatabase film_grain_db;$|static H274FilmGrainDatabase *film_grain_dbp; /* astra-ds: в куче по первой нужде */\n#define film_grain_db (*film_grain_dbp)|' "$h274"
     sed -i '/^int ff_h274_apply_film_grain(/,/^{$/ s|^{$|{\n    if (!film_grain_dbp \&\& !(film_grain_dbp = av_mallocz(sizeof(*film_grain_dbp)))) return AVERROR(ENOMEM);|' "$h274"
     [ "$(grep -c 'film_grain_dbp' "$h274")" = 3 ] || { echo "ffmpeg: патч h274 не применился"; exit 1; }
-    local asm=--disable-x86asm extra=""
+    local asm=--disable-x86asm extra="" hw=""
     command -v nasm > /dev/null && asm=--enable-x86asm
     [ "$OS" != win ] && extra="--enable-pic"
+    # Windows: аппаратное декодирование D3D11VA2 (современный путь с device_ctx; d3d11va — устаревший AD_HOC).
+    # Без h264_d3d11va2 avcodec_get_hw_config() отдаёт только AD_HOC/NONE, и клиент молча декодирует на CPU.
+    [ "$OS" = win ] && hw="--enable-d3d11va --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,vp8_d3d11va,vp9_d3d11va,vp9_d3d11va2"
     mkdir -p "$BLD/tmp"                          # TMPDIR Windows (C:\...) configure не понимает
-    ( cd "$BLD/ffmpeg" && export TMPDIR="$BLD/tmp" && ./configure --prefix="$PFX" --libdir="$PFX/lib" --incdir="$PFX/include" \
+    # Сборка ведётся из MSYS-оболочки, но компилятор — настоящий UCRT64 (MINGW): configure по
+    # «uname» решает «нативная MSYS — умирать». Подсовываем ему uname, говорящий MINGW64_NT
+    # (на время только этой configure): ветка mingw64 — правильная для UCRT64-тулчейна.
+    local shim=$BLD/shim
+    mkdir -p "$shim"
+    printf '#!/bin/sh\nif [ "$#" = 0 ] || [ "$1" = "-s" ]; then echo MINGW64_NT-10.0-19045; exit 0; fi\nexec /usr/bin/uname "$@"\n' > "$shim/uname"
+    chmod +x "$shim/uname"
+    ( cd "$BLD/ffmpeg" && export TMPDIR="$BLD/tmp" && PATH="$shim:$PATH" ./configure --prefix="$PFX" --libdir="$PFX/lib" --incdir="$PFX/include" \
         --enable-static --disable-shared --disable-everything --disable-autodetect --disable-programs --disable-doc \
         --disable-network --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale --disable-swresample \
         --disable-pthreads --disable-w32threads --disable-os2threads --disable-debug --disable-iconv --disable-zlib \
         --disable-bzlib --disable-lzma --enable-decoder=h264,hevc,vp8,vp9 --enable-parser=h264,hevc,vp8,vp9 \
-        $asm $extra --extra-cflags="$HARDEN" ) > "$BLD/ffmpeg.configure.txt" 2>&1 || { tail -40 "$BLD/ffmpeg.configure.txt"; exit 1; }
+        $asm $extra $hw --extra-cflags="$HARDEN" ) > "$BLD/ffmpeg.configure.txt" 2>&1 || { tail -40 "$BLD/ffmpeg.configure.txt"; exit 1; }
     ( cd "$BLD/ffmpeg" && $MAKE -j "$JOBS" > "$BLD/ffmpeg.build.txt" 2>&1 && $MAKE install > /dev/null 2>&1 ) \
         || { grep -m20 -E 'error|Error' "$BLD/ffmpeg.build.txt"; tail -20 "$BLD/ffmpeg.build.txt"; exit 1; }
     [ -f "$PFX/lib/libavcodec.a" ] && [ -f "$PFX/lib/libavutil.a" ]

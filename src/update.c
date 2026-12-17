@@ -1,5 +1,5 @@
 /* Автообновление (SECURITY.md «Автообновление», п. 1–14).
- * Проверка: GET api.github.com/repos/Flaim92/astra-ds/releases/latest (только описание для показа, решений по нему нет),
+ * Проверка: GET api.github.com/repos/FACKER1488/astra-ds/releases/latest (только описание для показа, решений по нему нет),
  * затем из служебного релиза UP_TAG («updates», не «последний»: в обычных релизах только архивы и суммы, с 0.2.6)
  * подписанный манифест manifest-<продукт>-<платформа>.json и его подпись .sig (ed25519, 64 Б) — проверка подписи
  * встроенным открытым ключом ДО использования полей; версия строго больше текущей; продукт и платформа совпадают.
@@ -72,12 +72,12 @@ static void up_trunc(char *s, size_t max) {    /* по границе симво
 #define UP_TMP_PREFIX ".astra-upd-"
 
 /* Открытые ключи подписи релизов (ed25519, сырые 32 Б). Второй — запасной (план смены ключа). Закрытые ключи —
- * вне репозитория и CI (E:\projects\astra-ds-signing\), подпись — tools/sign_release.sh. */
+ * вне репозитория (astra-ds-signing), подпись — tools/sign_release.sh. */
 static const unsigned char UP_KEYS[2][32] = {
-    { 0x04, 0xc4, 0x6a, 0xd8, 0xf2, 0x00, 0xe6, 0x82, 0x9b, 0x39, 0xa9, 0xf9, 0xd5, 0x1a, 0xdf, 0xe8,
-      0x88, 0xc6, 0xe8, 0x4b, 0xb2, 0x37, 0x13, 0xd0, 0x2e, 0x5b, 0x82, 0xd4, 0xde, 0x13, 0xdd, 0x8a },
-    { 0x2a, 0x0b, 0xb8, 0x39, 0x8e, 0x51, 0x6f, 0x42, 0x7a, 0x35, 0xee, 0x60, 0x14, 0xed, 0xdc, 0x69,
-      0x4a, 0x00, 0xb3, 0x2d, 0xa8, 0x3e, 0xed, 0xe2, 0xc3, 0x60, 0x6a, 0x9a, 0x03, 0x4d, 0xad, 0x17 },
+    { 0x78, 0xe4, 0xb7, 0x34, 0xb1, 0x66, 0xb5, 0x30, 0x3e, 0x7a, 0x61, 0xd3, 0x75, 0x3f, 0xf6, 0x45,
+      0x8d, 0x4f, 0x71, 0xb7, 0x26, 0xb9, 0x99, 0x33, 0xc6, 0xbc, 0xb4, 0xb3, 0xd8, 0x16, 0x52, 0x9b },
+    { 0xd4, 0x91, 0xaa, 0xb0, 0x13, 0xe5, 0xe5, 0x60, 0x29, 0xa1, 0x09, 0xf3, 0x57, 0xe0, 0x89, 0x62,
+      0x93, 0x3c, 0x9c, 0xfa, 0x30, 0x93, 0x43, 0x02, 0x2e, 0x41, 0x3d, 0x3d, 0x0b, 0xce, 0xb7, 0x76 },
 };
 static unsigned char up_test_key[32];           /* selftest: третий ключ (только в selftest) */
 static bool up_test_key_on;
@@ -87,7 +87,6 @@ static UpdateState UST;                         /* под up_mu */
 static PlatMutex *up_mu;
 static PlatThread *up_thr;
 static atomic_bool up_done;
-static bool up_auto = true;
 static char up_proxy[300];
 #define UP_TAG "updates"                         /* служебный релиз с манифестами, подписями и файлами без архива */
 static char up_tag[48], up_file[72], up_sha[65];
@@ -133,8 +132,6 @@ static void up_set(int phase, const char *err) {
     mutex_unlock(up_mu);
     wake_signal(g_wake);
 }
-void update_auto_set(bool on) { up_auto = on; }
-bool update_auto(void) { return up_auto && !O.no_update; }
 
 /* ---------- чистые проверки (selftest) ---------- */
 /* «x.y.z» -> число; -1 — не версия */
@@ -311,7 +308,7 @@ static int up_check_thread(void *arg) {
     char err[160] = "";
     Buf js = {0};
     Sink sk = { .mem = &js, .max = UP_JSON_MAX };
-    long st = up_get("https://api.github.com/repos/Flaim92/astra-ds/releases/latest", true, &sk, err, sizeof err);
+    long st = up_get("https://api.github.com/repos/FACKER1488/astra-ds/releases/latest", true, &sk, err, sizeof err);
     if (st != 200) { if (!err[0]) snprintf(err, sizeof err, ui_tr("GitHub ответил %ld"), st); buf_free(&js); up_set(UP_FAILED, err); goto done; }
     {
         cJSON *j = json_parse(js.p ? js.p : "", js.len);
@@ -333,9 +330,9 @@ static int up_check_thread(void *arg) {
         char url[256];
         Buf man = {0}, sig = {0};
         Sink s1 = { .mem = &man, .max = UP_MAN_MAX }, s2 = { .mem = &sig, .max = 64 };
-        snprintf(url, sizeof url, "https://github.com/Flaim92/astra-ds/releases/download/%s/manifest-" UP_PRODUCT "-" UP_PLATFORM ".json", up_tag);
+        snprintf(url, sizeof url, "https://github.com/FACKER1488/astra-ds/releases/download/%s/manifest-" UP_PRODUCT "-" UP_PLATFORM ".json", up_tag);
         long a = up_get(url, false, &s1, err, sizeof err);
-        snprintf(url, sizeof url, "https://github.com/Flaim92/astra-ds/releases/download/%s/manifest-" UP_PRODUCT "-" UP_PLATFORM ".json.sig", up_tag);
+        snprintf(url, sizeof url, "https://github.com/FACKER1488/astra-ds/releases/download/%s/manifest-" UP_PRODUCT "-" UP_PLATFORM ".json.sig", up_tag);
         long b = a == 200 ? up_get(url, false, &s2, err, sizeof err) : 0;
         if (a == 404) { buf_free(&man); buf_free(&sig); up_set(UP_NONE, NULL); goto done; }   /* в релизе нет сборки под платформу */
         if (a != 200 || b != 200 || sig.len != 64) {
@@ -528,7 +525,7 @@ static bool up_install(char *err, size_t errn) {
         else ok = true;
     } else {
         char url[256];
-        snprintf(url, sizeof url, "https://github.com/Flaim92/astra-ds/releases/download/%s/%s", up_tag, up_file);
+        snprintf(url, sizeof url, "https://github.com/FACKER1488/astra-ds/releases/download/%s/%s", up_tag, up_file);
         long st = up_get(url, false, &sk, err, errn);
         ok = st == 200;
         if (!ok && !err[0]) snprintf(err, errn, ui_tr("загрузка: GitHub ответил %ld"), st);
@@ -621,13 +618,9 @@ static bool up_start(int (*fn)(void *), int phase) {
     return true;
 }
 void update_check(bool manual) {
+    if (!manual) return;                        /* №АВТО: автообновление отключено полностью — проверка только по кнопке в настройках */
     if (!up_mu) up_mu = mutex_new();
-    if (O.demo || (!manual && !update_auto())) return;
-    if (!manual) {                              /* не чаще раза в сутки: дата — в хранилище секретов, не файлом */
-        char b[32] = "";
-        int n = keyring_load("update-checked", b, sizeof b - 1);
-        if (n > 0) { b[n] = 0; i64 t = strtoll(b, NULL, 10); if (t > 0 && wall_ms() / 1000 - t < 86400) return; }
-    }
+    if (O.demo) return;
     if (up_start(up_check_thread, UP_CHECKING)) {
         mutex_lock(up_mu);
         UST.checked_at = wall_ms() / 1000;

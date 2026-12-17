@@ -22,7 +22,8 @@
 
 static GoLiveState GL;
 static GoWatchState GW;                         /* просмотр чужой трансляции */
-static char gw_key[96], gw_rs[32];
+static char gw_key[96], gw_rs[32], gw_ep[128], gw_tk[64];   /* rtc_server_id, endpoint и token приходят разными событиями */
+static u64 gw_ch;                                           /* rtc_channel_id из STREAM_CREATE (v9 identify зрителя) */
 static u64 gw_guild, gw_chan;                   /* что смотрим — для переподключения с широким набором кодеков */
 static bool gw_wide;                            /* этот просмотр — с широким набором */
 static char gw_wide_key[96];                    /* ключ, для которого откат уже был: снова не откатываемся, сразу широкий */
@@ -81,10 +82,18 @@ void golive_pause(bool paused) {
     if (b[0] && !O.demo) gw_send(b);
 }
 
+void win_log(const char *fmt, ...);              /* plat_win.c: журнал окна (winlog.flag рядом с exe) */
 /* события шлюза (store.c, только под ASTRA_VIDEO); чужие ключи — мимо */
 void golive_on_event(const char *t, const cJSON *d) {
     const char *k = jstr(d, "stream_key");
     if (!key_ok(k)) return;
+    {   /* диагностика: какие поля приходят в событиях потока (token не печатаем) */
+        char ks[200] = "";
+        size_t ko = 0;
+        for (const cJSON *c = d ? d->child : NULL; c && ko + 2 < sizeof ks; c = c->next)
+            ko += (size_t)snprintf(ks + ko, sizeof ks - ko, "%s%s", ko ? "," : "", c->string ? c->string : "?");
+        win_log("golive ev keys %s: %s", t ? t : "?", ks);
+    }
     bool connect = false, drop = false;
     char c_ep[128] = "", c_tok[64] = "", c_rs[32] = "";
     u64 ch = 0;
@@ -92,30 +101,49 @@ void golive_on_event(const char *t, const cJSON *d) {
     if (gw_key[0] && !strcmp(k, gw_key)) {      /* трансляция, которую смотрим */
         bool wc = false, wd = false;
         char ep[128] = "", tk[64] = "", rs[32] = "";
+        u64 rch = 0;
         u64 author = GW.user;
         bool wide = gw_wide;
+        win_log("golive ev: %s (watched phase=%d wide=%d)", t ? t : "?", (int)GW.phase, (int)wide);
         if (!strcmp(t, "STREAM_CREATE")) {
             const char *r = jstr(d, "rtc_server_id");
             if (r && strlen(r) < sizeof gw_rs) snprintf(gw_rs, sizeof gw_rs, "%s", r);
+            const char *c = jstr(d, "rtc_channel_id");
+            if (c && strlen(c) < 24) { char *ce = NULL; u64 v = strtoull(c, &ce, 10); if (ce && !*ce && v) gw_ch = v; }
+            /* порядок событий не гарантирован: в журнале 12.12 UPDATE пришёл раньше CREATE.
+             * Копим rs/ep/tk и стартуем, как только есть все три, а не только по UPDATE. */
+            if (gw_rs[0] && gw_ep[0] && gw_tk[0] && (GW.phase == GW_WAIT || GW.phase == GW_FAILED)) {
+                snprintf(ep, sizeof ep, "%s", gw_ep); snprintf(tk, sizeof tk, "%s", gw_tk);
+                snprintf(rs, sizeof rs, "%s", gw_rs); rch = gw_ch;
+                GW.phase = GW_CONNECTING;
+                wc = true;
+            }
         } else if (!strcmp(t, "STREAM_SERVER_UPDATE")) {
             const char *e = jstr(d, "endpoint"), *o = jstr(d, "token");
-            if (e && o && strlen(e) < sizeof ep && strlen(o) < sizeof tk && gw_rs[0]) {
-                snprintf(ep, sizeof ep, "%s", e); snprintf(tk, sizeof tk, "%s", o); snprintf(rs, sizeof rs, "%s", gw_rs);
+            if (e && o && strlen(e) < sizeof gw_ep && strlen(o) < sizeof gw_tk) {
+                snprintf(gw_ep, sizeof gw_ep, "%s", e);
+                snprintf(gw_tk, sizeof gw_tk, "%s", o);
+            }
+            if (gw_rs[0] && gw_ep[0] && gw_tk[0] && (GW.phase == GW_WAIT || GW.phase == GW_FAILED)) {
+                snprintf(ep, sizeof ep, "%s", gw_ep); snprintf(tk, sizeof tk, "%s", gw_tk);
+                snprintf(rs, sizeof rs, "%s", gw_rs); rch = gw_ch;
                 GW.phase = GW_CONNECTING;
                 wc = true;
             }
         } else if (!strcmp(t, "STREAM_DELETE")) {
             const char *r = jstr(d, "reason");   /* причины Discord: stream_ended, unauthorized, stream_full */
+            win_log("golive: watched STREAM_DELETE reason=%s", r ? r : "?");
             GW.phase = GW_FAILED;
             snprintf(GW.err, sizeof GW.err, "%s", r && !strcmp(r, "unauthorized") ? ui_tr("нет доступа к трансляции")
                      : r && !strcmp(r, "stream_full") ? ui_tr("трансляция переполнена") : ui_tr("трансляция завершена"));
             wd = true;
         }
         gl_unlock();
-        if (wd) voice_watch_stop();
+        if (wd) { win_log("golive: watch stop (STREAM_DELETE)"); voice_watch_stop(); }
         if (wc) {
+            win_log("golive: watch restart (STREAM_SERVER_UPDATE) ch=%llu", (unsigned long long)rch);
             char err[128] = "";
-            if (!voice_watch_start(ep, tk, rs, author, wide, err, sizeof err) && err[0]) golive_wstatus(VS_FAILED, err);
+            if (!voice_watch_start(ep, tk, rs, rch, author, wide, err, sizeof err) && err[0]) golive_wstatus(VS_FAILED, err);
             wipe(tk, sizeof tk);
         }
         ui_dirty();
@@ -172,10 +200,14 @@ static bool gw_watch(u64 guild_id, u64 channel_id, u64 user_id, bool wide, char 
     GW.phase = GW_WAIT;
     GW.user = user_id;
     snprintf(gw_key, sizeof gw_key, "%s", k);
-    gw_rs[0] = 0;
+    gw_rs[0] = gw_ep[0] = 0;
+    gw_ch = 0;
+    wipe(gw_tk, sizeof gw_tk);
     gw_guild = guild_id; gw_chan = channel_id;
     gw_wide = wide || !strcmp(k, gw_wide_key);   /* для этой трансляции откат уже был — сразу широкий */
     gl_unlock();
+    win_log("golive: gw_watch wide=%d guild=%llu ch=%llu user=%llu", (int)wide,
+            (unsigned long long)guild_id, (unsigned long long)channel_id, (unsigned long long)user_id);
     if (!O.demo) gw_send(b);
     return true;
 }
@@ -186,7 +218,9 @@ void golive_unwatch(void) {
     gl_lock();
     if (GW.phase != GW_OFF && key_ok(gw_key)) snprintf(b, sizeof b, "{\"op\":19,\"d\":{\"stream_key\":\"%s\"}}", gw_key);
     memset(&GW, 0, sizeof GW);
-    gw_key[0] = gw_rs[0] = 0;
+    gw_key[0] = gw_rs[0] = gw_ep[0] = 0;
+    gw_ch = 0;
+    wipe(gw_tk, sizeof gw_tk);
     gl_unlock();
     voice_watch_stop();
     if (b[0] && !O.demo) gw_send(b);
@@ -199,7 +233,18 @@ void golive_wstate(GoWatchState *out) {
         if (can) snprintf(gw_wide_key, sizeof gw_wide_key, "%s", gw_key);
         gl_unlock();
         char e[96];
+        win_log("golive: wide rewatch can=%d", (int)can);
         if (can) gw_watch(g, c, u, true, e, sizeof e);   /* op 19 + op 20 тем же ключом; панель — «подключение...» */
+    } else if (voice_watch_take_rewatch()) {     /* автор молчит по PLI: переподключение тем же набором (опыт журнала:
+                                                  * зависание снимает только новый соединительный поток) */
+        gl_lock();
+        u64 g = gw_guild, c = gw_chan, u = GW.user;
+        bool can = GW.phase != GW_OFF && u;
+        bool wide = gw_wide;
+        gl_unlock();
+        char e[96];
+        win_log("golive: idr rewatch can=%d wide=%d", (int)can, (int)wide);
+        if (can) gw_watch(g, c, u, wide, e, sizeof e);
     }
     gl_lock(); *out = GW; gl_unlock();
     voice_watch_counts(&out->apkts, &out->vpkts);
@@ -942,6 +987,7 @@ int golive_selftest(void (*check)(bool ok, const char *what)) {
     f[n++] = 0x65;
     for (int i = 1; i < 5000; i++) f[n++] = (u8)((i * 7 + 3) | 1);   /* без 00 00: внутри NAL старт-кодов нет */
     PkT *t = calloc(1, sizeof *t);
+    if (!t) return 0;                            /* нет памяти: остальные проверки не делаем */
     t->mtu = 1100;
     int np = h264_packetize(f, n, t->mtu, pk_emit, t);
     bool same = t->nals == 3 && t->nal_len[0] == sizeof sps && !memcmp(t->nal_out[0], sps, sizeof sps)

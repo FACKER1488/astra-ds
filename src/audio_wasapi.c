@@ -28,6 +28,30 @@ static const PROPERTYKEY MC_PKEY_FriendlyName = { { 0xa45c254e, 0xdf1c, 0x4efd, 
 #define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
 #endif
 
+/* Диагностика последней попытки открыть вывод (для «Проверить звук» и живой строки в настройках):
+ * имя устройства и коды шагов. Пишется из любого потока, читается главным - гонка безвредна. */
+static char g_out_dev[128];
+static long g_out_init, g_out_svc, g_out_start;
+static bool g_out_ok;
+static void out_dev_name(IMMDevice *d) {
+    g_out_dev[0] = 0;
+    if (!d) return;
+    IPropertyStore *ps = NULL;
+    if (SUCCEEDED(IMMDevice_OpenPropertyStore(d, STGM_READ, &ps))) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        if (SUCCEEDED(IPropertyStore_GetValue(ps, &MC_PKEY_FriendlyName, &v)) && v.vt == VT_LPWSTR)
+            WideCharToMultiByte(CP_UTF8, 0, v.pwszVal, -1, g_out_dev, (int)sizeof g_out_dev, NULL, NULL);
+        PropVariantClear(&v);
+        IPropertyStore_Release(ps);
+    }
+}
+void audio_out_last(char *out, size_t n) {
+    if (!g_out_dev[0]) { snprintf(out, n, "%s", "пока не открывалось"); return; }
+    if (g_out_ok) snprintf(out, n, "открылось: «%s», код 0x%08lX", g_out_dev, (unsigned long)g_out_start);
+    else snprintf(out, n, "НЕ открылось: «%s», init=0x%08lX svc=0x%08lX", g_out_dev, (unsigned long)g_out_init, (unsigned long)g_out_svc);
+}
+
 struct Audio {
     IMMDeviceEnumerator *en;
     IAudioClient *rc, *cc;
@@ -76,7 +100,7 @@ static IMMDevice *pick(IMMDeviceEnumerator *en, EDataFlow flow, const char *hint
     return dev;
 }
 
-/* IAudioClientDuckingControl (Windows 10 1709+): поток «для связи» не приглушает остальные программы.
+/* IAudioClientDuckingControl (сборка 20348+): поток «для связи» не приглушает остальные программы.
  * Объявлен вручную — в заголовках MinGW его может не быть. Нет интерфейса — молча пропускаем. */
 DEFINE_GUID(MC_IID_IAudioClientDuckingControl, 0xC789D381, 0xA28C, 0x4168, 0xB2, 0x8F, 0xD3, 0xA8, 0x37, 0x92, 0x4D, 0xC3);
 typedef struct McDuckCtl McDuckCtl;
@@ -88,18 +112,21 @@ typedef struct {
 } McDuckCtlVtbl;
 struct McDuckCtl { const McDuckCtlVtbl *lpVtbl; };
 #define MC_DUCKING_DO_NOT_DUCK_OTHER_STREAMS 0x1
-static void no_ducking(IAudioClient *c) {
-    if (voice_duck_others_on()) return;
+static bool no_ducking(IAudioClient *c) {
+    if (voice_duck_others_on()) return true;     /* приглушение включено пользователем: звонок глушит программы */
     McDuckCtl *d = NULL;
-    if (SUCCEEDED(IAudioClient_QueryInterface(c, &MC_IID_IAudioClientDuckingControl, (void **)&d)) && d) {
-        d->lpVtbl->SetDuckingOptionsForCurrentStream(d, MC_DUCKING_DO_NOT_DUCK_OTHER_STREAMS);
-        d->lpVtbl->Release(d);
-    }
+    /* Документация: интерфейс выдаёт ТОЛЬКО IAudioClient::GetService; QueryInterface проходит,
+     * но настройка к потоку не привязывается - фоновые программы продолжали приглушаться. */
+    HRESULT hs = IAudioClient_GetService(c, &MC_IID_IAudioClientDuckingControl, (void **)&d);
+    if (FAILED(hs) || !d) return false;          /* не удалось: open_client повторит после Initialize */
+    HRESULT hr = d->lpVtbl->SetDuckingOptionsForCurrentStream(d, MC_DUCKING_DO_NOT_DUCK_OTHER_STREAMS);
+    d->lpVtbl->Release(d);
+    return SUCCEEDED(hr);
 }
 static IAudioClient *open_client(IMMDevice *dev, int channels, REFERENCE_TIME buf, HANDLE ev) {
     IAudioClient *c = NULL;
     if (FAILED(IMMDevice_Activate(dev, &MC_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&c))) return NULL;
-    no_ducking(c);                               /* до Initialize: параметр потока */
+    bool ducked = no_ducking(c);                 /* до Initialize: параметр потока */
     WAVEFORMATEX wf = {0};
     wf.wFormatTag = WAVE_FORMAT_PCM;
     wf.nChannels = (WORD)channels;
@@ -108,11 +135,14 @@ static IAudioClient *open_client(IMMDevice *dev, int channels, REFERENCE_TIME bu
     wf.nBlockAlign = (WORD)(channels * 2);
     wf.nAvgBytesPerSec = 48000 * wf.nBlockAlign;
     DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    if (FAILED(IAudioClient_Initialize(c, AUDCLNT_SHAREMODE_SHARED, flags, buf, 0, &wf, NULL)) ||
-        FAILED(IAudioClient_SetEventHandle(c, ev))) {
+    HRESULT hi = IAudioClient_Initialize(c, AUDCLNT_SHAREMODE_SHARED, flags, buf, 0, &wf, NULL);
+    HRESULT he = SUCCEEDED(hi) ? IAudioClient_SetEventHandle(c, ev) : S_OK;
+    if (channels == 2) g_out_init = FAILED(hi) ? hi : (FAILED(he) ? he : 0);   /* вывод: для «Проверить звук» */
+    if (FAILED(hi) || FAILED(he)) {
         IAudioClient_Release(c);
         return NULL;
     }
+    if (!ducked) no_ducking(c);                  /* GetService обычно требует Initialize: повтор после него */
     return c;
 }
 
@@ -158,6 +188,7 @@ Audio *audio_open(const char *mic_hint, const char *out_hint, char *err, size_t 
 /* №69: только вывод — для голосовых сообщений (микрофон не трогаем: индикатор не загорается) */
 Audio *audio_open_out(const char *out_hint, char *err, size_t errn) {
     Audio *a = xcalloc(1, sizeof *a);
+    g_out_ok = false;                            /* успех - только после удачного Start */
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     a->com = SUCCEEDED(hr);
     if (FAILED(CoCreateInstance(&MC_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &MC_IID_IMMDeviceEnumerator, (void **)&a->en))) {
@@ -168,17 +199,23 @@ Audio *audio_open_out(const char *out_hint, char *err, size_t errn) {
     a->rev = CreateEventW(NULL, FALSE, FALSE, NULL);
     a->cev = CreateEventW(NULL, FALSE, FALSE, NULL);
     IMMDevice *od = pick(a->en, eRender, out_hint);
+    if (od) out_dev_name(od);
+    else snprintf(g_out_dev, sizeof g_out_dev, "%s", "устройство не найдено");
     if (od) {
-        a->rc = open_client(od, 2, 1000000, a->rev);
+        a->rc = open_client(od, 2, 3000000, a->rev);   /* 300 мс: цикл плеера простаивает на декоде кадров — запас от недосыпа */
         IMMDevice_Release(od);
-    }
-    if (!a->rc || FAILED(IAudioClient_GetService(a->rc, &MC_IID_IAudioRenderClient, (void **)&a->render))) {
+    } else g_out_init = (long)0xFFFFFFFF;
+    HRESULT hs = a->rc ? IAudioClient_GetService(a->rc, &MC_IID_IAudioRenderClient, (void **)&a->render) : E_FAIL;
+    g_out_svc = hs;
+    if (!a->rc || FAILED(hs)) {
         snprintf(err, errn, "не открылось устройство вывода");
         audio_close(a);
         return NULL;
     }
     IAudioClient_GetBufferSize(a->rc, &a->rbuf);
-    IAudioClient_Start(a->rc);
+    HRESULT hst = IAudioClient_Start(a->rc);
+    g_out_start = hst;
+    g_out_ok = SUCCEEDED(hst);
     return a;
 }
 
@@ -194,9 +231,12 @@ void audio_close(Audio *a) {
     if (a->rev) CloseHandle(a->rev);
     if (a->cev) CloseHandle(a->cev);
     if (a->acc) { plat_wipe(a->acc, (size_t)a->acccap * sizeof(int16_t)); free(a->acc); }
-    /* после звонка: выгрузить COM-библиотеки звука, которые уже можно выгрузить (AudioSes и т. п.),
-     * и вернуть системе освободившиеся страницы кучи — иначе после первого звонка остаётся ~0,5 МБ */
-    if (a->com) { CoFreeUnusedLibrariesEx(INFINITE, 0); CoUninitialize(); }
+    /* после звонка: вернуть системе освободившиеся страницы кучи (HeapCompact).
+     * CoFreeUnusedLibrariesEx здесь БЫЛ (экономия ~0,5 МБ) - убран: он выгружает COM-DLL звука
+     * process-wide, пока другие потоки ещё играют звук; их RPC-вызовы после этого уходили
+     * в вечный ретрай внутри AUDIOSES (RPC_S_CALL_CANCELLED 0x800706EF) - первый звук после
+     * этого слышен, все следующие молчат, а открытие устройства навсегда не возвращается. */
+    if (a->com) CoUninitialize();
     free(a);
     if (!g_audio_busy) HeapCompact(GetProcessHeap(), 0);   /* в звонке не трогаем кучу: пауза потока = треск */
 }
@@ -248,6 +288,11 @@ int audio_render_space(Audio *a) {
     if (hr == AUDCLNT_E_DEVICE_INVALIDATED) { a->lost = true; return 0; }
     if (FAILED(hr)) return 0;
     return (int)(a->rbuf - pad);
+}
+int audio_render_padding(Audio *a) {          /* кадров в буфере вывода ещё не сыграно (-1: ошибка) */
+    UINT32 pad = 0;
+    if (!a || !a->rc || FAILED(IAudioClient_GetCurrentPadding(a->rc, &pad))) return -1;
+    return (int)pad;
 }
 
 void audio_render_write(Audio *a, const int16_t *stereo, int frames) {

@@ -275,6 +275,7 @@ static int win_w, win_h;
 static bool vid_fmt;                            /* раскладка пикселя подходит для прямого XPutImage */
 static atomic_bool vid_dirty;
 static int vid_last[4];                         /* где кадр рисовался последний раз (главный поток) */
+static int giv_last[4];                         /* растр-картинка (просмотр/аватар крупно) — то же */
 static atomic_bool vid_mapped, vid_obscured;    /* окно отображено / закрыто другими целиком */
 static atomic_int x_errs;                       /* счёт ошибок протокола (проверка XShmAttach) */
 /* MIT-SHM: растр кадра — в разделяемом сегменте, XShmPutImage без копирования через сокет. libXext — через dlopen
@@ -365,7 +366,26 @@ static void cam_paint(void) {
     }
 }
 static void gv_paint_one(void);
-static void vid_paint(void) { gv_paint_one(); cam_paint(); }
+static void vid_put(const GvPaint *gp);
+static void giv_paint_one(void);
+static void vid_paint(void) { gv_paint_one(); giv_paint_one(); cam_paint(); }
+static void giv_paint_one(void) {
+    GvPaint g;
+    if (!giv_paint_lock(&g)) {                  /* растр скрыт: вернуть клетки под прежним местом */
+        if (giv_last[2] > 0) {
+            int y0 = giv_last[1] / chh, y1 = (giv_last[1] + giv_last[3] + chh - 1) / chh;
+            for (int y = y0; y < y1 && y < G.rows; y++) draw_line(win, y);
+            giv_last[2] = 0;
+        }
+        return;
+    }
+    vid_put(&g);                                /* растр уже на всю область: поля не нужны */
+    giv_last[0] = g.x;
+    giv_last[1] = g.y;
+    giv_last[2] = g.w;
+    giv_last[3] = g.h;
+    giv_paint_unlock();
+}
 static void gv_paint_one(void) {
     GvPaint g;
     if (!gvid_paint_lock(&g)) {                 /* кадра нет (скрыто/конец): вернуть клетки под прежним кадром */
@@ -399,8 +419,9 @@ static void vid_put(const GvPaint *gp) {        /* картинка по цен�
         XDestroyImage(im);
     }
 }
-static bool vid_rows(int y0, int y1) {          /* строки [y0, y1) задевают кадр (трансляция или плитка камеры) */
+static bool vid_rows(int y0, int y1) {          /* строки [y0, y1) задевают кадр (трансляция, плитка камеры или растр-картинка) */
     if (vid_last[2] > 0 && y1 * chh > vid_last[1] && y0 * chh < vid_last[1] + vid_last[3]) return true;
+    if (giv_last[2] > 0 && y1 * chh > giv_last[1] && y0 * chh < giv_last[1] + giv_last[3]) return true;
     for (int i = 0; i < cam_nlast; i++) if (y1 * chh > cam_last[i][1] && y0 * chh < cam_last[i][1] + cam_last[i][3]) return true;
     return false;
 }

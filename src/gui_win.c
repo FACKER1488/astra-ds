@@ -20,9 +20,19 @@
 #include "gui.h"
 
 int plat_win_map_vk(WORD vk);                   /* plat_win.c: виртуальная клавиша -> K_* */
+void win_log(const char *fmt, ...);             /* plat_win.c: журнал окна (winlog.flag рядом с exe) */
 
+static void push(Key k);                        /* нажатие в очередь интерфейса (определение ниже) */
 static HWND hwnd;
 static bool hidden;
+static double qpc_ms(void) {                     /* ASTRA_PERF: точные миллисекунды для фаз отрисовки */
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+static bool s_diag_vis;                         /* ASTRA_DIAG_VIS: показать за экраном без активации (A/B CPU) */
 static HFONT f_norm, f_bold;
 static HFONT f_ital;                            /* курсив (SGR 3), при первой нужде */
 static HFONT f_wide;                            /* запасной шрифт для символов, которых нет в основном (CJK и пр.) */
@@ -34,8 +44,12 @@ static UINT dpi = 96;
 static int last_mx = -1, last_my = -1, wheel_acc;
 static bool drag_on;                            /* левая зажата в окне (для WM_CAPTURECHANGED) */
 #define WM_TRAY (WM_APP + 1)
+#define WM_RAISE (WM_APP + 2)               /* второй экземпляр просит показать окно (см. single_instance) */
 static NOTIFYICONDATAW nid;                     /* №124: значок в трее (появляется при первом уведомлении или --tray) */
 static bool tray_added;
+static UINT g_msg_taskbar;                       /* TaskbarCreated: панель задач создана/пересоздана — значок перерегистрировать */
+static DWORD tray_deadline, tray_retry;          /* значок не удался на старте (ранняя загрузка ПК): молча долбить до дедлайна,
+                                                  * не появился — показать окно (не терять приложение без значка) */
 static int last_vk;                             /* №141: VK последнего нажатия в окне (выбор клавиши рации) */
 static WCHAR hi_sur;
 
@@ -150,6 +164,25 @@ bool gb_zoom(int step) {
     return true;
 }
 int gb_zoom_pct(void) { return zoom; }
+/* Окно скрыто (трей/снимок) или свёрнуто/убрано с экрана: анимации и перерисовку можно не гнать.
+ * Важно: hidden-флаг выставляется только при открытии (--shot/старт в трее), а ShowWindow(SW_HIDE)
+ * и сворачивание в трей его не меняют — поэтому спрашиваем состояние окна у системы. */
+bool gb_hidden(void) {
+#ifdef ASTRA_DIAG_PREFIX
+    return hidden;                               /* эмуляция «до фикса»: только флаг открытия */
+#else
+    if (hidden) return true;
+    return hwnd && (!IsWindowVisible(hwnd) || IsIconic(hwnd));
+#endif
+}
+/* Окно в фокусе (пользователь его видит и работает с ним). Перекрытое игрой окно остаётся
+ * IsWindowVisible, но не foreground — живой растр Lottie там не тикаем: именно его отрисовка
+ * и давала 10-35% ядра в фоне. GIF/стикеры (лёгкие) живут и без фокуса. */
+bool gb_active(void) {
+    if (!hwnd || hidden) return false;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    return GetForegroundWindow() == hwnd;
+}
 static void tray_add(void) {
     if (tray_added || hidden || !hwnd) return;
     nid.cbSize = sizeof nid;
@@ -161,8 +194,17 @@ static void tray_add(void) {
                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     wcscpy(nid.szTip, L"Astra DS");
     tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    win_log("tray_add: Shell_NotifyIconW=%d (hidden=%d)", tray_added, hidden);
 }
 static void tray_del(void) { if (tray_added) { Shell_NotifyIconW(NIM_DELETE, &nid); tray_added = false; } }
+/* Окно из трея: восстановить, отдать фокус и перерисовать клиента целиком. */
+static void tray_show(HWND h) {
+    win_log("show: tray_show");
+    ShowWindow(h, SW_RESTORE);
+    SetForegroundWindow(h);
+    InvalidateRect(h, NULL, FALSE);            /* молот: даже если область обновления стёрта - рисуем всё */
+    UpdateWindow(h);
+}
 /* №123: всплывающее уведомление (текст уже очищен store.c); строки в nid затираются после показа */
 /* UTF-8 -> WCHAR не длиннее cap-1, по символам (не оборвать суррогатную пару) */
 static void wcopy(WCHAR *dst, int cap, const char *s) {
@@ -175,8 +217,33 @@ static void wcopy(WCHAR *dst, int cap, const char *s) {
     dst[n] = 0;
     SecureZeroMemory(tmp, sizeof tmp);
 }
+/* Контекстное меню значка (правая кнопка): открыть окно или выйти. */
+static void tray_menu(HWND h) {
+    WCHAR op[48], ex[48];
+    wcopy(op, 48, "Открыть Astra DS");
+    wcopy(ex, 48, "Выход");
+    HMENU m = CreatePopupMenu();
+    if (!m) { tray_show(h); return; }
+    AppendMenuW(m, MF_STRING, 1, op);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, 2, ex);
+    POINT p;
+    GetCursorPos(&p);
+    SetForegroundWindow(h);                    /* квирк: иначе меню не закрывается по щелчку мимо */
+    int pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, h, NULL);
+    DestroyMenu(m);
+    PostMessageW(h, WM_NULL, 0, 0);            /* квирк: дать циклу сообщений обработать щелчок */
+    if (pick == 1) tray_show(h);
+    else if (pick == 2) {                      /* выход — как крестик без «в трей» */
+        tray_del();
+        G.closed = true;
+        ShowWindow(h, SW_HIDE);
+        push((Key){ .code = K_CHAR, .ch = 'q', .ctrl = true });
+    }
+}
+void *gb_hwnd(void) { return hwnd; }            /* хозяин модальных диалогов (диалог выбора файла) */
 void gb_notify(const char *title, const char *text) {
-    if (hidden || !hwnd) return;
+    if (!hwnd) return;                         /* и когда окно скрыто в трее — уведомление нужнее всего */
     static ULONGLONG last;
     static int skipped;
     ULONGLONG now = GetTickCount64();
@@ -195,10 +262,69 @@ void gb_notify(const char *title, const char *text) {
     } else wcopy(nid.szInfo, 256, text);
     nid.dwInfoFlags = NIIF_INFO;
     Shell_NotifyIconW(NIM_MODIFY, &nid);
+    sound_msg_diag(NULL, 0);                   /* уведомление со звуком (voice.c: prefs()->sound;
+                                                * звонок не рвём - voice.c сам проверит) */
     SecureZeroMemory(nid.szInfo, sizeof nid.szInfo);
     SecureZeroMemory(nid.szInfoTitle, sizeof nid.szInfoTitle);
+    if (hidden) gb_flash(false);               /* окно в трее: помигать значком, что есть новости */
+}
+void gb_title(const char *utf8) {              /* заголовок окна: счётчик непрочитанных (ui_tick) */
+    if (!hwnd) return;
+    WCHAR w[160];
+    wcopy(w, 160, utf8 && *utf8 ? utf8 : "Astra DS");
+    SetWindowTextW(hwnd, w);
+}
+
+/* Мигание значка на панели задач: until_focus — мигать, пока окно не поднимут (входящий звонок). */
+void gb_flash(bool until_focus) {
+    if (!hwnd) return;
+    FLASHWINFO f;
+    memset(&f, 0, sizeof f);
+    f.cbSize = sizeof f;
+    f.hwnd = hwnd;
+    f.dwFlags = until_focus ? (FLASHW_ALL | FLASHW_TIMERNOFG) : FLASHW_ALL;
+    f.uCount = 4;
+    f.dwTimeout = 0;
+    FlashWindowEx(&f);
 }
 int gb_last_vk(void) { return last_vk; }
+
+/* ---------- глобальные клавиши (RegisterHotKey; pref.c HK_GSHOW и HK_MIC с Ctrl/Alt) ---------- */
+/* Код клавиши для RegisterHotKey: F1..F12 — VK_F1+; буквы/цифры — по позиции QWERTY (ЙЦУКЕН ->
+ * латиница, иначе Ctrl+Л не было бы Ctrl+K); прочее — 0 (не регистрируется). */
+static u32 hotkey_vk(const Key *k) {
+    if (k->code >= K_F1 && k->code <= K_F12) return (u32)(VK_F1 + (k->code - K_F1));
+    if (k->code != K_CHAR) return 0;
+    u32 c = hk_latin(k->ch);
+    if (c >= 'a' && c <= 'z') return c - 'a' + 'A';
+    if (c >= '0' && c <= '9') return c;
+    return 0;
+}
+static void hotkey_apply(void) {
+    if (!hwnd) return;
+    UnregisterHotKey(hwnd, 1);
+    const Key *k = hk_combo(HK_GSHOW);
+    if (!k || k->code == K_NONE || k->code == K_MOUSE) goto mic;
+    u32 mods = MOD_NOREPEAT;
+    if (k->ctrl) mods |= MOD_CONTROL;
+    if (k->alt) mods |= MOD_ALT;
+    if (k->shift) mods |= MOD_SHIFT;
+    u32 vk = hotkey_vk(k);
+    if (vk) RegisterHotKey(hwnd, 1, mods, vk);
+mic:                                             /* микрофон глобален сам: Ctrl/Alt+клавиша — RegisterHotKey
+                                                  * (перехватывается: в игре такое сочетание чужое не сработает);
+                                                  * одиночная и Shift+клавиша — voice_mic_poll, нажатие идёт
+                                                  * насквозь, чужие программы его не теряют */
+    UnregisterHotKey(hwnd, 2);
+    k = hk_combo(HK_MIC);
+    if (!k || !(k->ctrl || k->alt)) return;
+    mods = MOD_NOREPEAT;
+    if (k->ctrl) mods |= MOD_CONTROL;
+    if (k->alt) mods |= MOD_ALT;
+    if (k->shift) mods |= MOD_SHIFT;
+    vk = hotkey_vk(k);
+    if (vk) RegisterHotKey(hwnd, 2, mods, vk);
+}
 /* №16: полный экран — окно без рамки на весь монитор; обратно — прежние стиль и место */
 int gb_fullscreen(int mode) {
     static WINDOWPLACEMENT prev;
@@ -250,10 +376,16 @@ static HFONT ital_font(HDC dc) {
     (void)dc;
     return f_ital ? f_ital : f_norm;
 }
+static int s_grey_cells, s_grey_x, s_grey_y;    /* диагностика: клетки с bg=0 (тема #313338) в кадре */
 static void draw_text(HDC dc, size_t ci, const RECT *r, const WCHAR *s, int n, const INT *dx) {
     u8 a = G.at[ci];
     u32 fg, bg;
+    if (G.ui && !G.bg[ci]) {
+        if (!s_grey_cells) { s_grey_x = (int)(ci % (size_t)G.cols); s_grey_y = (int)(ci / (size_t)G.cols); }
+        s_grey_cells++;
+    }
     grid_colors(a, G.fg[ci], G.bg[ci], &fg, &bg);
+    if (G.ui && !G.bg[ci]) bg = 0x202225u;      /* как cell_bg: bg=0 — не тема #313338, а фон ленты */
     SetTextColor(dc, cref(fg));
     SetBkColor(dc, cref(bg));
     SelectObject(dc, (a & A_ITAL) ? ital_font(dc) : (a & A_BOLD) ? f_bold : f_norm);
@@ -278,6 +410,17 @@ static void draw_text(HDC dc, size_t ci, const RECT *r, const WCHAR *s, int n, c
         fill(dc, &u, fg);
     }
 }
+/* Строка y целиком закрыта слоем мелкой сетки (он рисуется поверх): текст под ним не нужен.
+ * Только если слой действительно будет нарисован (шрифт мелкой сетки создан). */
+static bool row_covered(int x0, int x1, int y) {
+    for (int li = 0; li < G.nlay; li++) {
+        const Layer *l = &G.lay[li];
+        if (!f_small[l->k]) continue;
+        if (y < l->y || y >= l->y + l->h) continue;
+        if (x0 >= l->x && x1 <= l->x + l->w) return true;
+    }
+    return false;
+}
 static void draw_row(HDC dc, int y) {
     static WCHAR wb[2000];
     static INT dx[2000];
@@ -296,7 +439,7 @@ static void draw_row(HDC dc, int y) {
             if (c == 0) s[0] = L' ';
             else if (c > 0xFFFF) { u32 v = c - 0x10000; s[0] = (WCHAR)(0xD800 + (v >> 10)); s[1] = (WCHAR)(0xDC00 + (v & 0x3FF)); n = 2; }
             else s[0] = (WCHAR)c;
-            draw_text(dc, row + (size_t)x, &r, s, n, NULL);
+            if (!row_covered(x, x + w, y)) draw_text(dc, row + (size_t)x, &r, s, n, NULL);
             x += w;
             continue;
         }
@@ -311,9 +454,10 @@ static void draw_row(HDC dc, int y) {
             x++;
         }
         RECT r = { x0 * cw, y * chh, x * cw, (y + 1) * chh };
-        draw_text(dc, i0, &r, wb, n, dx);
+        if (!row_covered(x0, x, y)) draw_text(dc, i0, &r, wb, n, dx);
     }
 }
+static long long s_lay_bmp, s_lay_glyph;   /* диагностика: сколько слоёв выведено битмапом/глифами */
 /* Слои мелкой сетки поверх строки y: мелкие клетки, у которых верх внутри этой строки. Координаты
  * мелких клеток — пропорциональные (клетка не делится на K нацело), прогоны одинаковых цветов. */
 static void draw_layers(HDC dc, int y) {
@@ -323,7 +467,22 @@ static void draw_layers(HDC dc, int y) {
         const Layer *l = &G.lay[li];
         if (y < l->y || y >= l->y + l->h || !f_small[l->k]) continue;
         int fw = l->k * l->w, fh = l->k * l->h, X0 = l->x * cw, Y0 = l->y * chh, PW = l->w * cw, PH = l->h * chh;
+        if (l->px) {                             /* сплошной слой: один blit вместо тысяч текстовых вызовов */
+            s_lay_bmp++;
+            SetStretchBltMode(dc, COLORONCOLOR);  /* слой — готовые «пиксели»: без усреднения, в разы дешевле */
+            BITMAPINFO bi;
+            memset(&bi, 0, sizeof bi);
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = fw;
+            bi.bmiHeader.biHeight = -fh;          /* сверху вниз, как храним */
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            StretchDIBits(dc, X0, y * chh, PW, chh, 0, (y - l->y) * l->k, fw, l->k, l->px, &bi, DIB_RGB_COLORS, SRCCOPY);
+            continue;
+        }
         SelectObject(dc, f_small[l->k]);
+        s_lay_glyph++;
         for (int fy = (y - l->y) * l->k; fy < (y - l->y + 1) * l->k && fy < fh; fy++) {
             int top = Y0 + fy * PH / fh, bot = Y0 + (fy + 1) * PH / fh;
             const u8 *c = l->c + (size_t)fy * fw * 7;
@@ -345,27 +504,46 @@ static void draw_layers(HDC dc, int y) {
         SelectObject(dc, f_norm);
     }
 }
-#ifdef ASTRA_VIDEO
-/* ---------- видео просмотра трансляции: кадр поверх клеток (gui_grid.c держит буфер) ---------- */
+#if defined(ASTRA_VIDEO) || defined(ASTRA_RASTER)
+/* ---------- растр поверх клеток: кадр трансляции (в видео-сборке) и картинки просмотра (всегда) ---------- */
 bool gb_video_ok(void) { return hwnd != NULL; }
 bool gb_video_shown(void) { return hwnd && (hidden || (!IsIconic(hwnd) && IsWindowVisible(hwnd))); }   /* свёрнуто / в трее — нет */
+void *gb_video_parent(void) { return hwnd; }
 void *gb_vbuf_alloc(size_t n) { return malloc(n); }
 void gb_vbuf_free(void *p, size_t n) { (void)n; free(p); }
 void gb_cell_px(int *w, int *h) { *w = cw; *h = chh; }
 void gb_video_inval(int x, int y, int w, int h) {   /* InvalidateRect можно звать из любого потока */
-    if (!hwnd || hidden || w <= 0 || h <= 0) return;
+    if (!hwnd || hidden || !IsWindowVisible(hwnd) || IsIconic(hwnd) || w <= 0 || h <= 0) return;
     RECT r = { x, y, x + w, y + h };
     InvalidateRect(hwnd, &r, FALSE);
 }
-#define VID_RECTS 9                              /* трансляция + плитки камер (CAM_TILES) */
+#define VID_RECTS 64                             /* трансляция + растр-картинка (просмотр) + превью ленты и аватары списков (GIV_PICS) + плитки камер (CAM_TILES) */
 static int vid_rects(RECT *r) {                 /* области с кадром — текст под ними не рисуется */
     int n = 0;
-    GvPaint g, t[VID_RECTS - 1];
+    GvPaint g;
+#ifdef ASTRA_VIDEO
+    GvPaint t[VID_RECTS - 2];
+#endif
+#ifdef ASTRA_VIDEO
     if (gvid_paint_lock(&g)) { r[n++] = (RECT){ g.x, g.y, g.x + g.w, g.y + g.h }; gvid_paint_unlock(); }
-    int k = gcam_paint_lock(t, VID_RECTS - 1);
+#endif
+    if (giv_paint_lock(&g)) { r[n++] = (RECT){ g.x, g.y, g.x + g.w, g.y + g.h }; giv_paint_unlock(); }
+#ifdef ASTRA_VIDEO
+    int k = gcam_paint_lock(t, VID_RECTS - 2);
     for (int i = 0; i < k; i++) r[n++] = (RECT){ t[i].x, t[i].y, t[i].x + t[i].w, t[i].y + t[i].h };
     gcam_paint_unlock();
+    k = giv_pics_lock(t, VID_RECTS - 2 - k);    /* растровые превью ленты */
+    for (int i = 0; i < k; i++) r[n++] = (RECT){ t[i].x, t[i].y, t[i].x + t[i].w, t[i].y + t[i].h };
+    giv_pics_unlock();
+#endif
     return n;
+}
+/* Слот задевает область перерисовки? Раньше vid_paint() blit'ил ВСЕ слоты на любой
+ * WM_PAINT: один кадр гифки (30 раз в секунду) перерисовывал ещё и все аватары списков
+ * и превью — это и жгло CPU. Красим только то, что реально попало в регион. */
+static bool vp_hit(const RECT *rc, int x, int y, int w, int h) {
+    RECT r = { x, y, x + w, y + h }, t;
+    return IntersectRect(&t, &r, rc) != 0;
 }
 static void vid_blit(HDC dc, const GvPaint *gp) {
     GvPaint g = *gp;
@@ -383,19 +561,114 @@ static void vid_blit(HDC dc, const GvPaint *gp) {
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    SetStretchBltMode(dc, COLORONCOLOR);
+    bool scaled = dw != g.bw || dh != g.bh;
+    SetStretchBltMode(dc, scaled ? HALFTONE : COLORONCOLOR);   /* крупный вид: сглаживать, а не множить пиксели */
+    if (scaled) SetBrushOrgEx(dc, 0, 0, NULL);
     StretchDIBits(dc, dx, dy, dw, dh, 0, 0, g.bw, g.bh, g.buf, &bi, DIB_RGB_COLORS, SRCCOPY);
 }
-static void vid_paint(HDC dc) {
-    GvPaint g, t[VID_RECTS - 1];
-    if (gvid_paint_lock(&g)) { vid_blit(dc, &g); gvid_paint_unlock(); }
-    int k = gcam_paint_lock(t, VID_RECTS - 1);  /* плитки камер */
-    for (int i = 0; i < k; i++) vid_blit(dc, &t[i]);
+static void vid_paint(HDC dc, const RECT *rc) {
+    GvPaint g;
+#ifdef ASTRA_VIDEO
+    GvPaint t[VID_RECTS - 2];
+#endif
+#ifdef ASTRA_VIDEO
+    if (gvid_paint_lock(&g)) { if (vp_hit(rc, g.x, g.y, g.w, g.h)) vid_blit(dc, &g); gvid_paint_unlock(); }
+    int k = gcam_paint_lock(t, VID_RECTS - 2);  /* плитки камер */
+    for (int i = 0; i < k; i++) if (vp_hit(rc, t[i].x, t[i].y, t[i].w, t[i].h)) vid_blit(dc, &t[i]);
     gcam_paint_unlock();
+    k = giv_pics_lock(t, VID_RECTS - 2);        /* растровые превью ленты */
+    for (int i = 0; i < k; i++) if (vp_hit(rc, t[i].x, t[i].y, t[i].w, t[i].h)) vid_blit(dc, &t[i]);
+    giv_pics_unlock();
+#endif
+    if (giv_paint_lock(&g)) { if (vp_hit(rc, g.x, g.y, g.w, g.h)) vid_blit(dc, &g); giv_paint_unlock(); }   /* просмотр/аватар крупно — поверх всего */
 }
 #endif
-static void paint(HDC dc, const RECT *rc, int cl_right) {
-#ifdef ASTRA_VIDEO
+/* Фон клетки сетки (с учётом инверсии A_INV): 0 — цвет темы, 1..255 — палитра окна. */
+static u32 cell_bg(int x, int y) {
+    size_t i = (size_t)y * (size_t)G.cols + (size_t)x;
+    /* В полноэкранном интерфейсе клетка с bg 0 — ещё не нарисованная (только что добавленная
+     * протяжкой окна): фон темы #313338 дал бы серую полосу до ближайшего кадра. */
+    if (G.ui && G.bg[i] == 0) return 0x202225u;
+    u32 f, b;
+    grid_colors(G.at[i], G.fg[i], G.bg[i], &f, &b);
+    return b;
+}
+/* Клетка под картинкой (аватар/значок): её фон — цвет пикселя, а не панели. Источники —
+ * растровый слой окна (крупная картинка) и метка AT_IMG в сетке интерфейса (мелкая картинка
+ * и заглушка, пока она качается). */
+static bool img_cell(int x, int y) {
+    if (ui_img_cell(x, y)) return true;
+    for (int li = 0; li < G.nlay; li++) {
+        const Layer *l = &G.lay[li];
+        if (x >= l->x && x < l->x + l->w && y >= l->y && y < l->y + l->h) return true;
+    }
+    return false;
+}
+static bool plain_cell(int x, int y) {
+    return x >= 0 && y >= 0 && x < G.cols && y < G.rows && !img_cell(x, y);
+}
+/* Фон для хвоста вне сетки. У клетки картинки (аватар, значок) bg — цвет пикселя, а не панели:
+ * если продолжить его за сетку, под аватаркой вылезает цветная «удлинённая» полоса. Обычная
+ * клетка продолжается своим фоном; для клетки картинки берём фон ближайшей обычной клетки в той
+ * же строке (при равенстве — слева). Сверху — запасной путь, если строка целиком картинка. */
+static u32 strip_bg(int x, int y) {
+    if (!G.ui || plain_cell(x, y)) return cell_bg(x, y);
+    int l = -1, r = -1;
+    for (int d = 1; x - d >= 0; d++) if (plain_cell(x - d, y)) { l = x - d; break; }
+    for (int d = 1; x + d < G.cols; d++) if (plain_cell(x + d, y)) { r = x + d; break; }
+    if (l >= 0 && r >= 0) {
+        u32 bl = cell_bg(l, y), br = cell_bg(r, y);
+        if (bl != br) {                          /* разные панели: берём сторону более длинного прогона */
+            int nl = 0, nr = 0;
+            for (int xx = l; xx >= 0 && plain_cell(xx, y) && cell_bg(xx, y) == bl; xx--) nl++;
+            for (int xx = r; xx < G.cols && plain_cell(xx, y) && cell_bg(xx, y) == br; xx++) nr++;
+            return nl >= nr ? bl : br;
+        }
+        return bl;
+    }
+    if (l >= 0) return cell_bg(l, y);
+    if (r >= 0) return cell_bg(r, y);
+    for (int yy = y - 1; yy >= 0; yy--) if (plain_cell(x, yy)) return cell_bg(x, yy);
+    return 0x202225u;
+}
+/* Хвосты клиента, не кратные клетке: при протяжке мышью размер окна произвольный, а сетка
+ * закрывает только cols*cw x rows*chh. Остаток раньше заливался цветом темы #313338 — снизу
+ * появлялась серая полоса (и справа тоже). Красим остаток цветом соседней клетки прогонами:
+ * на обычном кадре это 1-3 ExtTextOutW вместо сотен заливок по клетке. */
+static void edge_paint(HDC dc, const RECT *rc) {
+    if (!G.ch || G.cols < 1 || G.rows < 1) return;
+    const int gw = G.cols * cw, gh = G.rows * chh;
+    int x0 = rc->left > 0 ? rc->left : 0, y0 = rc->top > 0 ? rc->top : 0;
+    if (rc->bottom > gh) {                       /* полоса под последней строкой */
+        int y = gh > y0 ? gh : y0, x = x0;
+        while (x < rc->right) {
+            int col = x / cw;
+            if (col >= G.cols) col = G.cols - 1;
+            int run = (col + 1) * cw;
+            if (col == G.cols - 1 || run > rc->right) run = rc->right;   /* правый хвост — тем же цветом */
+            RECT r = { x, y, run, rc->bottom };
+            fill(dc, &r, strip_bg(col, G.rows - 1));
+            x = run;
+        }
+    }
+    if (rc->right > gw) {                        /* полоса справа от последней колонки */
+        int y = y0, ye = rc->bottom < gh ? rc->bottom : gh;
+        while (y < ye) {
+            int row = y / chh;
+            if (row >= G.rows) row = G.rows - 1;
+            int run = (row + 1) * chh;
+            if (run > ye) run = ye;
+            RECT r = { gw, y, rc->right, run };
+            fill(dc, &r, strip_bg(G.cols - 1, row));
+            y = run;
+        }
+    }
+}
+static void paint(HDC dc, const RECT *rc) {
+    static int pf = -1;
+    if (pf < 0) pf = getenv("ASTRA_PERF") != NULL;
+    double q0 = pf ? qpc_ms() : 0;
+#if defined(ASTRA_VIDEO) || defined(ASTRA_RASTER)
     RECT vr[VID_RECTS];
     int nv = vid_rects(vr);
     bool vid = false;
@@ -404,42 +677,216 @@ static void paint(HDC dc, const RECT *rc, int cl_right) {
         if (!IntersectRect(&t, &vr[i], rc)) continue;   /* область перерисовки видео не задевает — как раньше */
         vid = true;
         if (rc->left >= vr[i].left && rc->top >= vr[i].top && rc->right <= vr[i].right && rc->bottom <= vr[i].bottom) {
-            vid_paint(dc);                       /* новый кадр: перерисовка целиком внутри видео — текст не трогаем */
+            vid_paint(dc, rc);                   /* новый кадр: перерисовка целиком внутри видео — текст не трогаем */
             return;
         }
     }
     if (vid) for (int i = 0; i < nv; i++) ExcludeClipRect(dc, vr[i].left, vr[i].top, vr[i].right, vr[i].bottom);
 #endif
+    double q1 = pf ? qpc_ms() : 0;
     SetBkMode(dc, OPAQUE);
     SetTextAlign(dc, TA_TOP | TA_LEFT | TA_NOUPDATECP);
     HGDIOBJ old = SelectObject(dc, f_norm);
+    /* Подложку на всю область не заливаем: каждая строка рисуется с ETO_OPAQUE и сама
+     * закрывает свои клетки. Сплошная заливка #313338 перед ними давала серую вспышку,
+     * пока кадр (иногда десятки миллисекунд) дорисовывался. Хвосты вне сетки красит edge_paint. */
     int y0 = rc->top / chh, y1 = (rc->bottom + chh - 1) / chh;
     if (y1 > G.rows) y1 = G.rows;
     for (int y = y0 < 0 ? 0 : y0; y < y1; y++) { draw_row(dc, y); if (G.nlay) draw_layers(dc, y); }
-    /* поля справа и снизу (доли клетки) — цветом фона */
-    RECT m1 = { G.cols * cw, rc->top, cl_right, rc->bottom };
-    if (m1.left < m1.right) fill(dc, &m1, G.def_bg);
-    RECT m2 = { rc->left, G.rows * chh, cl_right, rc->bottom };
-    if (m2.top < m2.bottom) fill(dc, &m2, G.def_bg);
+    double q2 = pf ? qpc_ms() : 0;
+    edge_paint(dc, rc);                          /* остаток вне сетки — не серой полосой */
     SelectObject(dc, old);
-#ifdef ASTRA_VIDEO
-    if (vid) { SelectClipRgn(dc, NULL); vid_paint(dc); }
+#if defined(ASTRA_VIDEO) || defined(ASTRA_RASTER)
+    if (vid) { SelectClipRgn(dc, NULL); vid_paint(dc, rc); }
 #endif
+    if (pf) {
+        double q3 = qpc_ms();
+        win_log("paint2: rc=%ld,%ld %ldx%ld rows=%d..%d vid=%.2f rows=%.2f tail=%.2f total=%.2f",
+                rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top, y0, y1,
+                q1 - q0, q2 - q1, q3 - q2, q3 - q0);
+    }
+    if (s_grey_cells) {
+        static i64 t;
+        if (now_ms() - t >= 1000) {
+            t = now_ms();
+            win_log("paint grey: cells=%d first=%d,%d rc=%ld,%ld %ldx%ld rows=%d..%d", s_grey_cells,
+                    s_grey_x, s_grey_y, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top, y0, y1);
+        }
+        s_grey_cells = 0;
+    }
+}
+
+#define GB_SCROLL_MAX 512
+static struct {
+    bool on;
+    int x, w, ytop, ybot, dy, barcol;
+    u8 keep[GB_SCROLL_MAX];
+} s_sc;
+static bool s_sc_arm;                            /* кадр листания: слоты, переехавшие с текстом, не invalidate'им */
+
+void gb_scroll_arm(bool on) { s_sc_arm = on; }
+bool gb_scroll_busy(void) { return s_sc_arm || s_sc.on; }
+bool gb_scroll_ready(void) {                     /* области обновления нет: пиксели окна = прошлый кадр */
+    if (!hwnd || hidden || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    RECT r;
+    return !GetUpdateRect(hwnd, &r, FALSE);
+}
+
+bool gb_scroll_covers(int px, int py, int pw, int ph) {
+    if (!s_sc.on) return false;
+    int l = s_sc.x * cw, t = s_sc.ytop * chh, r = (s_sc.x + s_sc.w) * cw, b = (s_sc.ybot + 1) * chh;
+    return px < r && l < px + pw && py < b && t < py + ph;
+}
+
+void gb_scroll_plan(int x, int w, int ytop, int ybot, int dy, int barcol, const u8 *keep, int nkeep) {
+    if (!hwnd || hidden || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
+    if (dy == 0 || w <= 0 || ybot < ytop || ytop < 0 || ybot >= G.rows) return;
+    if (x < 0 || x + w > G.cols || ybot >= GB_SCROLL_MAX) return;
+    memset(s_sc.keep, 0, sizeof s_sc.keep);
+    int n = nkeep;                               /* маска всего кадра: полоса сдвига + изменившиеся строки */
+    if (n > GB_SCROLL_MAX) n = GB_SCROLL_MAX;
+    if (n > G.rows) n = G.rows;
+    if (keep && n > 0) memcpy(s_sc.keep, keep, (size_t)n);
+    s_sc.x = x; s_sc.w = w; s_sc.ytop = ytop; s_sc.ybot = ybot;
+    s_sc.dy = dy; s_sc.barcol = barcol; s_sc.on = true;
+}
+void gb_scroll_cancel(void) { s_sc.on = false; }
+
+/* Нарисовать строки-полосы из маски (0 — не трогать). */
+static void paint_rows(HDC dc, const u8 *mask, int rows, const RECT *cl) {
+    for (int y = 0; y < rows; ) {
+        if (!mask[y]) { y++; continue; }
+        int e = y + 1;
+        while (e < rows && mask[e]) e++;
+        RECT r = { 0, y * chh, cl->right, e == G.rows ? cl->bottom : e * chh };
+        paint(dc, &r);
+        y = e;
+    }
+}
+
+/* Строки, попавшие в текущую область обновления (аватары/слоты, у которых сменился кадр).
+ * Возвращает число строк, добавленных к маске (диагностика). */
+static int mark_update_rows(u8 *mask, int rows) {
+    int added = 0;
+    HRGN rgn = CreateRectRgn(0, 0, 0, 0);
+    if (!rgn) { memset(mask, 1, (size_t)rows); return rows; }
+    int rt = GetUpdateRgn(hwnd, rgn, FALSE);
+    if (rt == ERROR || rt == NULLREGION) { DeleteObject(rgn); return 0; }
+    DWORD sz = GetRegionData(rgn, 0, NULL);
+    RGNDATA *rd = sz ? malloc(sz) : NULL;
+    if (rd && GetRegionData(rgn, sz, rd)) {
+        const RECT *rr = (const RECT *)rd->Buffer;
+        for (DWORD i = 0; i < rd->rdh.nCount; i++) {
+            int y0 = rr[i].top / chh, y1 = (rr[i].bottom + chh - 1) / chh;
+            if (y0 < 0) y0 = 0;
+            if (y1 > rows) y1 = rows;
+            for (int y = y0; y < y1; y++) if (!mask[y]) { mask[y] = 1; added++; }
+        }
+    } else {
+        memset(mask, 1, (size_t)rows);            /* регион не разобрали - рисуем всё (как раньше) */
+        added = rows;
+    }
+    free(rd);
+    DeleteObject(rgn);
+    return added;
 }
 
 void gb_flush(void) {
     if (!hwnd || !G.dirty) return;
     bool any = false;
+    RECT cl;
+    GetClientRect(hwnd, &cl);
+    /* Кадр листания ленты: пиксели сдвигаем ScrollWindowEx (без invalidate — открывшуюся полосу
+     * и строки с наложением дорисуем сами), ползунок перекрашиваем, UpdateWindow не зовём:
+     * иначе в область обновления попадают аватары, переехавшие с текстом, и GDI перерисовывает
+     * почти все 40 строк (~25 мс на щелчок колеса). */
+    if (s_sc.on && !hidden && IsWindowVisible(hwnd) && !IsIconic(hwnd) && G.rows <= GB_SCROLL_MAX) {
+        int x = s_sc.x, w = s_sc.w, ytop = s_sc.ytop, ybot = s_sc.ybot, dy = s_sc.dy, bc = s_sc.barcol;
+        int sw = w;
+        if (bc == x + w - 1) sw = w - 1;         /* полосу прокрутки не сдвигаем: её заливаем ниже */
+        static u8 mask[GB_SCROLL_MAX];
+        /* Маска кадра: в полосе сдвига — открывшаяся полоса + наложения, вне неё — только
+         * реально изменившиеся строки. G.dirty взведён у всех строк, которые кадр перерисовал
+         * (даже если клетки те же), поэтому его здесь не используем. */
+        memset(mask, 0, sizeof mask);
+        for (int y = 0; y < G.rows; y++) if (s_sc.keep[y]) mask[y] = 1;
+        bool ok = sw > 0;
+        double q0 = qpc_ms(), q1 = q0, q2 = q0;
+        if (ok) {
+            RECT r = { x * cw, ytop * chh, (x + sw) * cw, (ybot + 1) * chh };
+            SetLastError(0);
+            ScrollWindowEx(hwnd, 0, -dy * chh, &r, &r, NULL, NULL, 0);
+            if (GetLastError() != 0) { ok = false; memset(mask + ytop, 1, (size_t)(ybot - ytop + 1)); }
+        }
+        if (!ok) memset(mask + ytop, 1, (size_t)(ybot - ytop + 1));   /* сдвиг не вышел - честно перерисовать ленту */
+        q1 = qpc_ms();
+        HDC dc = GetDC(hwnd);                    /* один DC на заливку полосы прокрутки и докраску строк */
+        if (dc && bc >= x && bc < x + w) {       /* полоса прокрутки: фон клеток кадра (ползунок переехал) */
+            for (int y = ytop; y <= ybot; ) {
+                u32 rgb = cell_bg(bc, y);
+                int e = y + 1;
+                while (e <= ybot && cell_bg(bc, e) == rgb) e++;
+                RECT br = { bc * cw, y * chh, (bc + 1) * cw, e * chh };
+                fill(dc, &br, rgb);
+                y = e;
+            }
+        }
+        q2 = qpc_ms();
+        double q3 = q2;
+        int ex = 0;
+        if (GetUpdateRect(hwnd, NULL, FALSE)) {  /* обычно пусто: на кадре листания все invalidate подавлены */
+            ex = mark_update_rows(mask, G.rows); /* обновившиеся слоты попали в invalidate — их строки тоже */
+            q3 = qpc_ms();
+        }
+        ValidateRect(hwnd, NULL);                /* всё учтено маской: чужой области обновления не оставляем */
+        for (int y = 0; y < G.rows; y++) G.dirty[y] = 0;
+        if (dc) { paint_rows(dc, mask, G.rows, &cl); ReleaseDC(hwnd, dc); }
+        s_sc.on = false;
+        double q4 = qpc_ms();
+        {   static int pf = -1; static double qs, qf, qv, qp, ql; static int qn, qe;
+            static char mb[256];
+            if (pf < 0) pf = getenv("ASTRA_PERF") != NULL;
+            if (pf) {
+                int mo = 0;
+                mb[0] = 0;
+                for (int y = 0; y < G.rows && mo < (int)sizeof mb - 24; ) {
+                    if (!mask[y]) { y++; continue; }
+                    int e = y;
+                    while (e < G.rows && mask[e]) e++;
+                    mo += snprintf(mb + mo, sizeof mb - mo, "%d-%d ", y, e - 1);
+                    y = e;
+                }
+                qs += q1 - q0; qf += q2 - q1; qv += q3 - q2; qp += q4 - q3; qn++; qe += ex;
+                if (!ql) ql = qpc_ms();
+                else if (qpc_ms() - ql >= 800) {
+                    win_log("scrflush: n=%d sw=%.2f fill=%.2f val=%.2f paint=%.2f ex=%.1f mask=%s", qn,
+                            qs / qn, qf / qn, qv / qn, qp / qn, (double)qe / qn, mb);
+                    ql = qpc_ms(); qs = qf = qv = qp = 0; qn = qe = 0;
+                }
+            }
+        }
+        return;
+    }
+    s_sc.on = false;
     for (int y = 0; y < G.rows; ) {
         if (!G.dirty[y]) { y++; continue; }
         int y0 = y;
         while (y < G.rows && G.dirty[y]) G.dirty[y++] = 0;
         if (hidden) continue;                    /* снимок: рисуется целиком в gb_snapshot */
         RECT r = { 0, y0 * chh, G.cols * cw, y * chh };
+        /* Остаток окна вне сетки (доли клетки) не входит в прямоугольник строк. Тянем строку
+         * до края клиента, чтобы он перерисовался тем же кадром: справа — всегда, снизу —
+         * у последней строки (от её цвета зависит полоса под ней). */
+        if (cl.right > r.right) r.right = cl.right;
+        if (y == G.rows && cl.bottom > r.bottom) r.bottom = cl.bottom;
         InvalidateRect(hwnd, &r, FALSE);
         any = true;
     }
-    if (any) UpdateWindow(hwnd);                 /* кадр сразу, не дожидаясь разбора очереди */
+    /* UpdateWindow скрытому окну (старт в трей: автозапуск, --minimized) нельзя: BeginPaint
+     * обрезается пустой видимой областью - кадр рисуется в никуда, а область обновления стирается;
+     * показанное позже окно навсегда белое (WM_PAINT не приходит - нечего перерисовывать).
+     * Пока окно скрыто, область обновления копим: первый показ сам вызовет полную перерисовку. */
+    if (any && IsWindowVisible(hwnd)) UpdateWindow(hwnd);   /* кадр сразу, но только у видимого окна */
 }
 
 /* Окно активно: отметки о прочтении уходят только тогда (без окна — консоль — считаем активным). */
@@ -466,10 +913,18 @@ static bool same_exe(HWND w) {
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
 static bool cap_excl;                           /* скрывать окна из захвата экрана */
+static bool cap_aff;                            /* affinity реально ставился окну в этом запуске */
 static bool cap_apply(HWND w) {
     if (!w) return true;
-    if (!cap_excl) return SetWindowDisplayAffinity(w, WDA_NONE) != 0;
-    return SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) || SetWindowDisplayAffinity(w, WDA_MONITOR);
+    if (!cap_excl) {
+        if (!cap_aff) return true;              /* фантомное окно при загрузке ПК: скрытому окну, которому
+                                                   нечего сбрасывать, вызов SetWindowDisplayAffinity не нужен вовсе */
+        cap_aff = false;
+        return SetWindowDisplayAffinity(w, WDA_NONE) != 0;
+    }
+    bool ok = SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) || SetWindowDisplayAffinity(w, WDA_MONITOR);
+    if (ok) cap_aff = true;
+    return ok;
 }
 bool term_capture_exclude(bool on) { cap_excl = on; return cap_apply(hwnd); }
 void capture_exclude_window(void *w) { if (cap_excl) cap_apply((HWND)w); }
@@ -504,8 +959,15 @@ bool single_instance(void) {
     }
     HANDLE m = CreateMutexW(NULL, FALSE, name);
     if (m && GetLastError() == ERROR_ALREADY_EXISTS) {
+        /* Показывать чужое окно из этого потока нельзя: владелец может ещё не качать сообщения
+         * (загрузка ПК: проверка туннеля VLESS идёт до ~15 с до старта цикла) - окно станет видимым,
+         * белым и с мёртвыми кнопками. Просим владельца: он покажет и отрисует окно сам, когда его
+         * цикл реально работает. */
         HWND w = FindWindowW(L"Astra DS", NULL);
-        if (w && same_exe(w)) { ShowWindow(w, SW_RESTORE); SetForegroundWindow(w); }
+        if (w && same_exe(w)) {
+            win_log("single_instance: SECOND, raise -> 0x%llX", (unsigned long long)(size_t)w);
+            PostMessageW(w, WM_RAISE, 0, 0);
+        } else win_log("single_instance: SECOND, no window yet");
         CloseHandle(m);
         return false;
     }
@@ -574,6 +1036,16 @@ bool open_url_browser(const char *url) {
     return (INT_PTR)ShellExecuteW(NULL, L"open", w, NULL, NULL, SW_SHOWNORMAL) > 32;
 }
 
+/* Показать сохранённый файл в проводнике (папка открыта, файл выбран). Путь приходит только из
+ * нашей же плашки «сохранено»; длиннее 900 байт не берём. */
+bool open_path_location(const char *path) {
+    if (!path || !path[0] || strlen(path) > 900) return false;
+    WCHAR w[1024], cmd[1100];
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 1024)) return false;
+    if (swprintf(cmd, 1100, L"/select,\"%ls\"", w) < 0) return false;
+    return (INT_PTR)ShellExecuteW(NULL, L"open", L"explorer.exe", cmd, NULL, SW_SHOWNORMAL) > 32;
+}
+
 void gb_bell(void) {
     if (!hwnd || hidden) return;
     if (GetForegroundWindow() != hwnd) {
@@ -599,7 +1071,7 @@ bool gb_snapshot(const char *path) {
     if (bm) {
         HGDIOBJ o = SelectObject(mdc, bm);
         RECT all = { 0, 0, w, h };
-        paint(mdc, &all, w);
+        paint(mdc, &all);
         GdiFlush();
         SelectObject(mdc, o);
         WCHAR wp[MAX_PATH];
@@ -766,15 +1238,82 @@ static void on_size(void) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+static void gb_unpark(HWND h);                  /* определение ниже, перед gb_open (фантом при загрузке ПК) */
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SHOWWINDOW) {
+#ifdef ASTRA_VIDEO
+        win_log("WM_SHOWWINDOW wp=%d lp=%d video_shown=%d", (int)wp, (int)lp, gb_video_shown() ? 1 : 0);
+#else
+        win_log("WM_SHOWWINDOW wp=%d lp=%d", (int)wp, (int)lp);
+#endif
+        if (wp) {
+            if (!s_diag_vis) gb_unpark(h);     /* первый показ спаркованного окна: вернуть в рабочую область */
+            ui_dirty();                        /* показ: полный кадр (анимации стояли, пока окно было скрыто) */
+            InvalidateRect(h, NULL, FALSE);
+        }
+    }
+    if (msg == WM_RAISE) {                     /* второй экземпляр: показать окно (его цикл мог ещё не работать) */
+        win_log("WM_RAISE: show");
+        if (!IsWindowVisible(h) || IsIconic(h)) { ShowWindow(h, SW_RESTORE); SetForegroundWindow(h); }
+        else SetForegroundWindow(h);
+        InvalidateRect(h, NULL, FALSE);        /* молот: после показа клиент рисуется целиком */
+        UpdateWindow(h);
+        return 0;
+    }
+    if (g_msg_taskbar && msg == g_msg_taskbar) {   /* панель задач создана (загрузка ПК) или Explorer перезапустился */
+        win_log("TaskbarCreated");
+        tray_del();                                /* tray_added устарел — сбросить и попытаться заново */
+        if (!hidden && (O.tray || app_start_hidden())) tray_add();
+        return 0;
+    }
     switch (msg) {
     case WM_PAINT: {
+#ifdef ASTRA_DIAG
+        static int npaint;
+        npaint++;
+        if (npaint <= 15 || npaint % 500 == 0)
+            win_log("WM_PAINT #%d grid=%d vis=%d", npaint, G.ch != 0, IsWindowVisible(h) ? 1 : 0);
+#endif
         PAINTSTRUCT ps;
+        static int pf4 = -1;
+        if (pf4 < 0) pf4 = getenv("ASTRA_PERF") != NULL;
+        double w0 = pf4 ? qpc_ms() : 0;
         HDC dc = BeginPaint(h, &ps);
-        RECT cl;
-        GetClientRect(h, &cl);
-        if (G.ch) paint(dc, &ps.rcPaint, cl.right);
+        double w1 = pf4 ? qpc_ms() : 0;
+#ifdef ASTRA_DIAG
+        long long t0 = (long long)GetTickCount64();
+#endif
+        if (G.ch) paint(dc, &ps.rcPaint);
+        double w2 = pf4 ? qpc_ms() : 0;
         EndPaint(h, &ps);
+        double w3 = pf4 ? qpc_ms() : 0;
+        if (pf4)
+            win_log("paint4: begin=%.2f paint=%.2f end=%.2f rc=%ld,%ld %ldx%ld",
+                    w1 - w0, w2 - w1, w3 - w2, ps.rcPaint.left, ps.rcPaint.top,
+                    ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top);
+#ifdef ASTRA_DIAG
+        {   /* диагностика: сколько и почём стоит отрисовка окна (видно рядом с render rate) */
+            static long long win_t, win_sum;
+            static int win_n, slow_n;
+            long long dt = (long long)GetTickCount64() - t0;
+            if (dt >= 8 && slow_n < 200) {   /* диагностика: что именно дорого рисуется */
+                slow_n++;
+                win_log("paint slow: rc=%ld,%ld %ldx%ld dt=%lldms lay=%d", ps.rcPaint.left, ps.rcPaint.top,
+                        ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top, dt, G.nlay);
+            }
+            win_n++;
+            win_sum += dt;
+            long long now = (long long)GetTickCount64();
+            if (now - win_t >= 1000) {
+                win_log("paint rate: n=%d avg=%lldms busy=%lldms/s bmp=%lld glyph=%lld", win_n, win_n ? win_sum / win_n : 0, win_sum, s_lay_bmp, s_lay_glyph);
+                win_t = now;
+                win_n = 0;
+                win_sum = 0;
+                s_lay_bmp = s_lay_glyph = 0;
+            }
+        }
+#endif
         return 0;
     }
     case WM_ERASEBKGND: return 1;               /* фон рисует WM_PAINT вместе с текстом: без мерцания */
@@ -797,9 +1336,24 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         DragFinish(hd);
         return 0;
     }
-    case WM_TRAY:                               /* щелчок по значку или по уведомлению — окно на экран */
-        if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == NIN_BALLOONUSERCLICK) { ShowWindow(h, SW_RESTORE); SetForegroundWindow(h); }
+    case WM_TRAY: {                            /* щелчок по значку или по уведомлению — окно на экран */
+        int m = LOWORD(lp);
+        if (m == WM_RBUTTONUP) tray_menu(h);   /* правая кнопка — меню: открыть / выход */
+        else if (m == WM_LBUTTONUP || m == NIN_BALLOONUSERCLICK) tray_show(h);
         return 0;
+    }
+    case WM_HOTKEY:                            /* глобальные клавиши: 1 — показать/спрятать (HK_GSHOW), 2 — микрофон (HK_MIC с Ctrl/Alt) */
+        if (wp == 1) {
+            if (IsWindowVisible(h) && !IsIconic(h)) { tray_add(); if (tray_added) ShowWindow(h, SW_HIDE); }
+            else tray_show(h);
+        } else if (wp == 2) {
+            voice_toggle_mute();               /* работает и без фокуса окна: игра или другая программа */
+            voice_mic_mark();                  /* клавиша глобальная: опрос (50 мс) не должен тогглить второй раз */
+        }
+        return 0;
+    case WM_TIMER:                             /* фоновый тоггл микрофона (voice.c voice_mic_poll): окно может быть скрыто */
+        if (wp == 1) { voice_mic_poll(); return 0; }
+        break;
     case WM_GETMINMAXINFO: {
         RECT r = { 0, 0, 50 * cw, 12 * chh };    /* меньше 50x12 интерфейс не помещается */
         AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
@@ -858,8 +1412,20 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         for (; wheel_acc <= -WHEEL_DELTA; wheel_acc += WHEEL_DELTA) mouse(p.x, p.y, 5, GET_KEYSTATE_WPARAM(wp));
         return 0;
     }
+    case WM_ACTIVATE:
+        if (LOWORD(wp) != WA_INACTIVE) {       /* окно снова в фокусе: догнать кадры, снять паузу Lottie */
+            win_log("WM_ACTIVATE: resume");
+            ui_dirty();
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
     case WM_CLOSE:
-        /* Закрытие окна пользователем = выход, как Ctrl+Q: интерфейс завершится сам и вернёт всё на место. */
+        /* Крестик: настройка «в трей» — спрятать окно и остаться работать (значок в трее остаётся);
+         * иначе — выход, как Ctrl+Q: интерфейс завершится сам и вернёт всё на место. */
+        if (O.tray && prefs()->close_tray) {
+            tray_add();
+            if (tray_added) { ShowWindow(h, SW_HIDE); return 0; }
+        }
         tray_del();
         G.closed = true;
         ShowWindow(h, SW_HIDE);
@@ -870,9 +1436,46 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+/* Фантомное окно при загрузке ПК: окно, рождённое скрытым (автозапуск в трей), получало позицию
+ * в центре экрана, оставаясь невидимым, - и DWM в первые секунды после входа композитит его
+ * непокрашенную (белую) поверхность с рамкой: на экране висит «окно Astra DS» с белым клиентом.
+ * Фикс: такое окно паркуется off-screen (как минимизированные окна, -32000,-32000), а на первый
+ * показ WM_SHOWWINDOW возвращает его в центр рабочей области. */
+static bool parked;                             /* окно спарковано off-screen до первого показа */
+static void gb_place(HWND h, bool park);
+static void gb_unpark(HWND h);
+static void gb_place(HWND h, bool park) {
+    RECT r = { 0, 0, COLS0 * cw, ROWS0 * chh };  /* начальный размер — COLS0 x ROWS0 клеток */
+    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+    int w = r.right - r.left, hh = r.bottom - r.top;
+    if (park) {
+        parked = true;
+        win_log("gb_open: park off-screen");
+        SetWindowPos(h, NULL, -32000, -32000, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+        return;
+    }
+    MONITORINFO mi = { sizeof mi };
+    if (GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) {
+        int mw = mi.rcWork.right - mi.rcWork.left, mh = mi.rcWork.bottom - mi.rcWork.top;
+        if (w > mw) w = mw;
+        if (hh > mh) hh = mh;
+        SetWindowPos(h, NULL, mi.rcWork.left + (mw - w) / 2, mi.rcWork.top + (mh - hh) / 2, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+    } else SetWindowPos(h, NULL, 0, 0, w, hh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void gb_unpark(HWND h) {
+    if (!parked) return;
+    parked = false;
+    win_log("unpark: place to work area");
+    gb_place(h, false);
+}
+
 bool gb_open(bool hide) {
     if (hwnd) return true;
     hidden = hide;
+#ifdef ASTRA_DIAG
+    s_diag_vis = getenv("ASTRA_DIAG_VIS") != NULL;   /* A/B: видимое окно за экраном, без активации */
+#endif
+    win_log("gb_open: hide=%d", hide);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HINSTANCE hi = GetModuleHandleW(NULL);
     WNDCLASSEXW wc = { sizeof wc };
@@ -911,26 +1514,65 @@ bool gb_open(bool hide) {
     DragAcceptFiles(hwnd, TRUE);                /* перетаскивание файла в окно */
     theme_load();
     fonts_make();
-    /* начальный размер — COLS0 x ROWS0 клеток, но не больше рабочей области монитора */
-    RECT r = { 0, 0, COLS0 * cw, ROWS0 * chh };
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
-    int w = r.right - r.left, h = r.bottom - r.top;
-    MONITORINFO mi = { sizeof mi };
-    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-        int mw = mi.rcWork.right - mi.rcWork.left, mh = mi.rcWork.bottom - mi.rcWork.top;
-        if (w > mw) w = mw;
-        if (h > mh) h = mh;
-        SetWindowPos(hwnd, NULL, mi.rcWork.left + (mw - w) / 2, mi.rcWork.top + (mh - h) / 2, w, h, SWP_NOZORDER);
-    } else SetWindowPos(hwnd, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
+    /* начальный размер — COLS0 x ROWS0 клеток; рождённое скрытым окно паркуется off-screen
+     * (фантомное окно при загрузке ПК), обычное — в центр рабочей области монитора */
+    int ash = app_start_hidden();
+    win_log("gb_open: app_start_hidden=%d", ash);
+    gb_place(hwnd, ash != 0);
     on_size();
     if (!G.ch) grid_resize(COLS0, ROWS0);
-    ShowWindow(hwnd, SW_SHOWNORMAL);
-    UpdateWindow(hwnd);
+    if (ash) {                                 /* автозапуск Windows или --minimized: сразу свёрнуто в трей */
+        g_msg_taskbar = RegisterWindowMessageW(L"TaskbarCreated");
+        if (s_diag_vis) {
+            win_log("show: diag VIS off-screen (noactivate)");
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);   /* видимо системе/Windows, но не в фокусе и за экраном */
+        } else {
+        tray_add();
+        if (tray_added) {
+            win_log("show: gb_open tray-hide");
+            ShowWindow(hwnd, SW_HIDE);
+        } else {
+            /* трей ещё не готов (окно рождается раньше панели задач при загрузке ПК): окно НЕ показывать —
+             * оно и так невидимо; значок долбится из gb_pump, панель задач пришлёт TaskbarCreated;
+             * если и за дедлайн не вышел — показать окно (не терять приложение без значка). При
+             * автозапуске панель задач и сеть могут вставать минуту-другую — даём 3 минуты. */
+            tray_deadline = GetTickCount() + (O.autostarted ? 180000 : 30000);
+            tray_retry = GetTickCount();
+        }
+        }
+    } else {
+        g_msg_taskbar = RegisterWindowMessageW(L"TaskbarCreated");
+        win_log("show: gb_open VISIBLE (not start-hidden)");
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        InvalidateRect(hwnd, NULL, FALSE);         /* молот: первый показ рисует клиента целиком */
+        UpdateWindow(hwnd);
+    }
+    hotkey_apply();                            /* глобальные клавиши «показать/спрятать» и микрофон (HK_GSHOW, HK_MIC) */
+    g_hk_change_hook = hotkey_apply;           /* переназначили в настройках — переегистрировать */
+    SetTimer(hwnd, 1, 50, NULL);               /* фоновый тоггл микрофона (voice_mic_poll): Pause/Scroll/мышь
+                                                * ловятся и когда окно не в фокусе или спрятано в трей */
     atexit(gui_atexit);
     return true;
 }
 
 void gb_pump(int timeout_ms) {
+    if (tray_deadline && hwnd && !tray_added) {
+        DWORD now = GetTickCount();
+        if ((int)(now - tray_retry) >= 0) {        /* значок отсутствует: попытка раз в 2 с, панель ещё не готова */
+            tray_retry = now + 2000;
+            tray_add();
+            if (tray_added) tray_deadline = 0;     /* значок дожил — окно остаётся скрытым в трее */
+        }
+        if (tray_deadline && (int)(now - tray_deadline) >= 0) {
+            tray_deadline = 0;
+            if (!IsWindowVisible(hwnd)) {          /* за 3 мин трея так и нет — показать окно, не терять приложение */
+                win_log("show: tray deadline");
+                ShowWindow(hwnd, SW_SHOWNORMAL);
+                InvalidateRect(hwnd, NULL, FALSE); /* молот: полный клиент, даже если регион обновления пуст */
+                UpdateWindow(hwnd);
+            }
+        }
+    }
     if (timeout_ms != 0)
         MsgWaitForMultipleObjectsEx(0, NULL, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     MSG m;

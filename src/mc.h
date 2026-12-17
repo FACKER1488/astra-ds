@@ -117,7 +117,6 @@ typedef struct {
     bool pending;                               /* №128: правила сервера ещё не приняты (писать нельзя) */
     i64 timeout_until;                          /* №127: мой тайм-аут (communication_disabled_until), unix-секунды; 0 — нет */
     char icon[35];                              /* хэш значка сервера: 32 hex или a_+32 hex, иначе "" */
-    i64 joined;                                 /* когда я вступил (joined_at, unix-секунды; 0 — неизвестно) */
 } Guild;
 
 typedef struct {                                /* кто в каком голосовом канале */
@@ -129,6 +128,8 @@ typedef struct {                                /* кто в каком голо
 } VoiceState;
 
 typedef struct { char *emoji; int count; bool me; } Reaction;
+typedef struct { u64 id; char *name; u8 fmt; } Sticker;  /* sticker_items: id для CDN, имя для подписи,
+                                                           fmt — format_type (3 = Lottie: CDN отдаёт только .json) */
 typedef struct Embed Embed;                     /* пакет Б №53 (ниже) */
 typedef struct Poll Poll;                       /* пакет Б №41 (ниже) */
 typedef struct Comps Comps;                     /* пакет Б №55 (ниже) */
@@ -148,6 +149,7 @@ typedef struct {
     u16 voice_secs;                             /* №69: голосовое сообщение (flags 8192) — длина, с; 0 — не голосовое */
     Poll *poll;                                 /* №41: опрос (NULL — нет) */
     Comps *comp;                                /* №55: кнопки и списки бота (NULL — нет) */
+    Sticker *stick; u8 nstick;                  /* стикеры сообщения (sticker_items) */
 } Message;
 
 typedef struct {
@@ -157,10 +159,11 @@ typedef struct {
 
 /* ---- Фаза 4: друзья, новая ЛС, поиск, файлы. API согласован с дизайнером (ui.c). ---- */
 #define MC_SOCIAL 1
-/* Друзья: хранится только id + тип + статус (16 байт на запись), имя и аватар — user_name()/user_avatar(). */
+/* Друзья: id + тип + статус + текущая активность (первая не-custom: тип, имя, время начала ms);
+ * имя и аватар — user_name()/user_avatar(). */
 enum { REL_FRIEND = 1, REL_BLOCKED = 2, REL_IN = 3, REL_OUT = 4 };   /* друг, заблокирован, входящая, исходящая заявка */
 enum { PS_OFFLINE, PS_ONLINE, PS_IDLE, PS_DND };                     /* статус — только у друзей (REL_FRIEND) */
-typedef struct { u64 id; u8 type, status; } Relation;
+typedef struct { u64 id; u8 type, status, act; char actn[40]; i64 act_start; } Relation;   /* act: MLA_*; act_start: 0 — нет */
 
 /* Поиск сообщений: одна страница (<= 25), живёт до search_close(). */
 #define SEARCH_PAGE 25
@@ -172,6 +175,10 @@ typedef struct {
     int total, nhits; SearchHit *hits;          /* total — всего найдено Discord; hits — до 25 */
     int page, page_count;                       /* страница (с 0) и сколько их (по 25) */
 } SearchState;
+
+/* «Печатает сейчас» (TYPING_START, 10 с): до стольких сразу; сообщением от автора — вон. */
+#define TYPING_N 6
+typedef struct { u64 id; char name[64]; i64 until; } Typing;
 
 typedef struct {
     bool ready;
@@ -187,7 +194,7 @@ typedef struct {
     u64 open_ch;
     Message *msgs; int nmsgs, capmsgs;
     bool history_end;
-    char typing_name[64]; i64 typing_until;
+    Typing typing[TYPING_N]; int ntyping;       /* печатает сейчас: самый свежий первым (статусная строка и чат) */
     Relation *rels; int nrels, caprels;         /* отсортированы по id */
     u64 jump_id;                                /* переход к сообщению: его id (подсветить), 0 — нет */
     bool detached;                              /* загружено не до самых новых: плашка «Вернуться к настоящему» */
@@ -223,6 +230,7 @@ typedef struct {
     char name[72];                               /* ник / имя роли (у «В сети»/«Не в сети» пусто — подпись в ui) */
     char text[72];                               /* свой статус или игра (пусто — нет) */
     char avatar[35];                             /* хэш аватара или "" */
+    i64 act_start;                               /* игра/стрим: время начала (ms epoch, 0 — нет) */
 } MemRow;
 void ml_open(u64 guild_id, u64 channel_id);      /* открыт канал (guild_id 0 — ЛС: список закрыть) */
 void ml_close(void);                             /* затереть и освободить */
@@ -232,10 +240,12 @@ const MemRow *ml_row(int index);                 /* NULL — строка ещё
 int ml_online(void);                             /* online_count сервера */
 int ml_member_count(void);                       /* member_count сервера */
 int ml_rows_held(void);                          /* сколько строк участников в памяти (для проверок) */
+i64 ml_act_deadline(void);                       /* ближайшая смена минуты «сколько играет» (wall ms; 0 — никто не играет) */
 Message *msg_find(u64 id, int *idx);
 void chan_label(const Channel *c, char *out, size_t n);
 bool guild_unread(u64 gid, int *mentions);
 bool chan_unread(const Channel *c);
+int store_mentions_total(void);                  /* всего непрочитанных упоминаний (ЛС и @): заголовок окна */
 void store_sort_dms(void);
 int users_gc(bool force);                       /* вытеснить пользователей без ссылок; возврат — сколько удалено */
 int voice_members(u64 channel_id, const VoiceState **out, int max);
@@ -250,6 +260,7 @@ bool store_ready_text(char *s, size_t len, char *resume, size_t rn);
 /* ---- Фаза 4 (store.c, net.c). Записи (rel_accept/rel_remove/dm_open/send_file) — в демо без сети. ---- */
 int rel_list(const Relation **out);             /* все отношения (массив по id); возврат — сколько */
 const Relation *rel_find(u64 uid);              /* NULL — нет отношения */
+i64 rel_act_deadline(void);                     /* то же по друзьям (wall ms; 0 — никто не играет) */
 const char *presence_name(u8 st);               /* "в сети" / "не активен" / "не беспокоить" / "не в сети" */
 void rel_accept(u64 uid);                       /* PUT /users/@me/relationships/uid {} — принять заявку */
 void rel_remove(u64 uid);                       /* DELETE: удалить друга / отклонить / отменить / разблокировать */
@@ -368,6 +379,7 @@ enum { MS_SENT = 0, MS_PENDING = 1, MS_FAILED = 2 };
 #define SEND_NO_PING 4                          /* ответ без упоминания автора */
 #define SEND_NO_MENTIONS 8                      /* никого не упоминать */
 u64 msg_send(u64 cid, const char *text, u64 reply_to, int opts);   /* локальный id (nonce) или 0 */
+void typing_send(u64 cid);                    /* «печатает»: POST /channels/{id}/typing, не чаще раза в 8 с */
 void msg_retry(u64 local_id);
 void msg_discard(u64 local_id);
 /* №127: ограничения отправки в канале cid (всё в unix-секундах, 0 — нет; прошедшее время — тоже 0).
@@ -433,37 +445,8 @@ bool gdm_add(u64 cid, u64 uid, char *err, size_t errn);    /* добавить �
 bool gdm_remove(u64 cid, u64 uid, char *err, size_t errn); /* исключить (только владелец) */
 bool gdm_leave(u64 cid, char *err, size_t errn);           /* выйти из группы */
 /* №2 папки серверов (READY user_settings_proto, поле guild_folders; или старый user_settings.guild_folders) */
-typedef struct { i64 id; char *name; u32 color; bool has_color; int n; u64 *gids; u8 *meta; int nmeta; } GuildFolder;   /* meta — прочие поля папки как пришли */
+typedef struct { i64 id; char *name; u32 color; bool has_color; int n; u64 *gids; } GuildFolder;
 int guild_folders(const GuildFolder **out);                /* число папок (папка из одного сервера без id — просто сервер) */
-/* Полоса серверов в порядке Discord: сверху серверы без записи в guild_folders (новые: позже вступили — выше),
- * дальше по guild_folders. Каждый сервер S.guilds ровно один раз. fk — индекс папки или RAIL_SINGLE / RAIL_NEW. */
-typedef struct { u64 gid; int fk; } RailEnt;
-enum { RAIL_SINGLE = -1, RAIL_NEW = -2 };
-int guild_rail(RailEnt **out);                             /* *out — в куче (free) */
-/* Перестановка: сразу на полосе, затем PATCH /users/@me/settings-proto/1 (только поле 14); отказ — откат и причина.
- * src — сервер; whole — двигать его папку целиком. ref — сервер-ориентир; ref_top — относительно записи верхнего
- * уровня, где ref (его папки целиком), иначе — внутри папки ref. GM_INTO — в конец папки ref; GM_NEWFOLDER —
- * новая папка из ref и src. false — не изменилось (err — причина, если есть). */
-enum { GM_BEFORE, GM_AFTER, GM_INTO, GM_NEWFOLDER };
-bool guild_move(u64 src, bool whole, int how, u64 ref, bool ref_top, char *err, size_t errn);
-void guild_folders_pb(Buf *out);                           /* protobuf PreloadedUserSettings только с полем 14 */
-/* Настройки папки, где сервер gid (только настоящая папка: с id или из нескольких серверов). name: NULL — не менять,
- * "" — убрать название (не длиннее FOLDER_NAME_MAX символов, края без пробелов). color: 0..0xFFFFFF,
- * FOLDER_COLOR_KEEP — не менять, FOLDER_COLOR_DEFAULT — убрать (цвет по умолчанию). Запись и откат — как у guild_move. */
-#define FOLDER_NAME_MAX 100
-#define FOLDER_COLOR_KEEP (-1)
-#define FOLDER_COLOR_DEFAULT (-2)
-bool guild_folder_edit(u64 gid, const char *name, i64 color, char *err, size_t errn);
-bool guild_folder_ungroup(u64 gid, char *err, size_t errn);   /* распустить: серверы остаются на месте по порядку */
-bool guild_unfold(u64 gid, char *err, size_t errn);        /* «Убрать из папки»: сервер — отдельно, сразу после папки */
-bool guild_in_folder(u64 gid);                             /* сервер в папке (не одиночная запись) */
-/* Новая папка из серверов вне папок: на месте ref, в ней ref и src; name - как у guild_folder_edit (пусто - без
- * названия). Новый id, одна запись поля 14, откат при отказе. Окно подтверждения - в ui.c (бросок на сервер). */
-bool guild_folder_create(u64 src, u64 ref, const char *name, char *err, size_t errn);
-bool guild_folder_muted(u64 gid);                          /* все серверы папки, где gid, заглушены */
-int guild_folder_mute(u64 gid, bool mute);                 /* mute_guild каждому серверу папки, где состояние другое */
-void guild_folder_name(u64 gid, char *out, size_t n);         /* название папки целиком (GuildFolder.name — до 64 байт) */
-bool guild_order_busy(void);                               /* запись порядка ещё не подтверждена */
 /* №119 слова-тревоги: только в памяти; сообщение со словом — как упоминание (подсветка и счётчик) */
 void alert_words_set(const char *words);                   /* через запятую, до 16 слов по 32 байта; "" — выключить */
 const char *alert_words(void);
@@ -504,7 +487,7 @@ bool poll_end(u64 cid, u64 mid, char *err, size_t errn);                     /* 
 #define EMB_MAX 3
 #define EMB_BYTES 1024
 enum { EM_AUTHOR, EM_TITLE, EM_URL, EM_DESC, EM_FOOTER, EM_IMAGE, EM_THUMB, EM_PROVIDER, EM_NSTR };
-struct Embed { u32 color; bool has_color; u8 nf; u32 f_inline; char *s; u16 o[EM_NSTR]; u16 fo; };
+struct Embed { u32 color; bool has_color; u8 nf; u32 f_inline; char *s; u16 o[EM_NSTR]; u16 fo; u16 iw, ih; };
 const char *embed_str(const Embed *e, int k);                                /* "" — нет */
 bool embed_field(const Embed *e, int i, const char **name, const char **value, bool *inl);
 /* №57 слеш-команды: индекс по требованию (при вводе «/»), только для открытого канала, до cmds_close.
@@ -535,7 +518,12 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "0.2.9"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.0.1"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#ifdef ASTRA_VIDEO
+#define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
+#else
+#define ASTRA_VERSION_DISPLAY ASTRA_VERSION
+#endif
 enum { UP_IDLE, UP_CHECKING, UP_NONE, UP_AVAILABLE, UP_DOWNLOADING, UP_READY, UP_FAILED };
 typedef struct {
     int phase;                                  /* UP_* */
@@ -558,8 +546,7 @@ bool update_restart(void);                      /* «Перезапустить�
 void update_service(void);                      /* главный цикл */
 const UpdateState *update_state(void);
 bool update_demo(const char *phase);            /* --demo-update=available|confirm|downloading|ready|failed (только --demo) */
-void update_auto_set(bool on);                  /* настройка «проверять обновления при запуске» (по умолчанию да) */
-bool update_auto(void);
+/* автообновление отключено полностью (update_check(false) — no-op); проверка и замена — только вручную */
 int update_selftest(void (*check)(bool ok, const char *what));
 /* ---- Очередь 1 аналитика ---- */
 /* №103/104 свой статус со сроком и текстовый статус. presence_set_for: статус на minutes (0 — бессрочно), по
@@ -595,7 +582,10 @@ bool guild_rules_accept(u64 gid, char *err, size_t errn);
 enum { NOTIFY_OFF = 0, NOTIFY_PLAIN = 1, NOTIFY_TEXT = 2 };
 void notify_set(int mode);
 int notify_mode(void);
+const char *sound_msg_diag(char *out, size_t outn);   /* «Проверить звук»: NULL - сигнал запущен, иначе причина молчания;
+                                                      * out/outn - устройство вывода (может быть NULL); молчит, пока играет звонок */
 void plat_notify(const char *title, const char *text);   /* окно Windows / notify-send; без окна — ничего */
+void plat_flash(bool until_focus);              /* мигать значком панели задач; until_focus — пока окно не поднимут */
 extern void (*g_notify_hook)(const char *title, const char *text);   /* selftest */
 /* №93 архив веток канала: страница через forum_state() (те же ForumPost), forum_close — закрыть */
 void threads_archived_open(u64 cid);
@@ -611,6 +601,7 @@ const ThreadMembers *thread_members_state(void);
 /* №112 имя группы ЛС; №113 свой профиль: отображаемое имя (1..32, NULL — не менять), «о себе» (<= 190, NULL — не менять) */
 bool gdm_rename(u64 cid, const char *name, char *err, size_t errn);
 bool profile_me_set(const char *display_name, const char *bio, char *err, size_t errn);
+bool profile_avatar_set(const char *path, char *err, size_t errn);   /* NULL/"" — убрать аватар */
 
 #define MC_PACKV 1
 /* №120 фильтр слов: сообщение со словом сворачивается (только в памяти, как слова-тревоги) */
@@ -637,6 +628,11 @@ int voice_ptt_bound(void);
 /* №141: VK клавиши из события окна (назначение рации; боковые кнопки мыши — K_MOUSE button 8/9).
  * Только Windows; на Linux — запасной перевод в ui.c (weak), глобальной рации там нет. */
 bool plat_key_down(int vk);                     /* №141: зажата ли клавиша (печатные — только при окне в фокусе; Linux — false) */
+/* Вся комбинация нажата физически (фоновый опрос микрофона, voice_mic_poll): модификаторы + главная
+ * клавиша. Вне фокуса окна ловится ЛЮБАЯ назначенная клавиша (нажатие проходит насквозь - чужие
+ * программы его не теряют); Ctrl/Alt-сочетания — false (RegisterHotKey в gui_win.c), в фокусе —
+ * false (ловит обычный ввод, иначе двойной тоггл). Linux — false. */
+bool plat_combo_down(const Key *k);
 void plat_key_name(int vk, char *out, size_t n);/* имя клавиши по-человечески ("" — нет) */
 /* №142 авточувствительность: порог = шумовой фон + 9 дБ (в пределах -60..-20), считается в звонке */
 void voice_vad_auto(bool on);
@@ -698,12 +694,17 @@ const char *invite_risk_text(void);             /* текст разового �
 void invite_risk_ack(void);                     /* пользователь согласился (до выхода из программы) */
 bool invite_open_browser(void);                 /* открыть https://discord.gg/КОД в браузере (только проверенный код) */
 bool open_url_browser(const char *url);         /* gui_win.c / main.c: системный браузер; только https://discord.gg/ и discord.com/invite/ */
+/* Показать файл в системном файловом менеджере (папка с файлом, файл выбран). Только путь из
+ * нашей плашки «сохранено»: gui_win.c (проводник) / plat_posix.c (xdg-open). */
+bool open_path_location(const char *path);
 void invite_open(const char *code_or_url);      /* GET /invites/{code}?with_counts=true */
 const InviteState *invite_state(void);
 void invite_join(void);                         /* ТОЛЬКО по явному подтверждению; капча — net_captcha */
 void invite_close(void);
 void invite_create(u64 channel_id, int max_age_s, int max_uses);   /* 0 — бессрочно / без лимита */
 const char *invite_created(void);               /* "https://discord.gg/КОД" или NULL */
+bool invite_busy(void);                         /* POST в полёте: повторные щелчки не создают новых */
+const char *invite_error(void);                 /* текст ошибки последней попытки ("" — нет) */
 
 
 /* ======================= net.c ======================= */
@@ -717,6 +718,7 @@ void http_async(const char *method, const char *path, const char *body, HttpCb c
 void http_async_hdr(const char *method, const char *path, const char *body, const char *hdr, HttpCb cb, void *ctx);   /* + один заголовок */
 /* запрос не раньше чем через delay_ms (повтор поиска при 202) */
 void http_async_delayed(const char *method, const char *path, const char *body, HttpCb cb, void *ctx, int delay_ms);
+bool net_download_file(const char *url, const char *dst, char *err, size_t errn);   /* «Сохранить в файл»: вложение -> dst (блокирует) */
 bool http_busy(void);
 /* Капча на любом REST-запросе (net.c): запрос ждёт, пока пользователь пройдёт проверку в окне captcha.c. */
 typedef struct {
@@ -795,14 +797,17 @@ void voice_join(u64 guild_id, u64 channel_id);
 void voice_leave(void);
 void voice_toggle_mute(void);
 void voice_toggle_deaf(void);
+void voice_mic_mark(void);                       /* WM_HOTKEY отработал нажатие: опрос клавиши не тогглит второй раз */
+/* Фоновый опрос клавиши микрофона (таймер окна gui_win.c, 50 мс): тоггл срабатывает и когда окно
+ * не в фокусе (игра и т. п.). Глобально ловятся только непечатные клавиши (Pause, Scroll Lock,
+ * кнопки мыши 4/5 — plat_combo_down); Ctrl/Alt+клавиша — RegisterHotKey (gui_win.c). */
+void voice_mic_poll(void);
 void voice_set_volume(u64 user, float vol);
 float voice_get_volume(u64 user);
-/* звук чужой трансляции при просмотре: своя громкость 0..2 (отдельно от голоса того же человека) и «выключен»;
- * сохраняется с настройками голоса (sv=ID:pct, выключенный — sv=ID:pct:m) */
-void voice_stream_volume_set(u64 user, float vol);
+/* Громкость звука ТРАНСЛЯЦИИ (демки): свой ключ на автора, ничего не общего с голосом участника —
+ * выключили звук демки, а его микрофон в звонке по-прежнему слышен (и наоборот). */
+void voice_set_stream_volume(u64 user, float vol);
 float voice_stream_volume(u64 user);
-void voice_stream_mute_set(u64 user, bool mute);
-bool voice_stream_muted(u64 user);
 void voice_vad_adjust(int delta_db);
 int voice_vad_db(void);
 void voice_ptt(bool down);
@@ -863,11 +868,13 @@ typedef struct Audio Audio;
 Audio *audio_open(const char *mic_hint, const char *out_hint, char *err, size_t errn);
 Audio *audio_open_out(const char *out_hint, char *err, size_t errn);   /* только вывод (микрофон не открывается) */
 void audio_close(Audio *a);
+void audio_out_last(char *out, size_t n);        /* последняя попытка открыть вывод: устройство и коды шагов */
 int audio_waitables(Audio *a, Waitable *out, int max);
 /* Забрать накопленный звук микрофона: кадры по 960 моно-сэмплов (20 мс, 48 кГц). */
 bool audio_read_frame(Audio *a, int16_t *pcm960);
 /* Сколько стерео-кадров (48 кГц) устройство вывода готово принять, и отдать их. */
 int audio_render_space(Audio *a);
+int audio_render_padding(Audio *a);              /* кадров в буфере вывода ещё не сыграно (-1: ошибка) */
 int audio_render_queued(Audio *a);               /* кадров уже в устройстве (держим ~50 мс по часам устройства) */
 void audio_render_write(Audio *a, const int16_t *stereo, int frames);
 bool audio_lost(Audio *a);                      /* устройство отключили */
@@ -878,6 +885,7 @@ void ui_init(void);
 void ui_shutdown(void);
 void ui_handle_input(void);
 void ui_dirty(void);
+void ui_dirty_anim(void);                        /* грязно только от анимации растра: без перестройки интерфейса */
 void ui_notice_clear(void);
 void ui_render_if_dirty(void);
 void ui_notice(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -894,6 +902,7 @@ void ui_feed_key(const Key *k);
 void ui_login_begin(bool vless_step);
 bool ui_login_active(void);
 int selftest(void);
+int selftest_img_limits(void);                   /* --imgtest: только пределы анимаций */
 int selftest_gateway(void);
 int selftest_keyring(void);
 extern bool g_quit;
@@ -939,14 +948,16 @@ void voicefx_cycle(void);                       /* выкл -> ниже -> вы�
 void voicefx_process(int16_t *mono, int n);     /* голосовой поток: кадр микрофона 48 кГц до Opus */
 
 /* ======================= panic.c: паник-кей (разработчик голоса) =======================
- * Тройное нажатие выбранной клавиши (за 1,5 с): затереть токен и ссылку VLESS в памяти, удалить их
- * из хранилища, погасить голос и туннель, очистить экран и буфер прокрутки, выйти. Аккаунт не трогается. */
+ * Тройное нажатие выбранной клавиши (за 1,5 с). В video-сборке окно исчезает из захвата экрана
+ * (снимки и трансляции его не видят, на своём мониторе остаётся); токены и клиент не трогаются.
+ * panic_now() — прежняя полная паника для --panic (стереть токен и ссылку VLESS, выйти).
+ * Аккаунт не трогается. */
 bool panic_init(const char *key_name);          /* "F12", "Ctrl+X", ...; false — не распознано */
+bool panic_set_combo(const Key *k);             /* назначить из «Горячих клавиш» (Key -> panic_init) */
 const char *panic_key_name(void);               /* "" если не задан */
-/* Скармливать каждое нажатие. true — это паник-клавиша и нажатие засчитано в серию (вызывающий
- * откладывает её обычное действие до 1,5 с: на третьем нажатии произойдёт паника, и отложенное не
- * выполнится). false — не паник-клавиша (серия сбрасывается). На третьем нажатии не возвращается. */
-bool panic_key(const Key *k);
+/* Скармливать каждое нажатие: 0 — не паник-клавиша (серия сбрасывается); 1 — нажатие засчитано,
+ * обычное действие отложить до 1,5 с; 2 — паника сработала, это нажатие и отложенные выбросить. */
+int panic_key(const Key *k);
 void panic_now(void);                           /* не возвращается */
 void voice_panic_stop(void);                    /* паника: заглушить голос без ожидания потока */
 int panic_selftest(void (*check)(bool ok, const char *what));
@@ -968,13 +979,66 @@ void cli_open_dm(u64 channel_id);               /* из ui_open_dm при O.cli 
 /* ======================= настройки (main.c) ======================= */
 typedef struct {
     bool no_save, invisible, typing, no_ack, demo, logout, ptt, hq, cli, vless_ask, no_vless, no_images;
-    bool tray;                                  /* --tray: свернуть окно — в значок трея (Windows) */
+    bool selftest;                              /* --selftest: ui-флоу без пользователя — системные диалоги не открывать */
+    bool tray;                                  /* трей включён (по умолчанию; снимается --no-tray или настройкой) */
+    bool no_tray;                               /* --no-tray: значок в трее не ставим и крестик сворачивает */
+    bool minimized;                             /* --minimized: сразу запустить свёрнутым в трей */
+    bool autostarted;                           /* --autostarted: запущен автозапуском Windows (свёрнут) */
     bool no_update;                             /* --no-update: не проверять обновления */
     const char *panic;                          /* --panic=КЛАВИША */
     const char *voice;                          /* --voice=low|high */
     const char *mic, *out;
 } Opts;
 extern Opts O;
+
+/* ======================= pref.c: настройки программы и горячие клавиши =======================
+ * Хранение — запись «app» системного хранилища (как «voice»); загрузка — prefs_load() один раз при
+ * старте (после logout-обработки), сохранение — prefs_save() при изменении в интерфейсе.
+ * Горячие клавиши: hk_match(действие, нажатая клавиша) вместо прежних жёстких проверок; назначение
+ * — hk_set (проверяет допустимость), сброс к умолчаниям — hk_reset(). Кириллическая раскладка
+ * сравнивается по позиции QWERTY (Ctrl+Л == Ctrl+K). Глобальная клавиша HK_GSHOW (показать окно)
+ * — RegisterHotKey в gui_win.c (вызывается hk_combo(HK_GSHOW) в конце gb_open). Клавиша микрофона
+ * HK_MIC глобальна сама (gui_win.c: Ctrl/Alt+клавиша — RegisterHotKey; Pause/Scroll/кнопки мыши —
+ * фоновый опрос voice_mic_poll, печатные клавиши вне окна не опрашиваются — решение Р-1/Р-2). */
+enum { HK_QS, HK_FIND, HK_INBOX, HK_QUIT, HK_FULL, HK_HELP, HK_MIC, HK_SND, HK_LEAVE,
+       HK_CALL, HK_ANSWER, HK_DECLINE, HK_VFX, HK_PTT, HK_VADDN, HK_VADUP, HK_GSHOW, HK_PANIC, HK_N };
+typedef struct {
+    bool tray;          /* сворачивать в трей (кнопка минус) */
+    bool close_tray;    /* крестик окна — в трей, а не выход */
+    bool sound;         /* звук уведомлений (короткий сигнал) */
+    bool autostart;     /* запускать вместе с Windows */
+    bool start_hidden;  /* при автозапуске — сразу свёрнуто в трей */
+    int notify;         /* режим уведомлений NOTIFY_* (store.c) */
+    int photo;          /* картинки: 0 мелкие, 1 крупные (по умолчанию), 2 выкл */
+    bool media;         /* стикеры и GIF в ленте (по умолчанию включены) */
+    bool stickopt;      /* «Оптимизация стикера»: вкл — рендер стикера упрощённый (меньше ресурсов, чуть хуже),
+                         * выкл — полное качество (Discord-эмуляция). По умолчанию вкл. */
+    bool stickheavy;    /* «Поддержка тяжёлых стикеров»: вкл — тяжёлые анимации (GIF-вложения, APNG/Lottie-
+                         * стикеры) качаются и играют в безопасных потолках (8 МБ / 4 МБ .json, кадры
+                         * выборкой); выкл — прежние жёсткие пределы 2 МБ и 100 кадров. По умолчанию вкл. */
+    bool chatimg;       /* «Загружать картинки в чате (бета)»: вкл — статические картинки-вложения в
+                         * ленте рисуются сразу растром (K_BG, как GIF/эмбеды), выкл — прежняя
+                         * заглушка «[Картинка]» до щелчка. По умолчанию выкл. */
+    bool hwdec;         /* аппаратное декодирование видео (D3D11VA): меньше нагрузки на ЦП при
+                         * просмотре трансляции; без поддержки на ПК автоматически софт */
+} AppPrefs;
+AppPrefs *prefs(void);
+void prefs_load(void);
+void prefs_save(void);
+void prefs_wipe(void);                          /* паник-кей: запись «app» стереть, автозапуск снять */
+void prefs_apply(void);                         /* трей, режим уведомлений, автозапуск (реестр) */
+void img_photo_apply(void);                     /* включить/выключить img.c по настройке картинок */
+bool app_start_hidden(void);                    /* старт сразу свёрнутым в трей */
+const Key *hk_combo(int action);                /* текущее сочетание действия (0..HK_N-1) */
+bool hk_match(int action, const Key *k);        /* эта клавиша — назначенное действие? */
+bool hk_set(int action, const Key *k);          /* назначить; false — сочетание недопустимо */
+bool hk_is_default(int action);
+void hk_reset(void);
+const char *hk_key_name(const Key *k);          /* «Ctrl+K», «Alt+Enter», «F5» (указатель в статике) */
+u32 hk_latin(u32 cp);                           /* ЙЦУКЕН -> QWERTY (код символа); латиница — как есть */
+extern void (*g_hk_change_hook)(void);          /* HK_GSHOW/HK_MIC переназначены: переегистрация RegisterHotKey
+                                                 * (gui_win.c; на других системах не ставится) */
+int prefs_selftest(void (*check)(bool ok, const char *what));
 
 /* ======================= demo.c ======================= */
 void demo_load(void);

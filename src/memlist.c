@@ -182,11 +182,14 @@ static void ml_groups(const cJSON *arr) {
     }
     ML.total = tot > ML_MAXIDX ? ML_MAXIDX : (int)tot;
 }
-/* Что показать под именем: свой статус (тип 4) главнее, иначе первая игра/музыка/трансляция. */
+/* Что показать под именем: свой статус (тип 4) главнее, иначе первая игра/музыка/трансляция —
+ * с временем начала (timestamps.start, ms epoch), чтобы считать «сколько играет».
+ * Пустой activities (перестал играть) — активность сбрасывается. */
 static void ml_activity(MemRow *r, const cJSON *pres) {
     static const u8 KIND[6] = { MLA_PLAY, MLA_STREAM, MLA_LISTEN, MLA_WATCH, MLA_CUSTOM, MLA_COMPETE };
     const char *best = NULL;
     u8 kind = MLA_NONE;
+    i64 start = 0;
     int k = 0;
     const cJSON *a;
     cJSON_ArrayForEach(a, jget(pres, "activities")) {
@@ -195,16 +198,17 @@ static void ml_activity(MemRow *r, const cJSON *pres) {
         if (ty < 0 || ty > 5) continue;
         if (ty == 4) {
             const char *st = jstr(a, "state");
-            if (st && *st) { best = st; kind = MLA_CUSTOM; break; }
+            if (st && *st) { best = st; kind = MLA_CUSTOM; start = 0; break; }
             continue;
         }
         const char *nm = jstr(a, "name");
-        if (!best && nm && *nm) { best = nm; kind = KIND[ty]; }
+        if (!best && nm && *nm) { best = nm; kind = KIND[ty]; start = jint(jget(a, "timestamps"), "start", 0); }
     }
     r->act = kind;
     r->text[0] = 0;
     if (best) ml_copy(r->text, sizeof r->text, best);
-    if (!r->text[0]) r->act = MLA_NONE;
+    if (!r->text[0]) { r->act = MLA_NONE; start = 0; }
+    r->act_start = start;
 }
 static bool ml_member(MemRow *r, const cJSON *m, const Guild *g) {
     const cJSON *u = jget(m, "user");
@@ -377,6 +381,19 @@ int ml_total(u64 cid) {
 int ml_online(void) { return ML.online; }
 int ml_member_count(void) { return ML.members; }
 int ml_rows_held(void) { return ML.n; }
+/* Ближайшая смена минуты «сколько играет» у участников списка (wall ms; 0 — никто не играет). */
+i64 ml_act_deadline(void) {
+    i64 best = 0;
+    for (int i = 0; i < ML.n; i++) {
+        const MemRow *r = &ML.rows[i].r;
+        if (r->kind != MLR_MEMBER || r->act == MLA_NONE || r->act == MLA_CUSTOM || !r->act_start) continue;
+        i64 el = (wall_ms() - r->act_start) / 60000 + 1;
+        if (el < 1) el = 1;
+        i64 d = r->act_start + el * 60000;
+        if (!best || d < best) best = d;
+    }
+    return best;
+}
 const MemRow *ml_row(int idx) {
     if (!ML.gid || idx < 0 || idx >= ML.total) return NULL;
     int pos = 0;

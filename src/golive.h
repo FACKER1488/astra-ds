@@ -35,10 +35,9 @@ typedef struct { bool running, session_ready, have_vssrc, dave, dave_on, udp; in
                  char host[128]; int port, curl_rc, ws_close; long long dave_ok, dave_fail, pli, nack, rtx; } VStreamInfo;
 void voice_stream_info(VStreamInfo *o);         /* --livetest: состояние соединения трансляции (без секретов) */
 void voice_stream_frame(const u8 *annexb, size_t n, bool keyframe, u32 ts90k);
+int voice_stream_queued(void);                   /* бэкпрешер: очередь пейсера - источнику лучше не кодировать лишний кадр */
 void voice_stream_audio(const u8 *opus, size_t n, u32 ts48k);   /* звук трансляции: кадр Opus 20 мс, отметка 48 кГц */
 int voice_stream_selftest(void (*check)(bool ok, const char *what));
-/* op 12 трансляции (ssrc и качество эфира: размер, к/с, max_bitrate в бит/с; нули - 720p30): длина или -1 */
-int voice_stream_op12_json(char *b, size_t n, unsigned audio_ssrc, unsigned video_ssrc, unsigned rtx_ssrc, int w, int h, int fps, int max_bps);
 void golive_vstatus(int voice_phase, const char *err);   /* состояние соединения трансляции (VS_*) -> GL_*/
 /* Просмотр чужой трансляции (зритель): op 20 STREAM_WATCH -> STREAM_CREATE/SERVER_UPDATE -> своё соединение. */
 enum { GW_OFF, GW_WAIT, GW_CONNECTING, GW_LIVE, GW_FAILED };
@@ -47,7 +46,7 @@ typedef struct {
     int w, h;                                   /* размер кадра после обрезки (0 — ещё не было SPS) */
     bool e2ee;                                  /* кадры проходят через DAVE (сессия E2EE есть) */
     bool unsupported;                           /* поток не Constrained Baseline: «формат не поддерживается» */
-    long long frames, shown, lost, dave_fail, dec_err, pli;   /* собрано / показано / выброшено / DAVE / декодер / запросы PLI */
+    long long frames, shown, lost, dave_fail, dec_err, pli, qfull;   /* собрано / показано / выброшено / DAVE / декодер / PLI / очередь переполнена */
     size_t bytes;                               /* память видео сейчас: декодер + буферы сборки + растр экрана, Б */
 } GoVideoStats;
 typedef struct { int phase; u64 user; char err[128]; long long apkts, vpkts; GoVideoStats v; } GoWatchState;
@@ -56,7 +55,7 @@ void golive_unwatch(void);
 void golive_wstate(GoWatchState *out);
 void golive_wstatus(int voice_phase, const char *err);
 /* author — автор трансляции (из ключа): только его SSRC (op 12) и его ключ DAVE принимаются для видео */
-bool voice_watch_start(const char *endpoint, const char *token, const char *server_id, u64 author, bool wide, char *err, size_t errn);
+bool voice_watch_start(const char *endpoint, const char *token, const char *server_id, u64 rtc_channel_id, u64 author, bool wide, char *err, size_t errn);
 /* Набор кодеков зрителя в op 1. По умолчанию — только самые дешёвые (H264, VP8: официальный автор иначе сам выбирает
  * AV1 — дороже); широкий (все 5) — откат, если в дешёвом наборе просмотр не работает (golive_fallback). */
 #define VC_CHEAP ((1u << VC_H264) | (1u << VC_VP8))
@@ -75,6 +74,7 @@ typedef struct {
 } WatchFbIn;
 int golive_fallback(const WatchFbIn *s);
 bool voice_watch_take_wide(void);               /* главный поток: поток зрителя просит широкий набор (один раз) */
+bool voice_watch_take_rewatch(void);            /* главный поток: поток зрителя просит переподключение (автор не отдаёт IDR) */
 void voice_watch_stop(void);
 void voice_watch_counts(long long *apkts, long long *vpkts);
 void voice_watch_vstats(GoVideoStats *o);       /* снимок счётчиков видео (из любого потока) */
@@ -120,9 +120,17 @@ int golive_fallback_selftest(void (*check)(bool ok, const char *what));   /* н�
 /* ---- Видео-декодер (src/viddec.c): FFmpeg libavcodec h264/hevc/vp8/vp9 + dav1d (AV1), однопоточный ---- */
 typedef struct VidDec VidDec;
 enum { VD_NONE, VD_PIC, VD_ERR, VD_UNSUPPORTED };
-typedef struct { const u8 *p[3]; int s[3]; int w, h, bits; bool corrupt; } VidPic;   /* corrupt — декодер сообщил ошибку/скрытие в кадре */   /* 4:2:0, 8 или 10 бит (тогда u16 на отсчёт) */
+typedef struct {
+    const u8 *p[3]; int s[3]; int w, h, bits; bool corrupt;   /* corrupt — декодер сообщил ошибку/скрытие в кадре */
+    bool gpu;                                   /* кадр остался на GPU: p/s пусты, показывать через vidgpu_frame */
+    const void *hwframe;                         /* AVFrame* (AV_PIX_FMT_D3D11), действителен до vdec_done/следующего кадра */
+    void *device, *context;                      /* ID3D11Device / ID3D11DeviceContext декодера (не свои ссылки) */
+} VidPic;                                        /* 4:2:0, 8 или 10 бит (тогда u16 на отсчёт) */
 VidDec *vdec_new(int codec);
 void vdec_free(VidDec *d);                      /* кадры декодера затираются и освобождаются */
+/* GPU-показ: кадр не забирать в системную память, а отдавать текстурой (только крупный вид трансляции;
+ * камера и плитки остаются на CPU-пути). Выключение в любой момент — со следующего кадра старый путь. */
+void vdec_gpu(VidDec *d, bool on);
 /* f — кадр (H26x — Annex B), за ним >= 64 Б запаса (нули); skip_nonref — не успеваем: неопорные пропустить.
  * Картинка в *o действительна до следующего вызова. */
 int vdec_frame(VidDec *d, const u8 *f, size_t n, bool skip_nonref, VidPic *o);
@@ -137,15 +145,29 @@ int vdec_selftest(void (*check)(bool ok, const char *what));
  * g_video_supported — true только в оконном режиме с растром (не --tui/--cli). */
 void g_video_area(int x, int y, int w, int h);
 bool g_video_supported(void);
-/* поток зрителя: кадр I420 -> BGRA с масштабом (ближайший сосед, пропорции, поля — чёрные) в общий буфер
- * под мьютексом, перерисовка только области видео, не чаще 15 к/с. false — область скрыта (кадр не нужен). */
+/* поток зрителя: кадр I420 -> BGRA с фильтрацией (антиалиасинг при уменьшении, билинейно при увеличении;
+ * пропорции, поля — чёрные) в общий буфер под мьютексом, перерисовка только области видео, до 100 к/с.
+ * false — область скрыта (кадр не нужен). */
 bool gvid_put_i420(const u8 *y, const u8 *u, const u8 *v, int ys, int uvs, int w, int h);
 bool gvid_put_pic(const VidPic *p);             /* то же для VidPic (8 или 10 бит) */
 bool gvid_wanted(void);                         /* область видна сейчас (иначе кадры можно не декодировать) */
+bool gb_video_shown(void);                      /* окно показано (не свёрнуто/не в трее); из любого потока (gui_win.c/gui_x11.c) */
 void gvid_open(void);                           /* главный поток: начало просмотра */
 void gvid_area_px(int *pw, int *ph);            /* размер области видео сейчас, пиксели (0 — скрыта) */
 void gvid_close(void);                          /* главный поток: конец просмотра — растр затереть и освободить */
 size_t gvid_bytes(void);
 int gvid_selftest(void (*check)(bool ok, const char *what));   /* быстрая конверсия против точной */
+
+/* ---- GPU-показ трансляции (src/vidgpu.c + vidgpu_dc.cpp, Windows): кадр не покидает GPU ---- */
+size_t vidgpu_bytes(void);
+bool vidgpu_ok(void);                           /* GPU-показ не выключился из-за ошибки */
+void vidgpu_begin(void);                        /* начался просмотр (любой поток): визуал можно показывать */
+void vidgpu_area(int x, int y, int w, int h);   /* главный поток: прямоугольник видео в клиентских пикселях (0 — скрыт) */
+void vidgpu_hide(void);                         /* спрятать (любой поток): визуал снимет главный в vidgpu_area */
+void vidgpu_put_cpu(void);                      /* поток показа: кадр ушёл в растр окна — GPU-визуал больше не показывать */
+void vidgpu_close(void);                        /* конец просмотра (любой поток): освободить swapchain, визуал — главный */
+/* поток декодера: показать кадр D3D11 (NV12/P010); false — GPU-показ сломался, звать vidgpu_reset и старый путь */
+bool vidgpu_frame(const void *hwframe, void *device, void *context, int w, int h, int bits);
+void vidgpu_reset(void);                        /* поток декодера: перед vdec_free — отпустить ресурсы устройства */
 #endif
 #endif

@@ -6,6 +6,8 @@
 #include <windows.h>
 #include <wincred.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <commdlg.h>
 #include <werapi.h>
 #include <avrt.h>
 #include <process.h>
@@ -14,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include "plat.h"
 #include "gui.h"
 
@@ -110,8 +113,55 @@ size_t plat_private_bytes(void) {
 
 /* ---------- процесс ---------- */
 static void (*g_on_crash)(void);
+#ifdef ASTRA_DIAG
+/* Диагностика: записать исключение и стек в winlog.txt напрямую (без мьютексов — могли умереть под ними). */
+static void diag_crash_log(EXCEPTION_POINTERS *ep) {
+    char buf[1600];
+    int n = 0;
+    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    void *addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : NULL;
+    HMODULE mod = NULL;
+    char modname[MAX_PATH] = "?";
+    unsigned long long rva = 0;
+    if (addr && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)addr, &mod) && mod) {
+        GetModuleFileNameA(mod, modname, sizeof modname);
+        rva = (unsigned long long)((const char *)addr - (const char *)mod);
+        char *base = strrchr(modname, '\\');
+        if (base) memmove(modname, base + 1, strlen(base + 1) + 1);
+    }
+    n += snprintf(buf + n, sizeof buf - (size_t)n,
+                  "[diag crash] code=0x%08lx addr=%p module=%s rva=0x%llx",
+                  (unsigned long)code, addr, modname, rva);
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
+        n += snprintf(buf + n, sizeof buf - (size_t)n, " av=%s at=%p",
+                      ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
+                      (void *)ep->ExceptionRecord->ExceptionInformation[1]);
+    n += snprintf(buf + n, sizeof buf - (size_t)n, " frames:");
+    void *frames[16];
+    USHORT nf = CaptureStackBackTrace(0, 16, frames, NULL);
+    for (USHORT i = 0; i < nf && n < (int)sizeof buf - 40; i++) {
+        HMODULE fm = NULL; unsigned long long frva = 0; const char *fname = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)frames[i], &fm) && fm) {
+            static char fbuf[16][MAX_PATH];
+            GetModuleFileNameA(fm, fbuf[i], MAX_PATH);
+            char *fb = strrchr(fbuf[i], '\\');
+            fname = fb ? fb + 1 : fbuf[i];
+            frva = (unsigned long long)((const char *)frames[i] - (const char *)fm);
+        }
+        n += snprintf(buf + n, sizeof buf - (size_t)n, " %s+0x%llx", fname, frva);
+    }
+    n += snprintf(buf + n, sizeof buf - (size_t)n, "\r\n");
+    HANDLE h = CreateFileA("winlog.txt", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, buf, (DWORD)n, &w, NULL); CloseHandle(h); }
+}
+#endif
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *e) {
-    (void)e;
+#ifdef ASTRA_DIAG
+    diag_crash_log(e);
+#endif
     /* Сначала затираем токен и ключи, затем умираем сами — до того, как WER снимет дамп. */
     if (g_on_crash) g_on_crash();
     TerminateProcess(GetCurrentProcess(), 0xDEAD);
@@ -219,6 +269,10 @@ void thread_audio_priority(void) {
     DWORD idx = 0;
     if (!AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx)) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 }
+void thread_prio(int above) {
+    SetThreadPriority(GetCurrentThread(), above > 0 ? THREAD_PRIORITY_ABOVE_NORMAL
+                                     : above < 0 ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
+}
 struct PlatMutex { CRITICAL_SECTION cs; };
 PlatMutex *mutex_new(void) { PlatMutex *m = calloc(1, sizeof *m); if (m) InitializeCriticalSection(&m->cs); return m; }
 void mutex_lock(PlatMutex *m) { EnterCriticalSection(&m->cs); }
@@ -229,6 +283,11 @@ void mutex_free(PlatMutex *m) { if (m) { DeleteCriticalSection(&m->cs); free(m);
 intptr_t udp_open(void) {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return -1;
+    int rb = 1 << 20;                            /* 1 МБ приёма: вспышка туннеля (UDP поверх TCP) не теряется в сокете,
+                                                  * дефолтные 64 КБ переполнялись - зритель видел дыры, которых не было */
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&rb, sizeof rb);
+    int sb = 1 << 20;                            /* 1 МБ отправки: вспышка кадра не упирается в 64 КБ буфера */
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&sb, sizeof sb);
     u_long nb = 1;
     ioctlsocket(s, FIONBIO, &nb);
     struct sockaddr_in a = { .sin_family = AF_INET };
@@ -340,6 +399,61 @@ bool keyring_save_old(const char *entry, const char *data, size_t n) { return kr
 int keyring_load_raw(const char *entry, bool old, char *out, size_t cap) { return kr_test ? kr_load_svc(old ? KR_OLD : KR_NEW, entry, out, cap) : -1; }
 
 const char *keyring_name(void) { return "Диспетчер учётных данных Windows"; }
+
+/* ---------- папка «Загрузки» и файлы: оригиналы вложений сохраняются туда ---------- */
+bool plat_downloads_dir(char *out, size_t n) {
+    PWSTR p = NULL;
+    if (FAILED(SHGetKnownFolderPath(&FOLDERID_Downloads, 0, NULL, &p))) return false;
+    int k = WideCharToMultiByte(CP_UTF8, 0, p, -1, out, (int)n, NULL, NULL);
+    CoTaskMemFree(p);
+    if (k <= 0 || (size_t)k > n) return false;
+    out[n - 1] = 0;
+    size_t l = strlen(out);
+    while (l && (out[l - 1] == '\\' || out[l - 1] == '/')) out[--l] = 0;   /* без хвостового разделителя */
+    return l > 0;
+}
+bool plat_file_exists(const char *path) {
+    wchar_t w[520];
+    int k = MultiByteToWideChar(CP_UTF8, 0, path ? path : "", -1, w, (int)(sizeof w / sizeof *w));
+    if (k <= 0 || k >= (int)(sizeof w / sizeof *w)) return false;
+    DWORD a = GetFileAttributesW(w);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+bool plat_write_file(const char *path, const char *data, size_t n) {
+    wchar_t w[520];
+    int k = MultiByteToWideChar(CP_UTF8, 0, path ? path : "", -1, w, (int)(sizeof w / sizeof *w));
+    if (k <= 0 || k >= (int)(sizeof w / sizeof *w)) return false;
+    FILE *f = _wfopen(w, L"wb");
+    if (!f) return false;
+    bool ok = n == 0 || fwrite(data, 1, n, f) == n;
+    return ok && fclose(f) == 0;
+}
+
+/* ---------- автозапуск с Windows: HKCU\Software\Microsoft\Windows\CurrentVersion\Run ---------- */
+/* Значение «Astra DS» = «"путь\к\exe" --autostarted»: запущенный так клиент сам сворачивается
+ * в трей (app_start_hidden, pref.c). Ветка HKCU — пер-пользовательская, прав администратора не надо. */
+void plat_autostart_apply(bool on) {
+    static const WCHAR RUN[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    static const WCHAR NAME[] = L"Astra DS";
+    HKEY k;
+    DWORD disp;
+    /* ключ Run может не существовать (чистая система) — создать при включении автозапуска */
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN, 0, NULL, REG_OPTION_NON_VOLATILE,
+                        KEY_READ | KEY_SET_VALUE, NULL, &k, &disp)) return;
+    if (on) {
+        WCHAR path[MAX_PATH];
+        DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
+        if (n > 0 && n < MAX_PATH && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+            WCHAR val[MAX_PATH + 24] = L"\"";
+            lstrcatW(val, path);
+            lstrcatW(val, L"\" --autostarted");
+            RegSetValueExW(k, NAME, 0, REG_SZ, (const BYTE *)val, (DWORD)((wcslen(val) + 1) * sizeof(WCHAR)));
+        }
+    } else {
+        RegDeleteValueW(k, NAME);               /* отсутствующего значения нет — просто тихо */
+    }
+    RegCloseKey(k);
+}
 
 /* ---------- дочерняя программа ---------- */
 struct PlatFile { HANDLE h; WCHAR path[MAX_PATH]; };
@@ -498,6 +612,93 @@ int tcp_local_ready(int port, int timeout_ms) {
     return r;
 }
 
+/* ---------- диалог выбора файла: «Открыть» из comdlg32 ----------
+ * Библиотека грузится на время диалога и сразу выгружается: в остальной работе
+ * comdlg32 не нужна. Структура — из commdlg.h, функция — GetProcAddress.
+ * filter — UTF-8 с \0 внутри: пары «описание\0шаблон\0», в конце двойной \0. */
+bool plat_file_open(char *path, size_t n, const char *title, const char *filter, size_t filter_n) {
+    if (!path || !n) return false;
+    path[0] = 0;
+    HMODULE dl = LoadLibraryExW(L"comdlg32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dl) return false;
+    BOOL (WINAPI *dlg)(OPENFILENAMEW *) = (BOOL (WINAPI *)(OPENFILENAMEW *))(void *)GetProcAddress(dl, "GetOpenFileNameW");
+    bool ok = false;
+    wchar_t *wfile = NULL, *wtitle = NULL, *wfilter = NULL;
+    if (dlg) {
+        size_t nt = title ? strlen(title) : 0;
+        size_t nf = filter ? filter_n : 0;       /* внутри есть NUL: длина должна прийти снаружи */
+        wfile = malloc((size_t)n * 2 + 2);       /* путь в UTF-16: байтов UTF-8 не больше, чем единиц UTF-16 */
+        wtitle = nt ? malloc((nt + 1) * 2) : NULL;
+        wfilter = nf ? malloc((nf + 2) * 2) : NULL;
+        int rt = !nt ? 1 : (wtitle ? MultiByteToWideChar(CP_UTF8, 0, title, (int)nt, wtitle, (int)nt + 1) : 0);
+        int rf = !nf ? 1 : (wfilter ? MultiByteToWideChar(CP_UTF8, 0, filter, (int)nf, wfilter, (int)nf + 2) : 0);
+        if (wfile && rt > 0 && rf > 0) {
+            if (wtitle) wtitle[rt] = 0;
+            if (wfilter) wfilter[rf] = 0;        /* итоговый \0 после последней пары */
+            wfile[0] = 0;
+            OPENFILENAMEW o;
+            memset(&o, 0, sizeof o);
+            o.lStructSize = sizeof o;
+            o.hwndOwner = (HWND)gb_hwnd();       /* NULL в терминале — диалог без хозяина */
+            o.lpstrFilter = wfilter;
+            o.lpstrFile = wfile;
+            o.nMaxFile = (DWORD)n;
+            o.lpstrTitle = wtitle;
+            o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
+            if (dlg(&o)) {
+                int wr = WideCharToMultiByte(CP_UTF8, 0, wfile, -1, path, (int)n, NULL, NULL);
+                if (wr > 0 && (size_t)wr <= n) ok = true;
+                else path[0] = 0;
+            }
+        }
+    }
+    free(wfilter);
+    free(wtitle);
+    free(wfile);
+    FreeLibrary(dl);
+    return ok;
+}
+
+/* ---------- журнал окна (диагностика «белого окна» при загрузке ПК) ----------
+ * Включается файлом-флагом winlog.flag рядом с exe; события пишутся в winlog.txt рядом с exe.
+ * Без флага — ни файла, ни расхода: win_log сразу выходит. Время — GetTickCount64 (от загрузки ПК). */
+void win_log(const char *fmt, ...);
+static bool wlog_on;
+static WCHAR wlog_path[MAX_PATH];
+void win_log_init(void) {
+    WCHAR exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    WCHAR *slash = n && n < MAX_PATH ? wcsrchr(exe, L'\\') : NULL;
+    if (!slash) return;
+    wcscpy(slash + 1, L"winlog.flag");
+    if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) return;
+    wcscpy(slash + 1, L"winlog.txt");
+    wcscpy(wlog_path, exe);
+    wlog_on = true;
+    win_log("=== start pid=%lu ===", (unsigned long)GetCurrentProcessId());
+}
+void win_log(const char *fmt, ...) {
+    if (!wlog_on) return;
+    char line[600];
+    int n = snprintf(line, sizeof line - 2, "[%10llu] ", (unsigned long long)GetTickCount64());
+    if (n < 0 || (size_t)n >= sizeof line - 2) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int m = vsnprintf(line + n, sizeof line - 2 - n, fmt, ap);
+    va_end(ap);
+    if (m < 0) m = 0;
+    if ((size_t)m > sizeof line - 2 - n) m = (int)(sizeof line - 2 - n);
+    n += m;
+    line[n++] = '\r';
+    line[n++] = '\n';
+    HANDLE f = CreateFileW(wlog_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD wrote;
+    WriteFile(f, line, (DWORD)n, &wrote, NULL);
+    CloseHandle(f);
+}
+
 /* ---------- терминал ----------
  * Два исполнения term_*: консоль (--tui, ниже) и окно (по умолчанию, gui_win.c + gui_grid.c).
  * Выбор — term_open_window() до первого вывода: дальше все term_* идут в окно. */
@@ -509,12 +710,17 @@ void term_console_puts(const char *s);
 
 /* Открыть окно; false — окна не будет, остаётся консоль. Если консоль создана только для нас
  * (запуск двойным щелчком: в ней один процесс — мы), она убирается: работаем без консоли.
+ * Автозапуск (hidden) — то же: exe консольной подсистемы, Windows даёт ему свою пустую консоль,
+ * и без этого пустое консольное окно висит на экране при загрузке.
  * Запуск из терминала оставляет его как есть (оболочка ждёт завершения, --tui/--cli там же). */
 bool term_open_window(bool hidden) {
     if (t_gui) return true;
-    if (!gb_open(hidden)) return false;
+    win_log("term_open_window hide=%d enter", hidden);
+    if (!gb_open(hidden)) { win_log("term_open_window: gb_open FAILED"); return false; }
     DWORD pl[4];
-    if (!hidden && GetConsoleProcessList(pl, 4) == 1) FreeConsole();
+    int con = GetConsoleProcessList(pl, 4);
+    if (con == 1) FreeConsole();
+    win_log("term_open_window done: console procs=%d freed=%d", con, con == 1);
     t_gui = true;
     return true;
 }
@@ -541,7 +747,63 @@ bool plat_key_down(int vk) {
     if (!vk_global_ok(vk) && !focused) return false;
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
+/* VK клавиши для фонового опроса микрофона: буквы/цифры — по позиции QWERTY (ЙЦУКЕН — hk_latin),
+ * знаки и русские ж/э/х/ъ/б/ю/ё — по той же физической позиции, F1..F12, служебные и мышь 4/5.
+ * 0 — не опрашивается (мышь 1..5 и перемещения, Esc, пустой код). */
+uint32_t hk_latin(uint32_t cp);                  /* ЙЦУКЕН -> QWERTY (pref.c; u32 в mc.h) */
+static int combo_vk(const Key *k) {
+    if (k->code == K_CHAR) {
+        uint32_t c = k->ch;
+        if (c >= 'A' && c <= 'Z') c += 32;
+        c = hk_latin(c);
+        if (c >= 'a' && c <= 'z') return 'A' + (int)(c - 'a');   /* VK_A..VK_Z = 'A'..'Z' */
+        if (c >= '0' && c <= '9') return (int)c;                 /* VK_0..VK_9 = '0'..'9' */
+        switch (c) {
+        case '`': return VK_OEM_3; case '-': return VK_OEM_MINUS; case '=': return VK_OEM_PLUS;
+        case '[': return VK_OEM_4; case ']': return VK_OEM_5; case '\\': return VK_OEM_102;
+        case ';': case 0x436: return VK_OEM_1;                   /* ; и ж */
+        case '\'': case 0x44d: return VK_OEM_7;                  /* ' и э */
+        case ',': case 0x431: return VK_OEM_COMMA;               /* , и б */
+        case '.': case 0x44e: return VK_OEM_PERIOD;              /* . и ю */
+        case '/': return VK_OEM_2;
+        case 0x445: return VK_OEM_4;                             /* х */
+        case 0x44a: return VK_OEM_5;                             /* ъ */
+        case 0x451: return VK_OEM_3;                             /* ё */
+        }
+        return 0;
+    }
+    if (k->code >= K_F1 && k->code <= K_F12) return VK_F1 + (k->code - K_F1);
+    switch (k->code) {
+    case K_ENTER: return VK_RETURN; case K_TAB: case K_BTAB: return VK_TAB; case K_BS: return VK_BACK;
+    case K_DEL: return VK_DELETE; case K_INS: return VK_INSERT;
+    case K_UP: return VK_UP; case K_DOWN: return VK_DOWN; case K_LEFT: return VK_LEFT; case K_RIGHT: return VK_RIGHT;
+    case K_HOME: return VK_HOME; case K_END: return VK_END; case K_PGUP: return VK_PRIOR; case K_PGDN: return VK_NEXT;
+    case K_NUMLOCK: return VK_NUMLOCK; case K_CAPS: return VK_CAPITAL;
+    case K_SCROLL: return VK_SCROLL; case K_PAUSE: return VK_PAUSE;
+    case K_MOUSE: return k->button == 8 ? VK_XBUTTON1 : k->button == 9 ? VK_XBUTTON2 : 0;
+    default: return 0;
+    }
+}
+/* Вся комбинация (модификаторы + главная клавиша) зажата физически — фоновый опрос микрофона
+ * (voice_mic_poll): ЛЮБАЯ назначенная клавиша ловится вне окна, нажатие при этом проходит
+ * насквозь (чужие программы его не теряют). Ctrl/Alt-сочетания — false: их перехватывает
+ * RegisterHotKey (gui_win.c), иначе был бы двойной тоггл. В фокусе окна — false: тогглит
+ * обычный ввод (ui.c), дубли нельзя. */
+bool plat_combo_down(const Key *k) {
+    if (!k) return false;
+    int vk = combo_vk(k);
+    if (vk <= 0) return false;
+    if (k->ctrl || k->alt) return false;
+    bool focused = t_gui ? win_focused() : (GetConsoleWindow() && GetConsoleWindow() == GetForegroundWindow());
+    if (focused) return false;
+    if (k->shift != ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)) return false;
+    if (k->ctrl != ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0)) return false;
+    if (k->alt != ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0)) return false;
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
 void plat_notify(const char *title, const char *text) { if (t_gui) gb_notify(title, text); }   /* №123: только окно */
+void plat_set_title(const char *utf8) { if (t_gui) gb_title(utf8); }   /* заголовок окна: счётчик непрочитанных */
+void plat_flash(bool until_focus) { if (t_gui) gb_flash(until_focus); }   /* мигать значком (входящий звонок) */
 /* №141: точный VK события окна (для назначения рации): боковые кнопки — K_MOUSE 8/9, клавиши — последний WM_KEYDOWN */
 int plat_key_vk(const Key *k) {
     if (!k) return 0;
@@ -719,6 +981,8 @@ int plat_win_map_vk(WORD vk) {
     case VK_LEFT: return K_LEFT; case VK_RIGHT: return K_RIGHT; case VK_HOME: return K_HOME;
     case VK_END: return K_END; case VK_PRIOR: return K_PGUP; case VK_NEXT: return K_PGDN;
     case VK_ESCAPE: return K_ESC; case VK_INSERT: return K_INS;
+    case VK_NUMLOCK: return K_NUMLOCK; case VK_CAPITAL: return K_CAPS;
+    case VK_SCROLL: return K_SCROLL; case VK_PAUSE: return K_PAUSE;
     default:
         if (vk >= VK_F1 && vk <= VK_F12) return K_F1 + (vk - VK_F1);
         return K_NONE;

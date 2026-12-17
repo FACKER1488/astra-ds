@@ -213,6 +213,8 @@ static void put_msg(const Message *m, int num, const char *where) {
         else if (*s != ATT_MARK) buf_put(&C.out, s, 1);   /* маркер вложения не печатать */
     }
     if (m->edited) buf_puts(&C.out, " (ред.)");
+    for (int i = 0; i < m->nstick; i++)           /* стикеры: имя, как пришло со сервера */
+        buf_printf(&C.out, " [стикер: %s]", m->stick[i].name ? m->stick[i].name : "");
     for (int i = 0; i < m->nemb; i++) {         /* №53: эмбед — одной строкой (заголовок - начало описания) */
         const char *et = embed_str(&m->emb[i], EM_TITLE), *d = embed_str(&m->emb[i], EM_DESC);
         if (!*et && !*d) et = embed_str(&m->emb[i], EM_AUTHOR);
@@ -372,7 +374,7 @@ static void open_chan(Channel *c, bool keep) {
     if (S.open_ch == c->id && !keep) { show_history(SHOW_ON_OPEN); return; }
     S.open_ch = c->id;
     msgs_clear();
-    S.typing_until = 0;
+    S.ntyping = 0;
     C.loading = false;
     C.want = 0;
     if (!keep) {
@@ -1397,7 +1399,13 @@ static Key key_of(const KEY_EVENT_RECORD *k) {
 static void con_key(const KEY_EVENT_RECORD *k, bool repeat) {
     if (!repeat && !is_modifier(k->wVirtualKeyCode)) {
         Key key = key_of(k);
-        if (panic_key(&key)) {                   /* третье нажатие сюда не возвращается */
+        int pk = panic_key(&key);
+        if (pk == 2) {                           /* сработала: нажатие и придержанные выбросить */
+            npend = 0;
+            pend_until = 0;
+            return;
+        }
+        if (pk) {                                /* нажатие засчитано в серию — придержать */
             if (npend < 2) pend_keys[npend++] = *k;
             pend_until = now_ms() + 1500;
             return;

@@ -9,6 +9,8 @@
 #include "mc.h"
 #include "plat.h"
 #include "img.h"
+#include "vplay.h"
+#include "rem.h"
 #include "login.h"
 #include "ui_en.h"
 #ifdef ASTRA_VIDEO
@@ -94,7 +96,6 @@ enum {
     A_AR_LIST,                                   /* arg: 0 список друзей, 1 результаты поиска, 2 выбор друга */
     A_AR_TXT,                                    /* блок текстового вложения (колесо): arg — индекс в S.msgs */
     A_AR_MEMB,                                   /* список участников сервера справа (колесо) */
-    A_AR_WATCH,                                  /* видео чужой трансляции (колесо — громкость её звука) */
     A_BLOCK,                                     /* фон карточки или меню: клик не проходит насквозь */
     A_GUILD, A_ROW, A_MSG, A_REACT, A_MENU, A_BTN, A_INPUT,
     A_OPENCH,                                    /* arg — индекс в S.chans (экран «Друзья») */
@@ -109,6 +110,9 @@ enum {
     A_COMP,                                      /* кнопка/список бота: arg — индекс сообщения << 5 | номер */
     A_CSOPT,                                     /* вариант в окне списка бота: arg — номер */
     A_VMSG,                                      /* №69 голосовое сообщение: arg — индекс сообщения (играть/стоп) */
+    A_VID,                                       /* видео-вложение в ленте: arg — индекс в vph (открыть плеер) */
+    A_AUD,                                       /* песня в ленте: arg — индекс в aph (открыть плеер, звук) */
+    A_VPBAR,                                     /* полоса плеера: щелчок — перейти (позиция в vp_bar_*) */
     A_FOLDER,                                    /* №2 папка серверов: arg — номер папки (свернуть/развернуть) */
     A_FILTSHOW,                                  /* №120 «показать» скрытое фильтром: arg — индекс сообщения */
     A_TAB,                                       /* №9 вкладка: sub 0 — открыть, 1 — закрыть (x); arg — номер */
@@ -128,7 +132,8 @@ enum {
     A_FORMF,                                     /* окно-форма: поле (arg), sub — часть поля */
     A_FORMB,                                     /* окно-форма: кнопка (sub — FB_*) */
     A_RVSEL,                                     /* «Реакции»: arg — реакция */
-    A_MEMB                                       /* участник в списке справа: arg — индекс строки списка (карточка) */
+    A_MEMB,                                      /* участник в списке справа: arg — индекс строки списка (карточка) */
+    A_GRPM                                       /* участник группы ЛС (панель справа): arg — индекс в GRP_UIDS (карточка) */
 };
 enum { FA_ROW, FA_MSG, FA_MORE, FA_ACCEPT, FA_DECLINE, FA_UNBLOCK };
 enum {
@@ -142,9 +147,25 @@ enum {
     B_PING, B_PINS, B_INBOX, B_PRESENT, B_STATUS, B_CARD_BLOCK, B_CARD_ADD, B_NEWMSG,
     B_PINS_MORE, B_INBOX_T0, B_INBOX_T1, B_ACK_ALL, B_EP_X, B_EMOJI, B_CAP_GO, B_CAP_NO,
     B_ADDSRV, B_GMENU, B_GINVITE, B_ADDFRIEND, B_TXT_EXP, B_TXT_DL, B_STARTASK, B_RV_X, B_EPH_HIDE, B_EMBEDS, B_MRETRY, B_MDISCARD,
-    B_MICTEST, B_ZOOM_DN, B_ZOOM_0, B_ZOOM_UP, B_IV_X, B_IV_PREV, B_IV_NEXT, B_FSORT, B_FPREV, B_FNEXT, B_CSEL_X, B_CSEL_OK, B_ALERTS, B_REQS, B_RQTAB, B_RQ_OK, B_RQ_NO, B_CARD_KICK, B_CARD_FULL, B_RING_AGAIN, B_RING_STOP, B_RING_ALL_STOP, B_FULL, B_FILTER, B_STREAMER, B_NOTIFY, B_AVBIG, B_ARCH_X, B_FNEW, B_MEPROF, B_TM_X, B_RAMBAR, B_IMGCLICK, B_FSPOIL, B_FALT, B_MOD, B_FSEND, B_CARD_IGN, B_CARD_NOTE, B_NOTE_EDIT, B_RULES, B_RULES_OK, B_RULES_X, B_SOUNDS, B_HPF, B_LANG, B_UP_APPLY, B_UP_LATER, B_UP_RESTART, B_UP_AUTO, B_UP_CHECK, B_DUCK, B_SHARE, B_UP_ANYWAY, B_UP_CANCEL, B_PTT_SET, B_PTT_CLR, B_VADAUTO, B_VSTATUS, B_NS_OFF, B_NS_SPX, B_NS_RNN, B_WATCH, B_WATCH_STOP, B_WATCH_PICK, B_WATCH_FULL, B_WATCH_CHAT, B_WATCH_SHOW, B_CAM, B_CAM_PV, B_CAM_VIEW, B_CAM_TILE, B_ANON, B_MICG_DN, B_MICG_UP, B_MICG_0, B_HIDECAP, B_WSV_DN, B_WSV_UP, B_WSV_0, B_WSV_MUTE,
-    B_SP_PREV, B_SP_NEXT
+    B_MICTEST, B_ZOOM_DN, B_ZOOM_0, B_ZOOM_UP, B_IV_X, B_IV_PREV, B_IV_NEXT, B_FSORT, B_FPREV, B_FNEXT, B_CSEL_X, B_CSEL_OK, B_ALERTS, B_REQS, B_RQTAB, B_RQ_OK, B_RQ_NO, B_CARD_KICK, B_CARD_FULL, B_RING_AGAIN, B_RING_STOP, B_RING_ALL_STOP, B_FULL, B_FILTER, B_STREAMER, B_NOTIFY, B_AVBIG, B_ARCH_X, B_FNEW, B_MEPROF, B_TM_X, B_RAMBAR, B_IMGCLICK, B_FSPOIL, B_FALT, B_MOD, B_FSEND, B_CARD_IGN, B_CARD_NOTE, B_NOTE_EDIT, B_RULES, B_RULES_OK, B_RULES_X, B_SOUNDS, B_HPF, B_LANG, B_UP_APPLY, B_UP_LATER, B_UP_RESTART, B_UP_CHECK, B_DUCK, B_SHARE, B_UP_ANYWAY, B_UP_CANCEL, B_PTT_SET, B_PTT_CLR, B_VADAUTO, B_VSTATUS, B_NS_OFF, B_NS_SPX, B_NS_RNN, B_WATCH, B_WATCH_STOP, B_WATCH_PICK, B_WATCH_FULL, B_WATCH_CHAT, B_WATCH_SHOW, B_CAM, B_CAM_PV, B_CAM_VIEW, B_CAM_TILE, B_ANON, B_MICG_DN, B_MICG_UP, B_MICG_0, B_HIDECAP,
+    B_SP_PREV, B_SP_NEXT,
+    B_NSOUND, B_SNDTEST, B_TRAY, B_CLOSETRAY, B_AUTOST, B_STARTHID, B_HKRESET,
+    B_HK_BASE,                                  /* + HK_N строк-кнопок назначений клавиш (u8: до 255) */
+    B_PHOTOM = B_HK_BASE + HK_N                 /* + 3 радио: мелкие / крупные / выкл (178..180, ВНЕ диапазона HK) */
 };
+_Static_assert(B_HK_BASE + HK_N + 3 <= 256, "B_ ids must fit u8 (Hit.sub)");
+_Static_assert(B_PHOTOM + 2 > B_HK_BASE + HK_N - 1, "photo radios must not overlap hotkey rows");
+_Static_assert(B_PHOTOM + 3 <= 256, "video player buttons must fit u8");
+enum { B_VP_X = B_PHOTOM + 1, B_VP_AREA };       /* видео-плеер: x и щелчок по кадру (в конце, чтобы не сдвигать сохранённые назначения клавиш) */
+enum { B_IV_ZIN = B_VP_AREA + 1, B_IV_ZOUT, B_IV_ZFIT };   /* просмотр картинок: масштаб + / - / сброс (в конце, по той же причине) */
+enum { B_WATCH_VDN = B_IV_ZFIT + 1, B_WATCH_VUP, B_WATCH_VMUTE };   /* громкость трансляции [-] N% [+] и звук вкл/выкл (в конце — не сдвигать назначения клавиш) */
+enum { B_AVSET = B_WATCH_VMUTE + 1, B_AVDEL, B_MEDIA, B_STICKOPT, B_STICKHEAVY, B_HWDEC, B_SAVEPATH, B_CHATIMG };   /* аватар: сменить/убрать; стикеры и GIF вкл/выкл; «Оптимизация стикера»; «Поддержка тяжёлых стикеров»; аппаратное декодирование видео; открыть папку сохранённого файла; «Загружать картинки в чате (бета)» */
+_Static_assert(B_STICKOPT <= 255, "B_ ids must fit u8 (Hit.sub)");
+_Static_assert(B_STICKHEAVY <= 255, "B_ ids must fit u8 (Hit.sub)");
+_Static_assert(B_CHATIMG <= 255, "B_ ids must fit u8 (Hit.sub)");
+_Static_assert(B_WATCH_VMUTE <= 255, "B_ ids must fit u8 (Hit.sub)");
+enum { B_VP_VDN = B_CHATIMG + 1, B_VP_VUP, B_VP_VMUTE };   /* громкость видео-плеера: [-] [+] звук вкл/выкл (в конце — не сдвигать id) */
+_Static_assert(B_VP_VMUTE <= 255, "B_ ids must fit u8 (Hit.sub)");
 enum { MI_REPLY = 1, MI_EDIT, MI_DELETE, MI_REACT, MI_COPY,
        MI_FX, MI_VADDN, MI_VADUP, MI_HELP, MI_QUIT,             /* меню сообщения и меню настроек */
        MI_FR_MSG, MI_FR_DEL, MI_FR_UNBLOCK,                      /* меню «...» друга */
@@ -155,11 +176,11 @@ enum { MI_REPLY = 1, MI_EDIT, MI_DELETE, MI_REACT, MI_COPY,
        MI_FORWARD, MI_REACTS,                                /* пакет А: переслать, кто поставил реакцию */
        MI_G_MUTE, MI_G_NOTIFY, MI_C_MUTE, MI_C_NOTIFY,       /* заглушить, уровень уведомлений */
        MI_THREAD, MI_T_JOIN, MI_GDM_ADD, MI_GDM_LEAVE, MI_FOCUS30, MI_FOCUS60, MI_FOCUS120, MI_FOCUSOFF, MI_C_VSTATUS, MI_STATUS_SET, MI_C_ARCH, MI_T_RENAME, MI_T_ARCH, MI_T_LOCK, MI_T_MEMB, MI_GDM_RENAME,                                 /* пакет Б: создать ветку; вступить/покинуть ветку */
-       MI_MRETRY, MI_MDISCARD, MI_G_UNFOLD,
-       MI_V_VOL, MI_V_UP, MI_V_DN, MI_V_MUTE, MI_V_PROF, MI_V_MOVE, MI_V_SMUTE, MI_V_MIC, MI_V_DEAF,
-       MI_F_RENAME, MI_F_COLOR, MI_F_MUTE, MI_F_UNGROUP, MI_FC_DEF, MI_FC_0 };   /* №2 меню папки серверов; MI_FC_0 + i - цвет FOLD_PAL[i] */   /* меню участника голосового канала */                             /* неотправленное: повторить, отменить */
-enum { MENU_MSG = 1, MENU_SET, MENU_FRIEND, MENU_STATUS, MENU_GUILD, MENU_CHAN, MENU_VMEM, MENU_FOLDER, MENU_FCOLOR };
-#define MENU_LEFT(k) ((k) == MENU_SET || (k) == MENU_STATUS || (k) == MENU_GUILD || (k) == MENU_CHAN || (k) == MENU_VMEM || (k) == MENU_FOLDER || (k) == MENU_FCOLOR)
+       MI_MRETRY, MI_MDISCARD,
+       MI_V_VOL, MI_V_UP, MI_V_DN, MI_V_MUTE, MI_V_PROF, MI_V_MOVE, MI_V_SMUTE, MI_V_MIC, MI_V_DEAF,   /* меню участника голосового канала */
+       MI_R1H, MI_R1D, MI_C_EXPORT };                                     /* напоминания; экспорт канала в txt */   /* неотправленное: повторить, отменить */
+enum { MENU_MSG = 1, MENU_SET, MENU_FRIEND, MENU_STATUS, MENU_GUILD, MENU_CHAN, MENU_VMEM };
+#define MENU_LEFT(k) ((k) == MENU_SET || (k) == MENU_STATUS || (k) == MENU_GUILD || (k) == MENU_CHAN || (k) == MENU_VMEM)
 enum { RP_NONE, RP_PINS, RP_INBOX };
 /* как подсвечивать при наведении */
 enum { HV_BG, HV_ACC, HV_MSG, HV_RED, HV_UL, HV_PILL, HV_ICON };
@@ -167,9 +188,9 @@ typedef struct { short x, y, w, h; u8 act, sub, hv, tip; int arg; } Hit;
 /* подсказки словом при наведении на значки (Hit.tip) */
 enum { T_NONE, T_INVITE, T_EVENTS, T_BOOST, T_MIC, T_DEAF, T_SET, T_LEAVE, T_CAM, T_SCREEN, T_FX, T_SOUNDB,
        T_NOISE, T_ADDSRV, T_MEMBERS, T_HELP, T_CALL, T_GIFT, T_GIF, T_STICKER, T_EMOJI, T_HOME, T_ATTACH,
-       T_CHATX, T_SEARCH, T_E2EE, T_ADDDM, T_FRTAB, T_NITRO, T_VSTAT, T_CHSET, T_FIND, T_MORE, T_WRITE, T_MB_REACT, T_MB_REPLY, T_MB_EDIT, T_PING, T_PINS, T_INBOX, T_STATUS, T_NEWMSG, T_DATE, T_FOLDER
+       T_CHATX, T_SEARCH, T_E2EE, T_ADDDM, T_FRTAB, T_NITRO, T_VSTAT, T_CHSET, T_FIND, T_MORE, T_WRITE, T_MB_REACT, T_MB_REPLY, T_MB_EDIT, T_PING, T_PINS, T_INBOX, T_STATUS, T_NEWMSG, T_DATE
 #ifdef ASTRA_VIDEO
-       , T_WSTOP, T_WFULL, T_WCHAT, T_WPICK, T_WSHOW, T_CAMPV, T_CAMOFF, T_CAMVIEW, T_ANON, T_WSVOL, T_WSMUTE
+       , T_WSTOP, T_WFULL, T_WCHAT, T_WPICK, T_WSHOW, T_CAMPV, T_CAMOFF, T_CAMVIEW, T_ANON, T_WVOL, T_WMUTE
 #endif
        , T_END };
 #ifdef ASTRA_VIDEO
@@ -180,21 +201,22 @@ enum { T_NONE, T_INVITE, T_EVENTS, T_BOOST, T_MIC, T_DEAF, T_SET, T_LEAVE, T_CAM
 #define TIP_CAM "Камера: только в Astra DS Video"
 #endif
 static const char *const TIPS[] = {
-    "", "Пригласить на сервер", "Мероприятия: нет в Astra DS", "Бусты сервера: нет в Astra DS",
+    "", "Пригласить: нет в Astra DS", "Мероприятия: нет в Astra DS", "Бусты сервера: нет в Astra DS",
     "Микрофон (F5)", "Звук (F6)", "Настройки пользователя", "Отключиться (F7)", TIP_CAM,
     TIP_SCREEN, "Смена голоса (F11, Alt+V)", "Звуковая панель: нет в Astra DS",
-    "Подавление шума: в настройках - Голос и видео", "Добавить сервер: создать или присоединиться", "Список участников",
+    "Подавление шума: в настройках - Голос и видео", "Добавить сервер: нет в Astra DS", "Список участников",
     "Справка (F1)", "Позвонить (F4)", "Подарок: нет в Astra DS", "GIF: нет в Astra DS", "Стикеры: нет в Astra DS",
     "Эмодзи: пишите :код: или вставьте эмодзи", "Личные сообщения", "Отправить файл (Ctrl+O), до 10 МБ",
     "Скрыть чат", "Поиск (Ctrl+F)", "Сквозное шифрование голоса", "Новая личная беседа",
-    "Добавить в друзья", "Nitro: нет в Astra DS", "Статус канала: нет в Astra DS",
-    "Настройки канала: правый щелчок по каналу в списке", "Начать беседу с другом", "Ещё", "Написать", "Добавить реакцию", "Ответить", "Изменить", "Упоминать автора ответа",
-    "Закреплённые сообщения", "Входящие (Ctrl+I)", "Сменить статус", "К первому непрочитанному", "", "",
+    "Добавить в друзья: нет в Astra DS", "Nitro: нет в Astra DS", "Статус канала: нет в Astra DS",
+    "Настройки канала: нет в Astra DS", "Начать беседу с другом", "Ещё", "Написать", "Добавить реакцию", "Ответить", "Изменить", "Упоминать автора ответа",
+    "Закреплённые сообщения", "Входящие (Ctrl+I)", "Сменить статус", "К первому непрочитанному", "",
 #ifdef ASTRA_VIDEO
     "Выйти из просмотра", "Во весь экран и обратно (Alt+F, Esc)", "Показать чат, просмотр идёт (Alt+W)",
     "Смотреть эту трансляцию (Alt+стрелки)", "Показать трансляцию (Alt+W)",
     "Скрыть или показать себя", "Выключить камеру (F12, Alt+C)", "Смотреть камеру крупно (Alt+стрелки - соседняя)", "Скрывать глаза: вкл/выкл (Alt+E)",
-    "Громкость звука трансляции (Alt+- Alt+=, колесо над видео)", "Звук трансляции: вкл/выкл (Alt+M)",
+    "Громкость трансляции: только звук демки, голос участника не трогает",
+    "Звук трансляции: вкл/выкл (не трогает голос участника)",
 #endif
 };
 _Static_assert(sizeof TIPS / sizeof *TIPS == T_END, "TIPS и T_* разошлись");
@@ -203,9 +225,9 @@ typedef struct { u32 cp, fg, bg; } Cell;
 #define MAX_HITS 384                             /* 6 КБ; не хватило - лишние области просто не кликаются */
 
 /* строка ленты: байты текста не копируются, только смещения в m->content */
-enum { L_GAP, L_REPLY, L_HEAD, L_TEXT, L_EDITED, L_REACT, L_PREVIEW, L_DATE, L_NEW, L_FWD, L_TXTB, L_EPH, L_FAIL, L_EMB, L_POLL, L_COMP, L_VMSG, L_FILT };
+enum { L_GAP, L_REPLY, L_HEAD, L_TEXT, L_EDITED, L_REACT, L_PREVIEW, L_DATE, L_NEW, L_FWD, L_TXTB, L_EPH, L_FAIL, L_EMB, L_POLL, L_COMP, L_VMSG, L_VID, L_AUD, L_GIF, L_FILT, L_STICK, L_STICKT };
 typedef struct { int mi, off, len; u8 kind, ed, st; } MLine;
-enum { ST_CODE = 1, ST_QUOTE = 2, ST_SPOIL = 4, ST_FWD = 8 };   /* MLine.st: блок кода ``` / цитата > / закрытый спойлер-превью / пересланное */
+enum { ST_CODE = 1, ST_QUOTE = 2, ST_SPOIL = 4, ST_FWD = 8, ST_GIF = 16 };   /* MLine.st: блок кода ``` / цитата > / закрытый спойлер-превью / пересланное / GIF-вложение */
 /* Открытые щелчком спойлеры: сообщения (кольцо из 16, только в памяти). */
 static u64 spoil_ids[16];
 static unsigned spoil_n;
@@ -319,6 +341,14 @@ static struct {
 
 /* В консольном режиме (--cli) события модели идут в cli.c, полноэкранный интерфейс не работает. */
 void ui_dirty(void) { if (O.cli) { cli_dirty(); return; } U.dirty = true; }
+/* Троттлинг наведения мышью: полный кадр не чаще 25 раз в секунду, конечная позиция дорисовывается. */
+static i64 s_hov_t;
+static bool s_hov_pend;
+/* Грязно только от анимации растра: можно обновить слоты на месте, без перестройки интерфейса. */
+static bool s_anim_only;
+void ui_dirty_anim(void) { if (O.cli) { cli_dirty(); return; } s_anim_only = true; }
+/* Путь последнего сохранённого файла из плашки «сохранено» (по щелчку открывается его папка). */
+static char s_save_path[520];
 
 void ui_notice(const char *fmt, ...) {
     va_list ap;
@@ -330,6 +360,7 @@ void ui_notice(const char *fmt, ...) {
         cli_notice(b);
         return;
     }
+    s_save_path[0] = 0;                         /* новое уведомление: прежний путь сохранения больше не щёлкается */
     va_start(ap, fmt);
     vsnprintf(U.notice, sizeof U.notice, fmt, ap);
     va_end(ap);
@@ -339,6 +370,12 @@ void ui_notice(const char *fmt, ...) {
 }
 /* Убрать уведомление сразу (selftest: подсказка внизу видна без ожидания 6 с). */
 void ui_notice_clear(void) { U.notice_until = 0; U.notice[0] = 0; U.dirty = true; }
+/* Плашка «сохранено» с путём: по щелчку по нему открывается папка с файлом. */
+static void notice_saved(const char *path) {
+    ui_notice(TR("сохранено: %s"), path);
+    U.notice_until = now_ms() + 5000;          /* владелец: плашка с путём висит ~5 секунд */
+    snprintf(s_save_path, sizeof s_save_path, "%s", path);
+}
 
 /* ======================= текущие объекты ======================= */
 static u64 cur_guild_id(void) {
@@ -467,6 +504,28 @@ static void rebuild_rows(void) {
 }
 
 /* ======================= сеть: действия ======================= */
+static u64 export_pending;                       /* «Экспорт в txt»: какой канал выгружаем (0 — нет) */
+static int exp_was;                              /* nmsgs на прошлом шаге догрузки: нет прогресса — выгружаем как есть */
+static void export_channel(void);
+static void fetch_messages(bool older);
+/* Шаг экспорта (on_messages после каждой загрузки страницы): догрузить ещё старых или выгрузить. */
+static void export_step(u64 cid) {
+    if (export_pending != cid) { export_pending = 0; exp_was = 0; return; }
+    if (!S.nmsgs) {                              /* страница пуста — в канале нет сообщений */
+        export_pending = 0;
+        ui_notice(TR("экспортировать нечего: в канале нет сообщений"));
+        return;
+    }
+    bool progressed = S.nmsgs > exp_was;
+    exp_was = S.nmsgs;
+    /* Лимит ленты 400, страница 50: последняя догрузка (nmsgs > 350) вытеснила бы самые новые. */
+    if (S.history_end || !progressed || S.nmsgs > 350) {
+        export_pending = 0;
+        export_channel();
+        return;
+    }
+    fetch_messages(true);                        /* следующая страница более старых */
+}
 static void notice_http(const char *what, Resp *r) {
     const char *m = NULL;
     cJSON *j = r->body.p ? json_parse(r->body.p, r->body.len) : NULL;
@@ -502,6 +561,8 @@ static void on_messages(Resp *r, void *ctx) {
     json_done();
     if (!older && S.nmsgs == 0 && !U.hist_state[0]) snprintf(U.hist_state, sizeof U.hist_state, "в канале пока нет сообщений");
     if (!older) { U.msg_scroll = 0; U.sel_msg = -1; }
+    if (export_pending == cid) export_step(cid);             /* экспорт: догрузить ещё или выгрузить (и старые страницы) */
+    else if (!older && export_pending) { export_pending = 0; exp_was = 0; }   /* открыли другой канал — экспорт отменён */
     U.ack_at = now_ms() + 300;
     U.dirty = true;
 }
@@ -582,7 +643,7 @@ static void open_channel(u64 id) {
         /* линия «Новые сообщения»: прочитано до этого id на момент открытия (0 — линии нет) */
         U.new_from = c->last_read && c->last_msg > c->last_read ? c->last_read : 0;
         msgs_clear();
-        S.typing_until = 0;
+        S.ntyping = 0;
         U.loading = false;
         U.sel_msg = -1;
         U.msg_scroll = 0;
@@ -642,6 +703,33 @@ static void wait_len(i64 s, char *o, size_t n) {
     if (s >= 3600) snprintf(o, n, TR("%lld ч %lld мин"), (long long)(s / 3600), (long long)(s / 60 % 60));
     else if (s >= 60) snprintf(o, n, TR("%lld мин %02lld с"), (long long)(s / 60), (long long)(s % 60));
     else snprintf(o, n, TR("%lld с"), (long long)s);
+}
+/* Активность под именем: «ELDEN RING - 1 ч 23 мин» — сколько играет, минутная гранулярность
+ * (start — activities[].timestamps.start, ms epoch; 0 или свой статус — без времени). avail — сколько
+ * клеток на строку: не влезает полностью — компактно «3:34», совсем узко — только игра. Возвращает o. */
+static int vw(const char *s);                    /* ниже по файлу */
+static const char *act_text(u8 act, const char *tx, i64 start, int avail, char *o, size_t n) {
+    char b[96];
+    switch (act) {
+    case MLA_STREAM: snprintf(b, sizeof b, TR("Стримит %s"), tx); break;
+    case MLA_LISTEN: snprintf(b, sizeof b, TR("Слушает %s"), tx); break;
+    case MLA_WATCH: snprintf(b, sizeof b, TR("Смотрит %s"), tx); break;
+    case MLA_COMPETE: snprintf(b, sizeof b, TR("Соревнуется в %s"), tx); break;
+    default: snprintf(b, sizeof b, "%s", tx); break;
+    }
+    if (act == MLA_CUSTOM || !start) { snprintf(o, n, "%s", b); return o; }
+    i64 el = (wall_ms() - start) / 60000;
+    if (el < 1) el = 1;
+    char d[40];
+    if (el >= 60) snprintf(d, sizeof d, TR("%lld ч %lld мин"), (long long)(el / 60), (long long)(el % 60));
+    else snprintf(d, sizeof d, TR("%lld мин"), (long long)el);
+    if (avail <= 0 || vw(b) + 3 + vw(d) <= avail) { snprintf(o, n, "%s - %s", b, d); return o; }
+    if (el >= 60) {                             /* узко: «3:34» вместо «3 ч 34 мин» */
+        snprintf(d, sizeof d, "%lld:%02lld", (long long)(el / 60), (long long)(el % 60));
+        if (vw(b) + 3 + vw(d) <= avail) { snprintf(o, n, "%s - %s", b, d); return o; }
+    }
+    snprintf(o, n, "%s", b);
+    return o;
 }
 /* Подпись в рамке поля ввода: «Медленный режим: 8 с» или «Тайм-аут на сервере до 15:42» (до 10.11 15:42 — не сегодня). */
 static void send_wait_text(i64 until, bool timeout, char *o, size_t n) {
@@ -800,6 +888,7 @@ static void in_insert(u32 cp) {
     memcpy(U.in.p + U.cur, e, (size_t)n);
     U.in.len += (size_t)n;
     U.cur += (size_t)n;
+    if ((U.mode == M_NORMAL || U.mode == M_REPLY) && S.open_ch) typing_send(S.open_ch);   /* «печатает» видят другие */
 }
 static void in_delete_range(size_t a, size_t b) {
     if (b <= a) return;
@@ -824,6 +913,7 @@ static void in_clear(void) { buf_wipe(&U.in); U.cur = 0; }
 #define AT_I 4                                   /* инверсия: курсор строки ввода */
 #define AT_IT 8                                  /* курсив (SGR 3) — №45 */
 #define AT_ST 16                                 /* зачёркнутый (SGR 9) — №45 */
+#define AT_IMG 32                                /* клетка картинки (аватар/значок): не продолжать её фон за сетку */
 #define RGB_OF(c) ((c) & 0xFFFFFFu)
 #define AT_OF(c) ((int)((c) >> 24))
 #define GC(x, y) U.cell[(size_t)(y) * (size_t)U.gw + (size_t)(x)]
@@ -879,9 +969,38 @@ bool term_zoom(int step) { (void)step; return false; }
 int term_zoom_pct(void) __attribute__((weak));
 int term_zoom_pct(void) { return 100; }
 #define FINE_K 4                                 /* желаемый масштаб; окно может уметь меньше */
-#define MAX_OVL 16                               /* слоёв-кандидатов за кадр */
-#define MAX_SEND 6                               /* столько слоёв держит окно (gui.h LAYER_MAX) */
-#define SEND_BYTES (180u << 10)                  /* и не больше этого (окно: 192 КБ, 7 байт на мелкую клетку) */
+#define FINE_MAXW (FINE_K * 48)                  /* полоса мелкой сетки: не больше 192 мелких клеток в ширину */
+#define FINE_MAXH (FINE_K * 40)                  /* и не больше 160 в высоту */
+/* Растр-картинки окна (gui_grid.c): просмотр картинки и аватар крупно — настоящие пиксели поверх клеток.
+ * ui.c gui.h не включает — шесть функций локально; в терминале/--tui giv_ok() false и этот путь не ходит. */
+bool giv_ok(void);
+void giv_px_size(int cw, int ch, int *pw, int *ph);
+void giv_area(int x, int y, int w, int h);
+bool giv_put(const u32 *pix, int w, int h);
+void giv_drop(void);
+int giv_pic(int x, int y, int w, int h, const u32 *pix, int bw, int bh);   /* превью ленты растром (gui.h) */
+int giv_pic_cut(int x, int y, int w, int h);   /* растр-слоты под окном убрать: сколько убрано */
+void giv_pics_free_all(void);                   /* экономия памяти: все буферы слотов освободить (gui.h) */
+bool gb_hidden(void);                           /* окно скрыто (трей/снимок) — gui_win.c */
+void gb_scroll_plan(int x, int w, int ytop, int ybot, int dy, int barcol, const u8 *keep, int nkeep);   /* gui.h: листание сдвигом пикселей */
+void gb_scroll_cancel(void);
+void gb_scroll_arm(bool on);                    /* кадр листания: слоты, переехавшие с текстом, не invalidate'им */
+bool gb_scroll_busy(void);
+bool gb_scroll_ready(void);                     /* окно видимо и области обновления нет */
+bool gb_active(void);                           /* окно в фокусе — gui_win.c */
+void win_log(const char *fmt, ...);            /* plat_win.c: журнал окна (winlog.flag рядом с exe) */
+/* Диагностика слоёв (winlog, раз в 2 с): menu_* — прямоугольник открытого меню в этом кадре;
+ * mrl/mrc — сколько налезло на меню (mrl — растр, mrc — блоки мелкой сетки);
+ * cut — растр-слотов убрано открытым окном/меню; av/avok — аватары растром (попыток/принято). */
+static int Qr_cand, Qr_menu_x, Qr_menu_y, Qr_menu_w, Qr_menu_h, Qr_mrl, Qr_mrc;
+static int Qr_cut;
+#ifdef ASTRA_VIDEO
+static int Qr_av, Qr_avok;                      /* только окно: аватары растром (av_raster_at) */
+#endif
+#define BG_AREA_PX (8u << 20)                    /* область растра не больше ~8 Мп окна (буфер <= 32 МБ) — экран 4K влезает без уменьшения */
+#define MAX_OVL 40                               /* слоёв-кандидатов за кадр (просмотр картинки — до 32 строк) */
+#define MAX_SEND 20                               /* столько слоёв держит окно (gui.h LAYER_MAX) */
+#define SEND_BYTES (900u << 10)                  /* и не больше этого (окно: 900 КБ, 7 байт на мелкую клетку) */
 #define MAX_PART 40
 /* Слой — прямоугольник клеток. OV_ATT — превью вложения (видимые строки r0..r1 из ph). OV_QR — QR-код.
  * OV_STRIP — группа картинок одним слоем (все значки колонки серверов, все аватары колонки каналов, ленты,
@@ -889,13 +1008,16 @@ int term_zoom_pct(void) { return 100; }
  * где вне картинок только фон и линии ('-' '_'): строка с текстом (название канала между участниками голоса,
  * значок [CS]) прерывает слой. В окно уходят MAX_SEND участков с наибольшим приоритетом группы. */
 enum { OV_ATT, OV_STRIP, OV_QR };
-enum { PK_AVR, PK_ICON, PK_FOLDER };            /* аватар (круг) / значок сервера (квадрат) / плитка свёрнутой папки (2x2) */
-enum { G_NONE, G_RAIL, G_SIDE, G_PANEL, G_FEED, G_MEMB, G_LOGO, G_TILES, G_LOGIN, G_HDR, G_SRCH, G_POP };
-static const u8 G_PRIO[] = { 0, 6, 4, 5, 7, 3, 8, 8, 9, 1, 7, 10 };
+enum { PK_AVR, PK_ICON };                        /* аватар (круг) / значок сервера (квадрат) */
+enum { G_NONE, G_RAIL, G_SIDE, G_PANEL, G_FEED, G_MEMB, G_LOGO, G_TILES, G_LOGIN, G_HDR, G_SRCH, G_POP, G_WELC };
+static const u8 G_PRIO[] = { 0, 6, 4, 5, 7, 3, 8, 8, 9, 1, 7, 10, 7 };   /* G_WELC — большой аватар на «Добро пожаловать», как в ленте */
 typedef struct { short x, y, w, ih, r0, nr; u8 kind; u64 id; } Part;   /* строки r0..r0+nr-1 картинки w x ih с клетки (x, y) */
 typedef struct {
     int kind, group, prio, x, y, w, h;
     int ph, r0, r1; char *url;                   /* OV_ATT, OV_QR (подпись — текст кода); копия на кадр, free в render */
+    u16 dw, dh;                                  /* OV_ATT: натуральные размеры вложения (0 — неизвестны) */
+    u8 rast;                                     /* OV_ATT: лента разрешает растр (не просмотр/аватар крупно) */
+    u8 ro;                                       /* OV_ATT: только растр (статика при «картинки в чате»): без клеточного fallback */
     int np; Part p[MAX_PART];                    /* OV_STRIP */
 } Ovl;
 static Ovl ovl[MAX_OVL];
@@ -915,12 +1037,18 @@ static bool span_dirty(int y, int x0, int x1) {
     return false;
 }
 static bool fine_on;                             /* этот кадр рисуется в окне с мелкой сеткой */
-/* Строка r превью на экране в (x, y): запомнить для слоя мелкой сетки. */
-static void ovl_note(int x, int y, int w, int ph, int r, const char *url) {
+static i64 s_draw_ms, s_fine_ms;                  /* диагностика: время рисования и слоёв последнего кадра */
+static i64 s_draw_sum, s_fine_sum;                /* и суммы за окно диагностики */
+static int s_nrend;
+i64 ui_last_render_ms;                           /* сколько длился последний render() (диагностика главного цикла) */
+/* Строка r превью на экране в (x, y): запомнить для слоя мелкой сетки. rast — можно ли рисовать
+ * это превью растром (окно): да — превью ленты, нет — просмотр/аватар крупно (у них свой GIV). */
+static void ovl_note_ex(int x, int y, int w, int ph, int r, const char *url, bool rast, int dw, int dh, bool ro) {
     for (int i = 0; i < novl; i++)
         if (ovl[i].kind == OV_ATT && ovl[i].x == x && ovl[i].w == w && ovl[i].y + (r - ovl[i].r0) == y && !strcmp(ovl[i].url, url)) {
             if (r < ovl[i].r0) { ovl[i].r0 = r; ovl[i].y = y; }
             if (r > ovl[i].r1) ovl[i].r1 = r;
+            if (ro) ovl[i].ro = 1;
             return;
         }
     if (novl >= MAX_OVL) return;
@@ -930,6 +1058,15 @@ static void ovl_note(int x, int y, int w, int ph, int r, const char *url) {
     o->prio = 9;
     o->x = x; o->y = y; o->w = w; o->ph = ph; o->r0 = o->r1 = r;
     o->url = xstrdup(url);
+    o->rast = rast;
+    o->ro = (u8)ro;
+    o->dw = (u16)dw; o->dh = (u16)dh;
+}
+static void ovl_note(int x, int y, int w, int ph, int r, const char *url, bool rast, int dw, int dh) {
+    ovl_note_ex(x, y, w, ph, r, url, rast, dw, dh, false);
+}
+static void ovl_note_ro(int x, int y, int w, int ph, int r, const char *url, bool rast, int dw, int dh) {
+    ovl_note_ex(x, y, w, ph, r, url, rast, dw, dh, true);
 }
 /* Строка r картинки w x ih, нарисованная с клетки (x, y), — в слой группы grp. */
 static void strip_part(int grp, int x, int y, int w, int ih, int r, int kind, u64 id) {
@@ -953,8 +1090,11 @@ static void strip_part(int grp, int x, int y, int w, int ih, int r, int kind, u6
 }
 
 /* Окно, меню или карточка поверх (x, y, w, h): картинки слоёв под ним не показывать мелкой сеткой
- * (слой окна лежит поверх клеток и закрыл бы окно); они остаются обычными клетками под окном. */
+ * (слой окна лежит поверх клеток и закрыл бы окно); они остаются обычными клетками под окном.
+ * Растровые слоты (аватары списков — g_listav объявляет их прямо при рисовке, ДО этого окна) тоже
+ * убираем: иначе аватарки останутся поверх меню/карточки/диалога. */
 static void ovl_cut(int x, int y, int w, int h) {
+    Qr_cut += giv_pic_cut(x, y, w, h);
     for (int i = 0; i < novl; i++) {
         Ovl *o = &ovl[i];
         if (o->kind == OV_STRIP) {
@@ -978,6 +1118,21 @@ static void ovl_cut(int x, int y, int w, int h) {
             o->w = 0;                            /* emit_fine пропускает слой нулевой ширины */
     }
 }
+/* Просмотр картинки/аватара на весь экран: рисуется поверх всего, слои нижнего экрана не нужны.
+ * В отличие от ovl_cut на весь экран — освобождает места (строки просмотра сами станут слоями). */
+static void ovl_clear(void) {
+    giv_pics_free_all();                          /* растр-слоты нижнего экрана не должны светиться под просмотром */
+    for (int i = 0; i < novl; i++) { free(ovl[i].url); ovl[i].url = NULL; }
+    novl = 0;
+}
+/* Масштаб слоя для крупного превью/просмотра — тот же выбор, что в emit_fine (Cand.k): запросы
+ * draw-функции и слоя обязаны попасть в одну запись кэша img.c (одна загрузка, одна видимость). */
+static int fine_k(int w, int h) {
+    int k = term_subcell_scale();
+    if (k > FINE_K) k = FINE_K;
+    while (k > 2 && (w * k > IMG_MAX_W || k * h > IMG_MAX_H || h * k > FINE_MAXH)) k--;
+    return k;
+}
 
 /* ---- синтетические картинки демо (--demo без сети): чтобы видеть, как выглядит настоящая ASCII-картинка ----
  * Не рожицы: значки — эмблемы (косая черта, кристалл, пламя, череп, звезда, кот), аватары — «фото»
@@ -985,15 +1140,15 @@ static void ovl_cut(int x, int y, int w, int h) {
 enum { SY_AVATAR, SY_ICON, SY_MEME, SY_PHOTO };
 static u32 hsh32(u64 v) { u32 h = (u32)(v ^ v >> 29) * 2654435761u; h ^= h >> 15; h *= 0x2c1b3c6du; return h ^ h >> 12; }
 static float sq(float a) { return a * a; }
-static void synth(u64 seed, int kind, int w, int h, ImgCell *out) {
-    static const char ramp[] = " .,:;-=+*%#@";
+/* Один пиксель синтетики: u, v — центр пикселя (0..1), i/j — номер (для мелких деталей);
+ * L — яркость 0..1, r/g/b — цвет канала. */
+static void synth_eval(u64 seed, int kind, int i, int j, float u, float v, float *Lo, float *ro, float *go, float *bo) {
     u32 hs = hsh32(seed);
     int var = (int)(hs % 6);
     float hr = 0.35f + (float)(hs >> 8 & 255) / 512.0f, hg = 0.35f + (float)(hs >> 16 & 255) / 512.0f, hb = 0.35f + (float)(hs >> 24) / 512.0f;
-    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
-        float u = ((float)i + 0.5f) / (float)w, v = ((float)j + 0.5f) / (float)h, L = 0, r = 1, g = 1, b = 1;
-        float du = u - 0.5f, dv = v - 0.5f;
-        switch (kind) {
+    float du = u - 0.5f, dv = v - 0.5f;
+    float L = 0, r = 1, g = 1, b = 1;
+    switch (kind) {
         case SY_AVATAR: {                        /* шар на тёмном фоне, свет слева сверху */
             float d = sq(du) + sq(dv);
             if (d < 0.16f) { float z = 1 - d / 0.16f; L = 0.35f + 0.9f * z * (0.6f - du * 0.8f - dv * 0.8f); }
@@ -1055,17 +1210,48 @@ static void synth(u64 seed, int kind, int w, int h, ImgCell *out) {
             break;
         }
         }
+        *Lo = L; *ro = r; *go = g; *bo = b;
+}
+
+static void synth(u64 seed, int kind, int w, int h, ImgCell *out) {
+    static const char ramp[] = " .,:;-=+*%#@";
+    bool px = term_fine_images();                /* окно: сплошной цвет клетки — настоящее «фото», не буквы */
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+        float u = ((float)i + 0.5f) / (float)w, v = ((float)j + 0.5f) / (float)h, L, r, g, b;
+        synth_eval(seed, kind, i, j, u, v, &L, &r, &g, &b);
         if (L < 0) L = 0;
         if (L > 1) L = 1;
         ImgCell *c = &out[j * w + i];
-        int k = (int)(L * (float)(sizeof ramp - 2) + 0.5f);
-        c->ch = ramp[k];
+        c->ch = ' ';
         for (int q = 0; q < 3; q++) {
             float cc = q == 0 ? r : q == 1 ? g : b;
-            float f = (0.35f + 0.65f * L) * cc * 255, bk = L * 0.45f * cc * 255;
-            c->fg[q] = (uint8_t)(f > 255 ? 255 : f);
-            c->bg[q] = (uint8_t)(bk > 255 ? 255 : bk);
+            if (px) {
+                float f = (0.35f + 0.65f * L) * cc * 255;
+                c->fg[q] = c->bg[q] = (uint8_t)(f > 255 ? 255 : f);
+            } else {
+                int k = (int)(L * (float)(sizeof ramp - 2) + 0.5f);
+                c->ch = ramp[k];
+                float f = (0.35f + 0.65f * L) * cc * 255, bk = L * 0.45f * cc * 255;
+                c->fg[q] = (uint8_t)(f > 255 ? 255 : f);
+                c->bg[q] = (uint8_t)(bk > 255 ? 255 : bk);
+            }
         }
+    }
+}
+/* Демо --demo для растра просмотра: вся область, растр BGRA — та же картинка, что в клетках. */
+static void synth_bgra(u64 seed, int kind, int w, int h, u32 *out) {
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+        float u = ((float)i + 0.5f) / (float)w, v = ((float)j + 0.5f) / (float)h, L, r, g, b;
+        synth_eval(seed, kind, i, j, u, v, &L, &r, &g, &b);
+        if (L < 0) L = 0;
+        if (L > 1) L = 1;
+        float cf[3] = { r, g, b };
+        uint8_t cb[3];
+        for (int q = 0; q < 3; q++) {
+            float f = (0.35f + 0.65f * L) * cf[q] * 255;
+            cb[q] = (uint8_t)(f > 255 ? 255 : f);
+        }
+        out[j * w + i] = 0xff000000u | (u32)cb[0] << 16 | (u32)cb[1] << 8 | cb[2];
     }
 }
 
@@ -1097,19 +1283,6 @@ static bool pic_icon(const Guild *g, int w, int h, ImgCell *out) {
     if (!g || !g->icon[0]) return false;
     if (O.demo) { synth(g->id, SY_ICON, w, h, out); return true; }
     return img_icon(g->id, g->icon, w, h, out);
-}
-/* Мини-значок w x h для плитки папки: из готового значка (полосы или мелкой сетки), без своей загрузки;
- * bw x bh — размер, в котором значок заказать, если готового ещё нет (как его рисует полоса). */
-static bool pic_icon_mini(const Guild *g, int bw, int bh, int w, int h, ImgCell *out) {
-    if (!g || !g->icon[0]) return false;
-    if (O.demo) {
-        ImgCell base[FINE_K * 6 * FINE_K * 3];
-        if (bw * bh > (int)(sizeof base / sizeof *base) || w > bw || h > bh) return false;
-        synth(g->id, SY_ICON, bw, bh, base);
-        img_shrink(base, bw, bh, w, h, out);
-        return true;
-    }
-    return img_icon_mini(g->id, g->icon, bw, bh, w, h, out);
 }
 static bool pic_attach(const char *url, int maxw, int maxh, ImgCell *out, int *ow, int *oh) {
     if (O.demo) {
@@ -1188,6 +1361,11 @@ static void g_bg(int x, int y, int w, u32 bg) {
 static void g_fgset(int x, int y, int w, u32 fg, int a) {
     if (y < 0 || y >= U.gh) return;
     for (int i = x; i < x + w && i < U.gw; i++) if (i >= 0) GC(i, y).fg = RGB_OF(fg) | (u32)a << 24;
+}
+/* Клетка — часть картинки (аватар, значок, превью): её фон является цветом пикселя, а не панели.
+ * Окно спрашивает это при дорисовке хвоста вне сетки (strip_bg в gui_win.c). */
+bool ui_img_cell(int x, int y) {
+    return x >= 0 && y >= 0 && x < U.gw && y < U.gh && (AT_OF(GC(x, y).fg) & AT_IMG) != 0;
 }
 /* Не больше n байт строки s и не шире w клеток; вернуть занятые клетки. */
 static int g_textn(int x, int y, const char *s, size_t n, int w, u32 fg, int a) {
@@ -1319,7 +1497,6 @@ static int hit_area(int x, int y) {
 static void g_pill(int x, int y, int w, u32 bg);
 static int g_text(int x, int y, const char *s, int w, u32 fg, int a);
 static void date_full(i64 ts, char *out, size_t n);
-static void fold_title(int fk, char *out, size_t n);
 static void hover_paint(void) {
     U.hov_on = false;
     if (U.hx < 0 || U.hy < 0) return;
@@ -1364,7 +1541,6 @@ static void hover_paint(void) {
         const char *t = tr(TIPS[U.hov.tip]);
         char dbuf[96];
         if (U.hov.tip == T_DATE && U.hov.arg >= 0 && U.hov.arg < S.nmsgs) { date_full(S.msgs[U.hov.arg].ts, dbuf, sizeof dbuf); t = dbuf; }
-        if (U.hov.tip == T_FOLDER) { fold_title(U.hov.arg, dbuf, sizeof dbuf); t = dbuf; }   /* №2: название папки или её серверы */
         int w = vw(t) + 4, y = U.hov.y > 0 ? U.hov.y - 1 : U.hov.y + U.hov.h;
         int x = U.hov.x + U.hov.w / 2 - w / 2;
         if (x + w > U.gw) x = U.gw - w;
@@ -1465,20 +1641,27 @@ static void g_circle_row(int x, int y, int w, int h, int r, u32 bg, const char *
     if (t && r == (h - 1) / 2) g_ctext(x, y, w, t, fg, AT_B);
     g_round_corners(x, y, w, h, r, under);
 }
+/* Пометить прямоугольник клеток как картинку (чтобы хвост окна не продолжал её пиксели). */
+static void g_mark_img(int x, int y, int w, int h) {
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+        int xx = x + i, yy = y + j;
+        if (xx >= 0 && yy >= 0 && xx < U.gw && yy < U.gh) GC(xx, yy).fg |= (u32)AT_IMG << 24;
+    }
+}
 /* Строка r готовых клеток картинки (img.c): ch == 0 — прозрачно (фон колонки). */
 static void g_imgrow(int x, int y, int w, int r, const ImgCell *c) {
     for (int i = 0; i < w; i++) {
         const ImgCell *q = &c[r * w + i];
         if (!q->ch || x + i < 0 || x + i >= U.gw || y < 0 || y >= U.gh) continue;
         GC(x + i, y).bg = rgb3(q->bg);
-        g_put(x + i, y, q->ch >= 0x20 && q->ch < 0x7F ? (u32)(unsigned char)q->ch : ' ', 1, rgb3(q->fg), 0);
+        g_put(x + i, y, q->ch >= 0x20 && q->ch < 0x7F ? (u32)(unsigned char)q->ch : ' ', 1, rgb3(q->fg), AT_IMG);
     }
 }
 static u32 av_color(u64 uid) {
     static const u32 pal[] = { 0x5865f2u, 0x3ba55cu, 0xfaa61au, 0xed4245u, 0xeb459eu, 0x747f8du };
     return pal[(uid >> 22 ^ uid) % (sizeof pal / sizeof *pal)];
 }
-/* Круглый аватар w x h (4x2 в ленте и панели пользователя, 6x3 на экране голоса), строка r:
+/* Круглый аватар w x h (5x2 в ленте, 4x2 в панели пользователя, 6x3 на экране голоса), строка r:
  * картинка (img.c, в демо — синтетическая) с круглой маской; пока она качается — серый круг без букв. */
 static void g_avatar(int x, int y, int w, int h, int r, u64 uid, const char *name) {
     ImgCell av[128];
@@ -1486,23 +1669,39 @@ static void g_avatar(int x, int y, int w, int h, int r, u64 uid, const char *nam
     if (w * h > 128 || r < 0 || r >= h) return;
     if (pic_avatar(uid, w, h, true, bg_at(x, y), av)) { g_imgrow(x, y, w, r, av); return; }
     g_circle_row(x, y, w, h, r, C_PH, NULL, C_WHITE);
+    g_mark_img(x, y, w, h);
 }
 /* Аватар в ленте: то же, плюс строка в полосу мелкой сетки (в окне — картинка в 16 раз детальнее). */
 static void g_feedav(int x, int y, int r, u64 uid) {
-    g_avatar(x, y, 4, 2, r, uid, NULL);
-    strip_part(G_FEED, x, y, 4, 2, r, PK_AVR, uid);
+    g_avatar(x, y, 5, 2, r, uid, NULL);
+    strip_part(G_FEED, x, y, 5, 2, r, PK_AVR, uid);
 }
-/* Круглый аватар в списках (участники, ЛС): 4 клетки "(" + 2 + ")"; в окне — 2x1 клетки мелкой сеткой
- * (8x4 мелких символа) в слое группы grp, без скобок (круг рисует сама картинка). */
+#ifdef ASTRA_VIDEO
+static bool av_raster_at(int x, int y, int w, int h, u64 uid, u32 bar);   /* растр окна (ui.c, слои мелкой сетки) */
+static bool ic_raster_at(int x, int y, int w, int h, u64 gid, u32 bar);   /* значок сервера растром */
+#endif
+/* Аватар в списках (участники, ЛС, заголовок ЛС): 4 клетки "(" + 2 + ")". В окне — растр, как в ленте:
+ * слот настоящих пикселей поверх клеток (без скобок); клеточный слой группы grp остаётся для потока
+ * и на случай, когда слот не влез (все заняты). В терминале — клетки со скобками, как раньше. */
 static void g_listav(int x, int y, u64 uid, const char *name, int grp) {
     u32 under = bg_at(x, y), cl, cr;
     ImgCell av[2];
     (void)name;
+#ifdef ASTRA_VIDEO
+    /* растр настоящих пикселей: если он встал, мелкая текстовая полоса под ним не нужна
+     * (иначе одна и та же аватарка рисуется дважды, и текстовая версия - самая дорогая) */
+    bool rast = fine_on && av_raster_at(x + 1, y, 2, 1, uid, under);
+#else
+    bool rast = false;
+#endif
     if (pic_avatar(uid, 2, 1, false, under, av)) {
         g_imgrow(x + 1, y, 2, 0, av);
         cl = rgb3(av[0].bg);
         cr = rgb3(av[1].bg);
-        if (fine_on) { strip_part(grp, x + 1, y, 2, 1, 0, PK_AVR, uid); return; }
+        if (fine_on) {
+            if (!rast) strip_part(grp, x + 1, y, 2, 1, 0, PK_AVR, uid);
+            return;
+        }
     } else {
         cl = cr = C_PH;
         g_rect(x + 1, y, 2, 1, cl);
@@ -1636,13 +1835,97 @@ static void ml_push(int *n, int mi, int kind, int off, int len) {
     }
     U.ml[(*n)++] = (MLine){ mi, off, len, (u8)kind, 0 };
 }
-/* Место под превью картинки-вложения (до 48x16 клеток). */
+/* Бокс обычного превью картинки-вложения: «мелкие» — до 40x15 клеток, «крупные» (pref.c photo) — до 56x22. */
 static void preview_size(int tw, int *pw, int *ph) {
-    *pw = tw < 32 ? tw : 32;                    /* клетка примерно 1:2: 32x16 — квадрат, картинка вписывается */
+    bool big = prefs()->photo == 1;
+    *pw = tw < (big ? 56 : 40) ? tw : (big ? 56 : 40);   /* клетка примерно 1:2: шире бокс — больше деталей
+                                                         * (владелец: пиксели видны, особенно где много текста) */
     if (*pw < 8) *pw = 8;
     *ph = *pw / 2;
-    if (*ph > 15) *ph = 15;
+    if (*ph > (big ? 22 : 15)) *ph = big ? 22 : 15;
     if (*ph < 3) *ph = 3;
+}
+/* Прямоугольник превью при известных натуральных размерах (dw x dh, из API): показ в натуральную
+ * величину — 1 пиксель картинки = 1 пиксель экрана, с округлением вверх до целых клеток (8x18 px),
+ * но не крупнее бокса preview_size. Без размеров (dw/dh = 0) — прежний фикс-бокс. */
+static void preview_rect(int tw, int dw, int dh, int *pw, int *ph) {
+    preview_size(tw, pw, ph);
+    if (dw < 1 || dh < 1) return;
+    int mw = *pw * 8, mh = *ph * 18;             /* предел бокса в пикселях */
+    int k = 256;                                 /* масштаб (8.8): вписать в бокс, не увеличивая */
+    if (dw > mw) k = mw * 256 / dw;
+    if ((i64)dh * k > (i64)mh * 256) k = (int)((i64)mh * 256 / dh);
+    int w = (int)(((i64)dw * k + 128) >> 8), h = (int)(((i64)dh * k + 128) >> 8);
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    int cw = (w + 7) / 8, ch = (h + 17) / 18;
+    if (cw > *pw) cw = *pw;
+    if (ch > *ph) ch = *ph;
+    *pw = cw;
+    *ph = ch;
+}
+#ifdef ASTRA_VIDEO
+/* «Загружать картинки в чате (бета)»: статическим картинкам ленты даём бокс побольше прежнего —
+ * до 80x25 клеток (на 100% ~ 640x450 px вместо 448x396), чтобы картинке было где развернуться.
+ * Площадь бокса в пикселях — не больше PIC_PX/4 (тот же предел проверяет att_raster): при
+ * масштабе окна / высоком DPI клетка крупнее 8x18, и бокс пропорционально ужимается, иначе
+ * картинка навсегда осталась бы заглушкой. */
+#define PIC_PX (1150u << 10)                     /* и не больше ~1,15 Мп на область (буфер <= 4,6 МБ) — влезает просмотр на всё окно */
+#define CHATBOX_W 80
+#define CHATBOX_H 25
+static bool chat_img_big(void) {
+    return !O.demo && prefs()->chatimg && fine_on && giv_ok();
+}
+#else
+static bool chat_img_big(void) { return false; }
+#endif
+/* Увеличенный бокс статической картинки ленты (когда chat_img_big): пропорции вписывания те же,
+ * что у preview_rect, но считаются в пикселях клетки окна и с оглядкой на PIC_PX. */
+static void preview_rect_big(int tw, int dw, int dh, int *pw, int *ph) {
+#ifdef ASTRA_VIDEO
+    if (!chat_img_big()) { preview_rect(tw, dw, dh, pw, ph); return; }
+    int cwp = 8, chp = 18;
+    giv_px_size(1, 1, &cwp, &chp);
+    if (cwp < 1) cwp = 8;
+    if (chp < 1) chp = 18;
+    int mw = tw < CHATBOX_W ? tw : CHATBOX_W, mh = CHATBOX_H;
+    if (mw < 8) mw = 8;
+    i64 maxc = (i64)(PIC_PX / 4) / ((i64)cwp * chp);
+    if (maxc < 1) maxc = 1;
+    if ((i64)mw * mh > maxc) {                   /* ужать пропорционально под бюджет пикселей */
+        int lo = 1, hi = 256;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) / 2;
+            i64 a = (i64)mw * mid >> 8, b = (i64)mh * mid >> 8;
+            if (a < 1) a = 1;
+            if (b < 1) b = 1;
+            if (a * b <= maxc) lo = mid; else hi = mid - 1;
+        }
+        mw = (int)((i64)mw * lo >> 8);
+        mh = (int)((i64)mh * lo >> 8);
+        if (mw < 1) mw = 1;
+        if (mh < 1) mh = 1;
+        while ((i64)mw * mh > maxc && mh > 1) mh--;
+        while ((i64)mw * mh > maxc && mw > 1) mw--;
+    }
+    if (dw < 1 || dh < 1) { *pw = mw; *ph = mh; return; }
+    int mwpx = mw * cwp, mhpx = mh * chp;
+    int k = 256;
+    if (dw > mwpx) k = mwpx * 256 / dw;
+    if ((i64)dh * k > (i64)mhpx * 256) k = (int)((i64)mhpx * 256 / dh);
+    int w = (int)(((i64)dw * k + 128) >> 8), h = (int)(((i64)dh * k + 128) >> 8);
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    int cw = (w + cwp - 1) / cwp, ch = (h + chp - 1) / chp;
+    if (cw > mw) cw = mw;
+    if (ch > mh) ch = mh;
+    if (cw < 1) cw = 1;
+    if (ch < 1) ch = 1;
+    *pw = cw;
+    *ph = ch;
+#else
+    preview_rect(tw, dw, dh, pw, ph);
+#endif
 }
 /* Строка содержимого — вложение-картинка "[файл: имя.png] url"? Вернуть смещение url или -1. */
 static int image_line(const char *s, size_t a, size_t e) {
@@ -1653,10 +1936,122 @@ static int image_line(const char *s, size_t a, size_t e) {
     if (e - a < pl || strncmp(s + a, pre, pl)) return -1;
     const char *rb = memchr(s + a, ']', e - a);
     if (!rb) return -1;
-    static const char *const ext[] = { ".png", ".jpg", ".jpeg", ".gif", ".webp" };
+    static const char *const ext[] = { ".png", ".jpg", ".jpeg", ".webp", ".gif" };
     for (size_t i = 0; i < sizeof ext / sizeof *ext; i++) {
         size_t el = strlen(ext[i]);
         if ((size_t)(rb - (s + a)) >= pl + el && !strncmp(rb - el, ext[i], el)) return (int)(rb - s + 2 <= (long)e ? rb - s + 2 : (long)e);
+    }
+    return -1;
+}
+/* Расширение видео (без учёта регистра): mp4/m4v/mov/webm/mkv/avi/... */
+static bool vid_ext(const char *nm, size_t n) {
+    static const char *const ext[] = { ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".mpg", ".mpeg", ".wmv", ".3gp", ".ogv" };
+    for (size_t i = 0; i < sizeof ext / sizeof *ext; i++) {
+        size_t el = strlen(ext[i]);
+        if (n >= el) {
+            bool ok = true;
+            for (size_t j = 0; j < el; j++) {
+                unsigned char c = (unsigned char)nm[n - el + j];
+                if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);   /* к нижнему регистру (без ctype.h) */
+                if (c != (unsigned char)ext[i][j]) { ok = false; break; }
+            }
+            if (ok) return true;
+        }
+    }
+    return false;
+}
+/* Строка содержимого — видео-вложение «[файл: клип.mp4] url»? Смещение url или -1 (как image_line). */
+static int vid_line(const char *s, size_t a, size_t e) {
+    static const char pre[] = "[файл: ";
+    if (a >= e || s[a] != ATT_MARK) return -1;
+    a++;
+    size_t pl = sizeof pre - 1;
+    if (e - a < pl || strncmp(s + a, pre, pl)) return -1;
+    const char *rb = memchr(s + a, ']', e - a);
+    if (!rb) return -1;
+    if ((size_t)(rb - (s + a)) >= pl && vid_ext(s + a + pl, (size_t)(rb - (s + a)) - pl))
+        return (int)(rb - s + 2 <= (long)e ? rb - s + 2 : (long)e);
+    return -1;
+}
+/* Расширение песни (без учёта регистра): mp3/wav/m4a/aac/flac/ogg/opus/wma. */
+static bool audio_ext(const char *nm, size_t n) {
+    static const char *const ext[] = { ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".wma" };
+    for (size_t i = 0; i < sizeof ext / sizeof *ext; i++) {
+        size_t el = strlen(ext[i]);
+        if (n >= el) {
+            bool ok = true;
+            for (size_t j = 0; j < el; j++) {
+                unsigned char c = (unsigned char)nm[n - el + j];
+                if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);   /* к нижнему регистру (без ctype.h) */
+                if (c != (unsigned char)ext[i][j]) { ok = false; break; }
+            }
+            if (ok) return true;
+        }
+    }
+    return false;
+}
+/* Строка содержимого — аудио-вложение «[файл: трек.mp3] url»? Смещение url или -1 (как vid_line). */
+static int audio_line(const char *s, size_t a, size_t e) {
+    static const char pre[] = "[файл: ";
+    if (a >= e || s[a] != ATT_MARK) return -1;
+    a++;
+    size_t pl = sizeof pre - 1;
+    if (e - a < pl || strncmp(s + a, pre, pl)) return -1;
+    const char *rb = memchr(s + a, ']', e - a);
+    if (!rb) return -1;
+    if ((size_t)(rb - (s + a)) >= pl && audio_ext(s + a + pl, (size_t)(rb - (s + a)) - pl))
+        return (int)(rb - s + 2 <= (long)e ? rb - s + 2 : (long)e);
+    return -1;
+}
+/* Строка содержимого — GIF-вложение «[файл: мультик.gif] url»? Смещение url или -1 (как vid_line). * GIF не показываем вовсе (пользователю анимации не нужны): без скачивания и превью — плашка «[Gif]». */
+static int gif_line(const char *s, size_t a, size_t e) {
+    static const char pre[] = "[файл: ";
+    if (a >= e || s[a] != ATT_MARK) return -1;
+    a++;
+    size_t pl = sizeof pre - 1;
+    if (e - a < pl || strncmp(s + a, pre, pl)) return -1;
+    const char *rb = memchr(s + a, ']', e - a);
+    if (!rb) return -1;
+    static const char ext[] = ".gif";
+    size_t el = sizeof ext - 1;
+    if ((size_t)(rb - (s + a)) >= pl + el) {
+        bool ok = true;
+        for (size_t j = 0; j < el; j++) {
+            unsigned char c = (unsigned char)rb[(ptrdiff_t)j - (ptrdiff_t)el];
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);   /* к нижнему регистру */
+            if (c != (unsigned char)ext[j]) { ok = false; break; }
+        }
+        if (ok) return (int)(rb - s + 2 <= (long)e ? rb - s + 2 : (long)e);
+    }
+    return -1;
+}
+/* Голая ссылка на картинку Discord в тексте («https://cdn.discordapp.com/attachments/.../x.gif»):
+ * смещение url или -1. Такую показываем превью-вложением, как оригинальный клиент. */
+static int img_link_line(const char *s, size_t n) {
+    static const char *const pre[] = { "https://cdn.discordapp.com/", "https://media.discordapp.net/",
+                                      "http://cdn.discordapp.com/", "http://media.discordapp.net/" };
+    static const char *const ext[] = { ".gif", ".png", ".jpg", ".jpeg", ".webp" };
+    for (size_t i = 0; i < n; i++) {
+        if (i && s[i - 1] != ' ' && s[i - 1] != '\n' && s[i - 1] != '(') continue;
+        for (int q = 0; q < 4; q++) {
+            size_t pl = strlen(pre[q]);
+            if (i + pl >= n || strncmp(s + i, pre[q], pl)) continue;
+            size_t j = i;
+            while (j < n && s[j] != ' ' && s[j] != '\n' && s[j] != ')') j++;
+            size_t je = j;                       // расширение до '?'
+            for (size_t z = i; z < j; z++) if (s[z] == '?') { je = z; break; }
+            for (int x = 0; x < 5; x++) {
+                size_t el = strlen(ext[x]);
+                if (je - i <= el) continue;
+                bool ok = true;
+                for (size_t z = 0; z < el && ok; z++) {
+                    unsigned char c = (unsigned char)s[je - el + z];
+                    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+                    if (c != (unsigned char)ext[x][z]) ok = false;
+                }
+                if (ok) return (int)i;
+            }
+        }
     }
     return -1;
 }
@@ -1679,6 +2074,26 @@ static void att_url(const char *s, size_t off, char *out, size_t n, bool vis) {
     (void)vis;
 #endif
 }
+/* Натуральные размеры вложения из строки «[файл: имя] url WxH» (суффикс store.c после url, до конца
+ * строки). Нет суффикса или кривые числа — 0/0 (превью прежним фикс-боксом). */
+static void att_dims(const char *s, size_t off, int *dw, int *dh) {
+    *dw = *dh = 0;
+    if (!s) return;
+    size_t i = off;
+    while (s[i] && s[i] != '\n' && s[i] != ' ') i++;   /* конец url-токена */
+    if (s[i] != ' ') return;
+    i++;
+    int w = 0, h = 0;
+    bool hw = false, hh = false;
+    while (s[i] >= '0' && s[i] <= '9' && w <= 99999) { w = w * 10 + (s[i] - '0'); hw = true; i++; }
+    if (s[i] != 'x') return;
+    i++;
+    while (s[i] >= '0' && s[i] <= '9' && h <= 99999) { h = h * 10 + (s[i] - '0'); hh = true; i++; }
+    if (!hw || !hh || w < 1 || h < 1 || w > 65535 || h > 65535) return;
+    if (s[i] && s[i] != '\n') return;            /* после размеров — только конец строки */
+    *dw = w;
+    *dh = h;
+}
 /* Клетки превью вложения url (до pw x ph): живой режим — прямо из кэша img.c (до конца кадра), демо —
  * синтетика; последняя картинка кадра запоминается (строки одного превью рисуются подряд — без пересчёта). */
 static unsigned frame_no;
@@ -1696,11 +2111,11 @@ static bool img_allowed(const char *url) {
     for (int i = 0; i < 32; i++) if (img_seen[i] == h && h) return true;
     return false;
 }
-static const ImgCell *att_cells(const char *url, int pw, int ph, int *ow, int *oh) {
+static const ImgCell *att_cells(const char *url, int pw, int ph, int maxf, int *ow, int *oh) {
     if (img_hold()) return NULL;                 /* запрос/спам: картинка — заглушка */
     if (!img_allowed(url)) return NULL;          /* №71: по щелчку */
-    if (!O.demo) return img_attachment_peek(url, 0, 0, pw, ph, ow, oh);
-    static ImgCell pc[32 * 16];
+    if (!O.demo) return img_attachment_peek(url, 0, 0, pw, ph, maxf, ow, oh);
+    static ImgCell pc[48 * 24];                  /* «крупные» превью (pref.c photo) — до 48x22 */
     static u32 key;
     static unsigned fr;
     static int kw, kh;
@@ -1710,13 +2125,73 @@ static const ImgCell *att_cells(const char *url, int pw, int ph, int *ow, int *o
     key = k; fr = frame_no; kw = *ow; kh = *oh;
     return pc;
 }
-/* Сколько строк занимает превью: картинка готова — её высота, иначе место ph под заглушку. */
-static int preview_rows(const char *s, size_t off, int pw, int ph) {
-    char u2[2048];
-    int ow = 0, oh = 0;
-    att_url(s, off, u2, sizeof u2, false);
-    if (att_cells(u2, pw, ph, &ow, &oh) && oh > 0 && oh <= ph) return oh;
-    return ph;
+/* Стикер: квадрат, ширина — 12 клеток (крупные картинки — 16), высота вдвое меньше (клетка ~1:2).
+ * «Оптимизация стикера» (pref): вкл — упрощённый размер (10 клеток / 12 у крупных) и меньше кадров;
+ * выкл — полное качество как у Discord. */
+static void sticker_rect(int tw, int *pw, int *ph) {
+    int w = prefs()->photo == 1 ? (prefs()->stickopt ? 12 : 24) : (prefs()->stickopt ? 10 : 16);
+    if (w > tw) w = tw;
+    if (w < 6) w = 6;
+    *pw = w;
+    *ph = (w + 1) / 2;
+}
+/* Диагностика: какой стикер встретился в ленте (id и формат) — один раз на id, в winlog. */
+static void stk_log(u64 id, unsigned fmt, const char *name) {
+    static u64 seen[32];
+    static int n, next;
+    for (int k = 0; k < n; k++) if (seen[k] == id) return;
+    if (n < 32) seen[n++] = id;
+    else { seen[next] = id; next = (next + 1) % 32; }
+    win_log("stk: id=%llu fmt=%u name=%s", (unsigned long long)id, fmt, name && name[0] ? name : "");
+}
+/* Клетки стикера из кэша (как у эмбеда); в демо — синтетика, вживую — медиапрокси .jpg?size=160.
+ * Lottie (format_type 3) CDN растром не отдаёт — свой адрес .json, кадры собирает img.c. */
+static const ImgCell *stk_cells(const Sticker *sk, int pw, int ph, int *ow, int *oh) {
+    if (img_hold() || !prefs()->media) return NULL;
+    if (!O.demo) return img_sticker_peek(sk->id, sk->fmt, pw, ph, fine_on ? 1 : 0, ow, oh);
+    static ImgCell pc[24 * 12];
+    if (pw * ph > (int)(sizeof pc / sizeof *pc)) return NULL;
+    synth(sk->id, SY_PHOTO, pw, ph, pc);
+    *ow = pw;
+    *oh = ph;
+    return pc;
+}
+/* Тяжёлая анимация в окне с растром: GIF-вложение/эмбед и анимированные стикеры (APNG/Lottie)
+ * идут сразу растровым путём (att_raster -> img_anim_bgra/живой Lottie), без клеточной копии.
+ * Клеточная загрузка ради статичного первого кадра занимала единственный слот загрузки на 10+ с
+ * и откладывала сам растр; к тому же клетки качались в двух размерах (лента и мелкая сетка).
+ * Только ASTRA_VIDEO, окно с мелкой сеткой и поддержкой растра, настройка «тяжёлые стикеры и GIF»,
+ * не демо/снимок/терминал; при выключенной настройке — прежний клеточный путь. */
+static bool anim_raster_only(const char *url) {
+#ifdef ASTRA_VIDEO
+    if (O.demo || !prefs()->stickheavy || !fine_on || !giv_ok()) return false;
+    if (!url || !url[0]) return false;
+    if (!strncmp(url, "st:", 3)) {
+        const char *cl = strchr(url + 3, ':');
+        unsigned fmt = cl ? (unsigned)strtoul(cl + 1, NULL, 10) : 1;
+        return fmt == 2 || fmt == 3;
+    }
+    return img_url_gif(url);
+#else
+    (void)url;
+    return false;
+#endif
+}
+/* «Загружать картинки в чате (бета)»: статическое вложение-картинка (не GIF/стикер/аватар) в ленте
+ * идёт сразу растровым путём (att_raster -> img_bgra): заглушка остаётся до готовности, клеточной
+ * загрузки нет. Только video-сборка, окно с мелкой сеткой и поддержкой растра; при выключенной
+ * настройке — прежнее поведение (заглушка, настоящая картинка только по щелчку). */
+static bool chat_raster_only(const char *url) {
+#ifdef ASTRA_VIDEO
+    if (!chat_img_big()) return false;
+    if (!url || !url[0]) return false;
+    if (!strncmp(url, "st:", 3) || !strncmp(url, "av:", 3)) return false;
+    if (img_url_gif(url)) return false;
+    return true;
+#else
+    (void)url;
+    return false;
+#endif
 }
 /* ---- пакет Б: №38 выделение текста, №46 «Копировать» у блока кода, №61 просмотр картинки ---- */
 /* Карта кадра: какой байт content сообщения нарисован в клетке ленты (-1 — не текст), сообщение строки.
@@ -1868,10 +2343,14 @@ static void code_copy(int k) {
 }
 /* №61: просмотр картинки на весь экран. Клетки — заново под размер окна (живой режим — кэш img.c только
  * на кадр: закрыли — ушло при следующем img_frame; демо — свой буфер, освобождается при закрытии). */
-static struct { bool on; u64 msg; int off; ImgCell *buf; size_t cap; } IV;
+static struct { bool on; u64 msg; int off; int zoom; int px, py; int pw, ph; int fw, fh; ImgCell *buf; size_t cap; u32 *bbuf; size_t bcap; } IV;
+                                              /* zoom — проценты вписанного (0 — вписать); px/py — угол вида на
+                                               * увеличенном холсте (-1 — «ещё не выбран», центр ставится при рендере);
+                                               * pw/ph — область в пикселях (шаг панорамы); fw/fh — вписанный размер */
 static struct { int mi, off; } ivh[32];          /* картинки ленты под щелчком (на кадр) */
 static int n_ivh;
 #define C_IVBG 0x0d0e10u                         /* фон просмотра: почти чёрный, как в Discord */
+#define C_EMBBG 0x2b2d31u                        /* фон плашек (голосовое, видео) — как у карточек */
 static void iv_hit(int x, int y, int w, int mi, int off) {
     int k = n_ivh - 1;
     if (k < 0 || ivh[k].mi != mi || ivh[k].off != off) {
@@ -1882,10 +2361,19 @@ static void iv_hit(int x, int y, int w, int mi, int off) {
     hit_add(x, y, w, 1, A_IMGV, 0, k, HV_MSG);
 }
 /* №101 аватар крупно: квадрат на всё окно (img.c — заново под размер), Esc или щелчок — закрыть */
-static struct { u64 uid; ImgCell *buf; size_t cap; } AVB;
-static void avb_close(void) { AVB.uid = 0; free(AVB.buf); AVB.buf = NULL; AVB.cap = 0; U.full = U.dirty = true; }
+static struct { u64 uid; ImgCell *buf; size_t cap; u32 *bbuf; size_t bcap; } AVB;
+#define AVB_SIDE_MAX 512                     /* сторона растра аватара в окне крупного: AV_BG_BYTES (2 МБ) — 512x512 = 1 МБ */
+static void avb_close(void) {
+    AVB.uid = 0;
+    free(AVB.buf);
+    AVB.buf = NULL; AVB.cap = 0;
+    if (AVB.bbuf) { wipe(AVB.bbuf, AVB.bcap); free(AVB.bbuf); AVB.bbuf = NULL; AVB.bcap = 0; }
+    img_bg_inval();                             /* адрес буфера ушёл — кэш вписывания недействителен */
+    giv_drop();                                  /* растр окна — затереть и освободить */
+    U.full = U.dirty = true;
+}
 static void draw_avbig(int W, int H) {
-    ovl_cut(0, 0, W, H);
+    ovl_clear();
     g_rect(0, 0, W, H, C_IVBG);
     hit_add(0, 0, W, H, A_BTN, B_IV_X, 0, HV_MSG);
     const char *nm = user_name(AVB.uid);
@@ -1893,21 +2381,71 @@ static void draw_avbig(int W, int H) {
     g_texte(2, 0, sn, W - 8, C_WHITE, AT_B);
     free(sn);
     g_text(W - 4, 0, " x ", 3, C_TEXT, AT_B);
-    int ah = H - 4 > IMG_MAX_H ? IMG_MAX_H : H - 4, aw = ah * 2;
-    if (aw > W - 4) { aw = (W - 4) & ~1; ah = aw / 2; }
-    if (aw > IMG_MAX_W) { aw = IMG_MAX_W; ah = aw / 2; }
-    if (ah < 2) return;
-    size_t need = (size_t)aw * (size_t)ah;
-    if (need > AVB.cap) { free(AVB.buf); AVB.buf = xmalloc(need * sizeof *AVB.buf); AVB.cap = need; }
+    /* Аватар крупно — растром (K_BG, img_avatar_bgra): клеточный путь (K_AV, 240x120 ~ 225 КБ)
+     * вытеснялся лимитом AV_KEEP_BYTES и «загрузка...» вечно. Мелкий кэш этого аватара (слои
+     * «av:») перекачивается до нужного size один раз (bg_square up). */
+    /* Аватар квадратный: область в КЛЕТКАХ, но сторона считается в пикселях (клетка 8x18 — не
+     * квадрат): side = min(высота, ширина, AVB_SIDE_MAX, бюджет BG_AREA_PX); из неё — aw x ah
+     * клеток так, чтобы область была квадратной в пикселях. Сторона не более AVB_SIDE_MAX —
+     * лимит AV_BG_BYTES (512x512 = 1 МБ; больше не помещается в кэш K_BG аватаров). */
+    int cwp = 1, chp = 1;
+    giv_px_size(1, 1, &cwp, &chp);
+    int side = (H - 4) * chp;
+    if (side > (W - 4) * cwp) side = (W - 4) * cwp;
+    if (side > AVB_SIDE_MAX) side = AVB_SIDE_MAX;
+    while (side > 2 && (long long)side * side > (long long)BG_AREA_PX) side = side * 7 / 8;
+    if (side < 2) return;
+    int ah = side / chp;                       /* клетки по высоте: side ≈ ah*chp */
+    if (ah < 1) ah = 1;
+    if (ah > H - 4) ah = H - 4;
+    int aw = (int)((long long)ah * chp / cwp); /* клетки по ширине: та же сторона в пикселях */
+    if (aw < 1) aw = 1;
+    if (aw > W - 4) aw = W - 4;
+    if (aw < 1 || ah < 1) return;
     int ax = (W - aw) / 2, ay = 2 + (H - 4 - ah) / 2;
-    if (pic_avatar(AVB.uid, aw, ah, false, C_IVBG, AVB.buf)) for (int r = 0; r < ah; r++) g_imgrow(ax, ay + r, aw, r, AVB.buf);
-    else g_ctext(0, H / 2, W, avatar_hold(AVB.uid) ? TR("аватар скрыт, пока запрос не принят") : TR("загрузка..."), C_MUTED, 0);
-    g_ctext(0, H - 1, W, TR("Esc - закрыть"), C_MUTED, 0);
+        /* растр на область: готово — giv_area + giv_put; не готово — «загрузка...» без заявки */
+        int pw = 0, ph = 0;
+        giv_px_size(aw, ah, &pw, &ph);
+        size_t need = (size_t)pw * (size_t)ph;
+        if (need > AVB.bcap) {
+            if (AVB.bbuf) { wipe(AVB.bbuf, AVB.bcap); free(AVB.bbuf); }
+            img_bg_inval();                     /* перевыделение: recycled-адрес мог совпасть со старым */
+            AVB.bbuf = xmalloc(need * 4);
+            AVB.bcap = need;
+        }
+        bool ready = false;
+        if (O.demo) {
+            synth_bgra(AVB.uid, SY_AVATAR, pw, ph, AVB.bbuf);
+            giv_area(ax, ay, aw, ah);
+            ready = giv_put(AVB.bbuf, pw, ph);
+        } else if (avatar_hold(AVB.uid)) {
+            /* аватар скрыт (hold) — не запрашивать */
+        } else {
+            const char *hash = AVB.uid && AVB.uid == av_ovr_id ? av_ovr_hash : user_avatar(AVB.uid);
+            int r = img_avatar_bgra(AVB.uid, hash, pw, ph, C_IVBG, AVB.bbuf);
+            if (r != IMG_BG_NONE) {
+                giv_area(ax, ay, aw, ah);
+                ready = giv_put(AVB.bbuf, pw, ph);
+            }
+        }
+        if (ready) hit_add(ax, ay, aw, ah, A_BLOCK, 0, 0, 0);   /* по аватару — не закрывать */
+        else {
+            giv_area(0, 0, 0, 0);                /* кадр без растра: клетки видны */
+            g_ctext(0, H / 2, W, avatar_hold(AVB.uid) ? TR("аватар скрыт, пока запрос не принят") : TR("загрузка..."), C_MUTED, 0);
+        }
+        g_ctext(0, H - 1, W, TR("Esc - закрыть"), C_MUTED, 0);
+        return;
 }
 static void iv_close(void) {
     IV.on = false;
+    IV.zoom = 0;
+    IV.px = IV.py = -1;
+    IV.pw = IV.ph = 0;
     free(IV.buf);
     IV.buf = NULL; IV.cap = 0;
+    if (IV.bbuf) { wipe(IV.bbuf, IV.bcap); free(IV.bbuf); IV.bbuf = NULL; IV.bcap = 0; }
+    img_bg_inval();                             /* адрес буфера ушёл — кэш вписывания недействителен */
+    giv_drop();                                  /* растр окна — затереть и освободить */
     U.full = U.dirty = true;
 }
 static bool spoil_open(u64 id);
@@ -1939,6 +2477,9 @@ static void iv_open(int k) {
     IV.on = true;
     IV.msg = S.msgs[ivh[k].mi].id;
     IV.off = ivh[k].off;
+    IV.zoom = 0;
+    IV.px = IV.py = -1;
+    IV.pw = IV.ph = 0;
     U.menu = false;
     sel_clear();
     U.full = U.dirty = true;
@@ -1951,6 +2492,44 @@ static void iv_step(int d) {
     if (tmi < 0) return;
     IV.msg = S.msgs[tmi].id;
     IV.off = toff;
+    IV.zoom = 0;                                 /* соседняя картинка — вписать заново */
+    IV.px = IV.py = -1;
+    U.dirty = true;
+}
+/* Масштаб просмотра: лесенка «вписать -> 200% -> 400% -> 800%» (проценты вписанного размера). */
+static void iv_zoom_step(int d) {
+    static const int Z[] = { 0, 200, 400, 800 };
+    int i = 0;
+    while (i < 3 && Z[i] != IV.zoom) i++;        /* неизвестный масштаб считается «вписать» */
+    i += d;
+    if (i < 0) i = 0;
+    if (i > 3) i = 3;
+    if (Z[i] == IV.zoom) return;
+    IV.zoom = Z[i];
+    IV.px = IV.py = -1;                          /* вид — по центру */
+    U.dirty = true;
+}
+static void iv_zoom_fit(void) {
+    if (IV.zoom) {
+        IV.zoom = 0;
+        IV.px = IV.py = -1;
+        U.dirty = true;
+    }
+}
+/* Панорама стрелками: полэкрана вида за нажатие; пределы — по размеру увеличенного холста. */
+static void iv_pan(int dx, int dy) {
+    if (!IV.zoom || IV.fw < 1 || IV.fh < 1) return;
+    int sx = IV.pw > 1 ? IV.pw / 2 : 96, sy = IV.ph > 1 ? IV.ph / 2 : 64;
+    int zw = IV.fw * IV.zoom / 100, zh = IV.fh * IV.zoom / 100;
+    int mx = zw - IV.pw, my = zh - IV.ph;
+    if (mx < 0) mx = 0;
+    if (my < 0) my = 0;
+    IV.px += dx * sx;
+    IV.py += dy * sy;
+    if (IV.px < 0) IV.px = 0;
+    if (IV.py < 0) IV.py = 0;
+    if (IV.px > mx) IV.px = mx;
+    if (IV.py > my) IV.py = my;
     U.dirty = true;
 }
 /* Имя файла строки вложения (между «[файл: » и «]»). */
@@ -1963,6 +2542,101 @@ static void iv_name(const char *s, int off, char *out, size_t n) {
     if (l >= n) l = n - 1;
     memcpy(out, s + a, l);
     out[l] = 0;
+}
+/* Видео-вложение в ленте: строка-плашка, щелчок — открыть плеер (vplay). off — смещение url,
+ * len — начало строки «[файл: ...]» (имя берётся оттуда); ничего не скачивается до щелчка. */
+static struct { int mi, uoff, noff; } vph[32];
+static int n_vph;
+static void vid_hit(int x, int y, int w, int mi, int uoff, int noff) {
+    int k = n_vph - 1;
+    if (k < 0 || vph[k].mi != mi || vph[k].uoff != uoff) {
+        if (n_vph >= (int)(sizeof vph / sizeof *vph)) return;
+        k = n_vph++;
+        vph[k].mi = mi; vph[k].uoff = uoff; vph[k].noff = noff;
+    }
+    hit_add(x, y, w, 1, A_VID, 0, k, HV_MSG);
+}
+static void vid_open(int k) {
+    if (k < 0 || k >= n_vph || vph[k].mi < 0 || vph[k].mi >= S.nmsgs) return;
+    const Message *m = &S.msgs[vph[k].mi];
+    if (!m->content) return;
+    if (!vplay_ok()) { ui_notice(TR("видео открывается в окне: Astra DS Video")); return; }
+    char url[2048];
+    att_url(m->content, (size_t)vph[k].uoff, url, sizeof url, true);
+    if (!url[0]) { ui_notice(TR("у видео нет ссылки")); return; }
+    char nm[160];
+    iv_name(m->content, vph[k].noff, nm, sizeof nm);
+    vplay_open(url, nm);
+    U.dirty = true;
+}
+/* Песня в ленте: плашка, щелчок — открыть плеер (vplay, звук). Как видео: ничего не качается до щелчка. */
+static struct { int mi, uoff, noff; } aph[32];
+static int n_aph;
+static void audio_hit(int x, int y, int w, int mi, int uoff, int noff) {
+    int k = n_aph - 1;
+    if (k < 0 || aph[k].mi != mi || aph[k].uoff != uoff) {
+        if (n_aph >= (int)(sizeof aph / sizeof *aph)) return;
+        k = n_aph++;
+        aph[k].mi = mi; aph[k].uoff = uoff; aph[k].noff = noff;
+    }
+    hit_add(x, y, w, 1, A_AUD, 0, k, HV_MSG);
+}
+static void aud_open(int k) {
+    if (k < 0 || k >= n_aph || aph[k].mi < 0 || aph[k].mi >= S.nmsgs) return;
+    const Message *m = &S.msgs[aph[k].mi];
+    if (!m->content) return;
+    if (!vplay_ok()) { ui_notice(TR("песня открывается в окне: Astra DS Video")); return; }
+    char url[2048];
+    att_url(m->content, (size_t)aph[k].uoff, url, sizeof url, true);
+    if (!url[0]) { ui_notice(TR("у песни нет ссылки")); return; }
+    char nm[160];
+    iv_name(m->content, aph[k].noff, nm, sizeof nm);
+    vplay_open(url, nm);
+    U.dirty = true;
+}
+/* S в просмотрщике: оригинал картинки — в папку Загрузки (vplay_save_url, без перезаписи). */
+static void iv_save(void) {
+    Message *m = msg_find(IV.msg, NULL);
+    if (!m || !m->content) return;
+    char url[2048];
+    att_url(m->content, (size_t)IV.off, url, sizeof url, false);   /* vis=false: заявку на превью не слать */
+    if (!url[0]) { ui_notice(TR("у картинки нет ссылки")); return; }
+    char nm[160], path[600], err[160];
+    iv_name(m->content, IV.off, nm, sizeof nm);
+    if (vplay_save_url(url, nm, path, sizeof path, err, sizeof err)) notice_saved(path);
+    else ui_notice(TR("не сохранено: %s"), err);
+    U.dirty = true;
+}
+/* Демо-приближение: та же синтетика, что у synth_bgra, но рисуется видимое окно увеличенного холста
+ * (та же геометрия, что у bg_fit_zoom в img.c): u,v — позиция в полной картинке, зум виден без сети. */
+static void synth_bgra_zoom(u64 seed, int kind, int w, int h, u32 *out, int zoom_pct, int px, int py) {
+    int zw = w * zoom_pct / 100, zh = h * zoom_pct / 100;
+    if (zw < 1) zw = 1;
+    if (zh < 1) zh = 1;
+    int mx = zw - w > 0 ? zw - w : 0, my = zh - h > 0 ? zh - h : 0;
+    if (px < 0) px = mx / 2;
+    if (py < 0) py = my / 2;
+    if (px > mx) px = mx;
+    if (py > my) py = my;
+    if (px < 0) px = 0;
+    if (py < 0) py = 0;
+    int vw = zw - px < w ? zw - px : w, vh = zh - py < h ? zh - py : h;
+    int dx = (w - vw) / 2, dy = (h - vh) / 2;
+    u32 bar8 = 0xff000000u | 0x0d0e10u;          /* C_IVBG — фон просмотра (определён ниже, поэтому литерал) */
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) out[(size_t)j * w + i] = bar8;
+    for (int j = 0; j < vh; j++) for (int i = 0; i < vw; i++) {
+        float u = ((float)px + (float)i + 0.5f) / (float)zw, v = ((float)py + (float)j + 0.5f) / (float)zh, L, r, g, b;
+        synth_eval(seed, kind, px + i, py + j, u, v, &L, &r, &g, &b);
+        if (L < 0) L = 0;
+        if (L > 1) L = 1;
+        float cf[3] = { r, g, b };
+        uint8_t cb[3];
+        for (int q = 0; q < 3; q++) {
+            float f = (0.35f + 0.65f * L) * cf[q] * 255;
+            cb[q] = (uint8_t)(f > 255 ? 255 : f);
+        }
+        out[(size_t)(dy + j) * w + dx + i] = 0xff000000u | (u32)cb[0] << 16 | (u32)cb[1] << 8 | cb[2];
+    }
 }
 static void draw_iv(int W, int H) {
     int cur, tmi = -1, toff = 0;
@@ -1983,28 +2657,135 @@ static void draw_iv(int W, int H) {
     g_text(2 + u, 0, t, W - 8 - u, C_MUTED, 0);
     g_text(W - 4, 0, " x ", 3, C_TEXT, AT_B);
     hit_add(W - 4, 0, 3, 1, A_BTN, B_IV_X, 0, HV_RED);
-    /* картинка по центру, под размер области */
+    /* картинка по центру, под размер области; в окне с мелкой сеткой (fine_on) картинку рисует слой
+     * мелкой сетки: сам запросит и нарисует emit_fine, когда готова (масштаб k=2.., сетка разбора не
+     * больше IMG_MAX_W x IMG_MAX_H). Обычные клетки не пишем — иначе та же картинка качалась бы второй
+     * раз и выводилась бы буквами. Терминал (не окно) ниже рисует как раньше. */
     int ax = 7, ay = 2, aw = W - 14, ah = H - 5;
-    if (aw > IMG_MAX_W) aw = IMG_MAX_W;
-    if (ah > IMG_MAX_H) ah = IMG_MAX_H;
+    char url[2048];
+    att_url(m->content, (size_t)IV.off, url, sizeof url, true);
+    /* Растр — только для фото png/jpg/jpeg. GIF растр BGRA не берёт: медиапрокси отдаёт его
+     * статичным JPEG (и разбор падает — вечная «загрузка...»), а анимацию, как раньше, рисует
+     * слой мелкой сетки клетками. Стикеры и прочее растр тоже не трогает. */
+    bool bgv = fine_on && giv_ok() && (O.demo || img_view_photo(url));
+    if (bgv) {
+        /* растровое окно: клеточные поля не нужны — картинка на всю ширину окна, под шапкой (строка 0)
+         * и над подсказкой (строка H-1); иначе 16:9 жила в коробке ~784x560 («примерно 800 на 600») */
+        ax = 0; ay = 1; aw = W; ah = H - 2;
+        int cwp = 1, chp = 1;
+        giv_px_size(1, 1, &cwp, &chp);
+        while (ah > 2 && (long long)aw * cwp * ah * chp > (long long)BG_AREA_PX) { aw = aw * 7 / 8; ah = ah * 7 / 8; }
+    } else {
+        int wm = fine_on ? IMG_MAX_W / 2 : IMG_MAX_W, hm = fine_on ? IMG_MAX_H / 2 : IMG_MAX_H;
+        if (aw > wm) aw = wm;
+        if (ah > hm) ah = hm;
+    }
     if (aw >= 4 && ah >= 2) {
-        char url[2048];
-        att_url(m->content, (size_t)IV.off, url, sizeof url, true);
+        int dw = 0, dh = 0;                      /* натуральные размеры источника из метаданных («url WxH»):
+                                                  * заказ по ним — прокси не кропит, фото приходит целиком */
+        att_dims(m->content, (size_t)IV.off, &dw, &dh);
+        if (url[0] && img_click && !img_allowed(url)) img_seen[img_seen_n++ % 32] = fnv(url, strlen(url));   /* открыли — дальше и превью */
+        if (bgv) {
+            /* растр на область: готово — giv_area + giv_put (окно рисует поверх клеток); не готово —
+             * «загрузка...» клетками и БЕЗ заявки области: слой мелкой сетки не слать, иначе тот же URL
+             * качался бы второй раз (клетки и растр — разные запросы img.c) */
+            int pw = 0, ph = 0;
+            giv_px_size(aw, ah, &pw, &ph);
+            IV.pw = pw;                          /* шаг панорамы (iv_pan), пока картинка открыта */
+            IV.ph = ph;
+            if (!O.demo) {                       /* вписанный размер: «центр» (-1) -> явные координаты холста,
+                                                  * иначе панорама влево/вверх от центра вернулась бы в центр */
+                int fx, fy, fw2, fh2;
+                if (img_bg_rect(url, dw, dh, pw, ph, &fx, &fy, &fw2, &fh2)) {
+                    IV.fw = fw2;
+                    IV.fh = fh2;
+                    if (IV.px < 0) { int zw = IV.fw * IV.zoom / 100; IV.px = zw > pw ? (zw - pw) / 2 : 0; }
+                    if (IV.py < 0) { int zh = IV.fh * IV.zoom / 100; IV.py = zh > ph ? (zh - ph) / 2 : 0; }
+                }
+            }
+            size_t need = (size_t)pw * (size_t)ph;
+            if (need > IV.bcap) {
+                if (IV.bbuf) { wipe(IV.bbuf, IV.bcap); free(IV.bbuf); }
+                img_bg_inval();                 /* перевыделение: recycled-адрес мог совпасть со старым */
+                IV.bbuf = xmalloc(need * 4);
+                IV.bcap = need;
+            }
+            bool ready = false;
+            if (!url[0] || img_hold()) {
+                giv_area(0, 0, 0, 0);
+                g_ctext(0, ay + ah / 2, W, img_hold() ? TR("картинки скрыты, пока запрос не принят") : TR("картинка недоступна"), C_MUTED, 0);
+            } else if (O.demo) {
+                bool meme = strstr(url, "meme") != NULL;
+                int kind = meme ? SY_MEME : strstr(url, "face") ? SY_AVATAR : SY_PHOTO;
+                u64 seed = 0;
+                for (const char *p = url; *p; p++) seed = seed * 131 + (unsigned char)*p;
+                IV.fw = pw;                      /* демо: вписанный размер = вся область */
+                IV.fh = ph;
+                if (IV.px < 0) { int zw = pw * IV.zoom / 100; IV.px = zw > pw ? (zw - pw) / 2 : 0; }
+                if (IV.py < 0) { int zh = ph * IV.zoom / 100; IV.py = zh > ph ? (zh - ph) / 2 : 0; }
+                if (IV.zoom > 100) synth_bgra_zoom(seed, kind, pw, ph, IV.bbuf, IV.zoom, IV.px, IV.py);
+                else synth_bgra(seed, kind, pw, ph, IV.bbuf);
+                giv_area(ax, ay, aw, ah);
+                ready = giv_put(IV.bbuf, pw, ph);
+            } else {
+                int r = img_bgra_zoom(url, dw, dh, pw, ph, C_IVBG, IV.bbuf, IV.zoom, IV.px, IV.py);
+                if (r != IMG_BG_NONE) {
+                    giv_area(ax, ay, aw, ah);
+                    ready = giv_put(IV.bbuf, pw, ph);
+                }
+            }
+            if (ready) {
+                /* хит-зона ровно по видимой картинке (поля не входят): щелчок по полю/фону закрывает просмотр */
+                int cwp = 1, chp = 1, ix = 0, iy = 0, iw = 0, ih = 0;
+                giv_px_size(1, 1, &cwp, &chp);
+                if (img_bg_rect_zoom(url, dw, dh, pw, ph, IV.zoom, IV.px, IV.py, &ix, &iy, &iw, &ih))
+                    hit_add(ax + ix / cwp, ay + iy / chp, (iw + cwp - 1) / cwp, (ih + chp - 1) / chp, A_BLOCK, 0, 0, 0);
+            } else if (url[0] && !img_hold()) {
+                giv_area(0, 0, 0, 0);
+                g_ctext(0, ay + ah / 2, W, TR("загрузка..."), C_MUTED, 0);
+            }
+        } else {
         const ImgCell *pc = NULL;
         int ow = 0, oh = 0;
-        if (url[0] && img_click && !img_allowed(url)) img_seen[img_seen_n++ % 32] = fnv(url, strlen(url));   /* открыли — дальше и превью */
         if (!url[0] || img_hold()) ;
-        else if (!O.demo) pc = img_attachment_peek(url, 0, 0, aw, ah, &ow, &oh);
+        else if (fine_on && !O.demo) {
+            /* тот же запрос, что у слоя (emit_fine): здесь — готовность, и «картинка ещё видна» для img.c,
+             * пока слой уже у окна и не перерисовывается. Сетка ровно под слой: aw*k x ah*k.
+             * В пиксельном режиме, как и слой: иначе в кэш попадёт «глифовая» версия и слой будет
+             * рисоваться тысячами текстовых прогонов вместо одного битмапа. */
+            bool was_px = img_pixels_on();
+            img_pixels(true);
+            int fk = fine_k(aw, ah);
+            pc = img_attachment_peek(url, dw, dh, aw * fk, ah * fk, 0, &ow, &oh);
+            img_pixels(was_px);
+        }
+        else if (!O.demo) pc = img_attachment_peek(url, dw, dh, aw, ah, 0, &ow, &oh);
         else {
             size_t need = (size_t)aw * (size_t)ah;
             if (need > IV.cap) { free(IV.buf); IV.buf = xmalloc(need * sizeof *IV.buf); IV.cap = need; }
             if (pic_attach(url, aw, ah, IV.buf, &ow, &oh)) pc = IV.buf;
         }
-        if (pc && ow > 0 && oh > 0 && ow <= aw && oh <= ah) {
+        if (fine_on) {
+            int nx = ax, ny = ay, nw = aw, nh = ah;
+            bool okp = pc && ow > 0 && oh > 0;       /* готово: слой накроет область целиком (запрос без вписывания) */
+            if (O.demo && url[0] && !img_hold()) {   /* демо: синтетика занимает часть области — слой ровно там же */
+                size_t need = (size_t)aw * (size_t)ah;
+                if (need > IV.cap) { free(IV.buf); IV.buf = xmalloc(need * sizeof *IV.buf); IV.cap = need; }
+                if (pic_attach(url, aw, ah, IV.buf, &ow, &oh) && ow > 0 && oh > 0 && ow <= aw && oh <= ah) {
+                    nx = ax + (aw - ow) / 2; ny = ay + (ah - oh) / 2; nw = ow; nh = oh;
+                    okp = true;
+                } else okp = false;
+            }
+            if (okp) {
+                for (int r = 0; r < nh; r++) ovl_note(nx, ny + r, nw, nh, r, url, false, dw, dh);   /* строки картинки — слою мелкой сетки */
+                hit_add(nx, ny, nw, nh, A_BLOCK, 0, 0, 0);   /* по самой картинке — не закрывать */
+            } else g_ctext(0, ay + ah / 2, W, img_hold() ? TR("картинки скрыты, пока запрос не принят") : url[0] ? TR("загрузка...") : TR("картинка недоступна"), C_MUTED, 0);
+        } else if (pc && ow > 0 && oh > 0 && ow <= aw && oh <= ah) {
             int ix = ax + (aw - ow) / 2, iy = ay + (ah - oh) / 2;
             for (int r = 0; r < oh; r++) g_imgrow(ix, iy + r, ow, r, pc);
             hit_add(ix, iy, ow, oh, A_BLOCK, 0, 0, 0);   /* по самой картинке — не закрывать */
         } else g_ctext(0, ay + ah / 2, W, img_hold() ? TR("картинки скрыты, пока запрос не принят") : url[0] ? TR("загрузка...") : TR("картинка недоступна"), C_MUTED, 0);
+        }
     }
     /* соседние картинки канала: круглые кнопки по бокам */
     int my = H / 2 - 1;
@@ -2016,7 +2797,142 @@ static void draw_iv(int W, int H) {
         for (int r = 0; r < 2; r++) g_circle_row(W - 5, my + r, 4, 2, r, C_BTN2, ">", C_WHITE);
         hit_add(W - 5, my, 4, 2, A_BTN, B_IV_NEXT, 0, HV_ICON);
     }
-    g_ctext(0, H - 1, W, W >= 60 ? TR("Left/Right - соседние картинки   Esc - закрыть") : "Left/Right  Esc", C_MUTED, 0);
+    /* масштаб: «- вписать/200% +» в правом углу строки подсказки (только растровое окно) */
+    if (bgv && W >= 40) {
+        int x0 = IV.zoom ? W - 8 : W - 11;
+        g_text(x0, H - 1, "-", 1, C_WHITE, AT_B);
+        g_texte(x0 + 2, H - 1, IV.zoom ? (IV.zoom == 200 ? "200%" : IV.zoom == 400 ? "400%" : "800%") : TR("вписать"), 8, C_MUTED, 0);
+        g_text(W - 2, H - 1, "+", 1, C_WHITE, AT_B);
+        hit_add(x0, H - 1, 1, 1, A_BTN, B_IV_ZOUT, 0, HV_MSG);
+        hit_add(x0 + 2, H - 1, IV.zoom ? 4 : 7, 1, A_BTN, B_IV_ZFIT, 0, HV_MSG);
+        hit_add(W - 2, H - 1, 1, 1, A_BTN, B_IV_ZIN, 0, HV_MSG);
+    }
+    if (bgv) {
+        g_ctext(0, H - 1, W - 13, IV.zoom ? TR("стрелки - панорама   S - сохранить   Esc - закрыть")
+                 : (W >= 72 ? TR("Left/Right - соседние   S - сохранить   Esc - закрыть")
+                 : W >= 60 ? TR("Left/Right - соседние картинки   Esc - закрыть") : "Left/Right  Esc"), C_MUTED, 0);
+    } else {
+        g_ctext(0, H - 1, W, W >= 72 ? TR("Left/Right - соседние   S - сохранить   Esc - закрыть")
+                                 : W >= 60 ? TR("Left/Right - соседние картинки   Esc - закрыть") : "Left/Right  Esc", C_MUTED, 0);
+    }
+}
+
+/* Видео-плеер (vplay.c) на всё окно: щелчок по видео-вложению в ленте. Кадры поверх клеток —
+ * тем же растром окна, что и просмотр картинок (giv_*). Скачивание — только сейчас, по щелчку. */
+static int vp_bar_x0, vp_bar_w;                  /* геометрия полосы для щелчка-перехода (кадр = клик) */
+static i64 vp_bar_dur;
+static void draw_vp(int W, int H) {
+    const VPlayState *vs = vplay_state();
+    if (!vs->on) return;
+    ovl_cut(0, 0, W, H);
+    g_rect(0, 0, W, H, C_IVBG);
+    hit_add(0, 0, W, H, A_BLOCK, 0, 0, 0);
+    hit_add(0, 1, W, H - 2, A_BTN, B_VP_X, 0, HV_MSG);   /* щелчок по фону — закрыть, как в Discord */
+    /* верх: имя файла и x */
+    char t[220];
+    snprintf(t, sizeof t, "%s", vs->name[0] ? vs->name : TR("видео"));
+    char *sn = san(t, false);
+    g_texte(2, 0, sn, W - 24, C_WHITE, AT_B);
+    free(sn);
+    g_text(W - 4, 0, " x ", 3, C_TEXT, AT_B);
+    hit_add(W - 4, 0, 3, 1, A_BTN, B_VP_X, 0, HV_RED);
+    /* кадр: область как у просмотра картинки; не влезает в бюджет пикселей — ужать */
+    int ax = 7, ay = 2, aw = W - 14, ah = H - 5;
+    if (aw < 8 || ah < 6) { g_ctext(0, H / 2, W, TR("окно слишком мало"), C_MUTED, 0); return; }
+    bool bgv = fine_on && giv_ok();
+    if (!bgv) {
+        giv_area(0, 0, 0, 0);
+        g_ctext(0, ay + ah / 2, W, TR("видео открывается в окне: Astra DS Video"), C_MUTED, 0);
+    } else {
+        int cwp = 1, chp = 1;
+        giv_px_size(1, 1, &cwp, &chp);
+        while (ah > 2 && (long long)aw * cwp * ah * chp > (long long)BG_AREA_PX) { aw = aw * 7 / 8; ah = ah * 7 / 8; }
+        int pw = 0, ph = 0;
+        giv_px_size(aw, ah, &pw, &ph);
+        static u32 *vbuf;                        /* буфер кадра — тот же приём, что у IV.bbuf */
+        static size_t vbcap;
+        size_t need = (size_t)pw * (size_t)ph;
+        if (need > vbcap) {
+            if (vbuf) { wipe(vbuf, vbcap); free(vbuf); vbuf = NULL; }
+            vbuf = xmalloc(need * 4);
+            vbcap = need;
+        }
+        vplay_area(pw, ph, C_IVBG);
+        bool ready = (vs->phase == VP_PLAY || vs->phase == VP_PAUSE || vs->phase == VP_DONE) &&
+                     vplay_frame(vbuf, pw, ph, C_IVBG);
+        if (ready) {
+            giv_area(ax, ay, aw, ah);
+            giv_put(vbuf, pw, ph);
+            hit_add(ax, ay, aw, ah, A_BTN, B_VP_AREA, 0, HV_MSG);   /* по кадру — пауза/продолжить */
+        } else {
+            giv_area(0, 0, 0, 0);                /* кадра нет: клетки видны, слой не слать */
+            if (vs->phase == VP_ERR) g_ctext(0, ay + ah / 2, W, vs->err[0] ? vs->err : TR("видео не открылось"), C_RED, 0);
+            else if (vs->phase == VP_DL) {
+                if (vs->dl_pct >= 0) snprintf(t, sizeof t, TR("загрузка видео %d%%"), vs->dl_pct);
+                else snprintf(t, sizeof t, "%s", TR("загрузка видео"));
+                g_ctext(0, ay + ah / 2, W, t, C_MUTED, 0);
+            } else if (vs->novideo) {            /* песня: кадра не будет — нота и состояние */
+                g_ctext(0, ay + ah / 2 - 2, W, TR("♪"), C_WHITE, AT_B);
+                g_ctext(0, ay + ah / 2, W, vs->phase == VP_PAUSE ? TR("пауза") : TR("звук играет"), C_MUTED, 0);
+                hit_add(ax, ay, aw, ah, A_BTN, B_VP_AREA, 0, HV_MSG);   /* по центру — пауза/продолжить */
+            } else g_ctext(0, ay + ah / 2, W, TR("загрузка..."), C_MUTED, 0);
+        }
+    }
+    /* полоса прогресса (щелчок — перейти) и время */
+    int yb = H - 4, yc = H - 3;
+    int wb = W - 4 > 10 ? W - 4 : 10;
+    i64 dur = vs->dur_ms > 0 ? vs->dur_ms : 0;
+    if (dur > 0) {
+        int fill = (int)((i64)wb * vs->pos_ms / dur);
+        if (fill > wb) fill = wb;
+        if (fill < 0) fill = 0;
+        for (int i = 0; i < wb; i++) g_ch(2 + i, yb, i < fill ? '=' : '-', i < fill ? C_WHITE : C_MUTED, i < fill ? AT_B : 0);
+        vp_bar_x0 = 2; vp_bar_w = wb; vp_bar_dur = dur;
+        hit_add(2, yb, wb, 1, A_VPBAR, 0, 0, HV_BG);
+    } else {
+        for (int i = 0; i < wb; i++) g_ch(2 + i, yb, '-', C_MUTED, 0);
+        vp_bar_x0 = 0; vp_bar_w = 0; vp_bar_dur = 0;
+    }
+    snprintf(t, sizeof t, "%lld:%02lld / %lld:%02lld",
+             vs->pos_ms / 60000, vs->pos_ms / 1000 % 60, dur / 60000, (dur + 999) / 1000 % 60);
+    /* громкость: <)) / <x)  [-]  NN%  [+]  перед паузой; в узком окне — без рамок у [-] [+] */
+    int vpct = vs->vol < 0 ? 0 : vs->vol > 100 ? 100 : vs->vol;
+    bool vok = vpct > 0;
+    bool vbr = W >= 70;
+    int vop = vbr ? 3 : 1;                        /* ширина кнопок [-]/[+] или -/+ */
+    int vblk = 3 + 1 + vop + 1 + 4 + 1 + vop;     /* значок  [-]  NN%  [+] */
+    int vx = W - 7 - vblk;                        /* левее кнопки паузы (W-6..W-3) */
+    bool vshow = vx >= 16;                        /* хватает места после времени */
+    g_text(2, yc, t, vshow ? vx - 3 : W - 10, C_TEXT, 0);
+    if (vshow) {
+        int x = vx;
+        hit_add(vx, yc, vblk, 1, A_BLOCK, 0, 0, 0);   /* щелчок по проценту/зазору не закрывает плеер */
+        g_text(x, yc, vok ? "<))" : "<x)", 3, vok ? C_WHITE : C_RED, AT_B);
+        hit_add(x, yc, 3, 1, A_BTN, B_VP_VMUTE, 0, HV_BG);
+        x += 4;
+        g_text(x, yc, vbr ? "[-]" : "-", vop, C_TEXT, 0);
+        hit_add(x, yc, vop, 1, A_BTN, B_VP_VDN, 0, HV_BG);
+        x += vop + 1;
+        char pt[8];
+        snprintf(pt, sizeof pt, "%d%%", vpct);
+        int ptw = vw(pt);
+        if (ptw > 4) ptw = 4;
+        g_text(x + (4 - ptw) / 2, yc, pt, 4, vok ? C_MUTED : C_RED, 0);
+        x += 5;
+        g_text(x, yc, vbr ? "[+]" : "+", vop, C_TEXT, 0);
+        hit_add(x, yc, vop, 1, A_BTN, B_VP_VUP, 0, HV_BG);
+    }
+    g_pill(W - 6, yc, 4, C_EMBBG);
+    if (vs->phase == VP_DL || vs->phase == VP_OPEN) g_text(W - 5, yc, "[#]", 3, C_WHITE, AT_B);
+    else g_text(W - 5, yc, (vs->phase == VP_PAUSE || vs->phase == VP_DONE) ? "[>]" : "[||]", 3, C_WHITE, AT_B);
+    hit_add(W - 6, yc, 4, 1, A_BTN, B_VP_AREA, 0, HV_BG);
+    const char *hint = TR("Space - пауза   Esc - закрыть");
+    if (vw(TR("Space - пауза   Left/Right - +10 сек   Esc - закрыть")) <= W) hint = TR("Space - пауза   Left/Right - +10 сек   Esc - закрыть");
+    if (vw(TR("Space - пауза   Left/Right - +10 сек   -/+ громкость   M - звук   Esc - закрыть")) <= W)
+        hint = TR("Space - пауза   Left/Right - +10 сек   -/+ громкость   M - звук   Esc - закрыть");
+    if (vw(TR("Space - пауза   Left/Right - +10 сек   -/+ - громкость   M - звук   S - сохранить   Esc - закрыть")) <= W)
+        hint = TR("Space - пауза   Left/Right - +10 сек   -/+ - громкость   M - звук   S - сохранить   Esc - закрыть");
+    g_ctext(0, H - 1, W, hint, C_MUTED, 0);
 }
 
 /* ---- №53 эмбеды карточкой и №41 опросы: раскладка строк (без сети и без картинок — только счёт строк) ---- */
@@ -2048,10 +2964,10 @@ static int ew_rows(const char *str, int w) {
     while (ew_line(str, w, r, &s0, &a, &e)) r++;
     return r;
 }
-/* Картинка эмбеда — только вложение с CDN Discord (Б-2: не media.discordapp.net/external/ — это запрос
- * к стороннему серверу по выбору отправителя). */
+/* Картинка эмбеда — только хосты Discord: вложение /attachments/ или прокси /external/ (Б-2: запрос
+ * идёт к Discord, а не к стороннему серверу, выбранному отправителем — оригинал качает сам Discord). */
 static bool emb_img_ok(const char *u) {
-    return u && *u && cdn_host_ok(u) && strstr(u, "/attachments/") && !strstr(u, "/external/");
+    return u && *u && cdn_host_ok(u) && (strstr(u, "/attachments/") || strstr(u, "/external/"));
 }
 enum { ER_PAD, ER_STR, ER_FIELD, ER_FROW, ER_IMG };
 typedef struct { u8 kind, k; u16 r; u8 cnt; } ERow;   /* ER_STR: k — EM_*, r — строка; ER_FIELD: k — поле, r — строка;
@@ -2063,10 +2979,18 @@ static void emb_imgsize(const Embed *e, int cw, int *pw, int *ph, const char **u
     *url = emb_img_ok(im) ? im : emb_img_ok(th) ? th : NULL;
     *pw = *ph = 0;
     if (!*url) return;
-    preview_size(*url == im ? cw : cw / 2, pw, ph);
-    /* высота — без знания картинки (раскладка не делает запросов): не больше 10 строк, ширина вдвое */
-    if (*ph > 10) *ph = 10;
+    int bw = *url == im || img_url_gif(*url) ? cw : cw / 2;
+    preview_size(bw, pw, ph);
+    /* высота — без знания картинки (раскладка не делает запросов): не больше 10 строк, ширина вдвое;
+     * GIF — крупнее (анимация в мелком боксе выглядит кашей), но не выше 22 строк */
+    if (img_url_gif(*url)) { if (*ph > 22) *ph = 22; }
+    else if (*ph > 10) *ph = 10;
     if (*pw > *ph * 2) *pw = *ph * 2;
+    /* Натуральные размеры из эмбеда — только для GIF: бокс по пропорциям картинки, а не фиксированный
+     * 44x22, иначе гифка 498x289 висела в квадратной серой области с полосами и обрезалась. Для
+     * превью-картинки (thumbnail без image) store.c кладёт в iw/ih её размеры — берём и их. Статичные
+     * картинки эмбедов остаются в прежнем боксе (их размер — не жалоба владельца, риск регрессии). */
+    if (img_url_gif(*url) && e->iw > 0 && e->ih > 0) preview_rect(bw, e->iw, e->ih, pw, ph);
 }
 /* Строки поля (имя, затем значение) в колонке ширины w. */
 static int ef_rows(const Embed *e, int i, int w) {
@@ -2130,8 +3054,6 @@ static int txt_rows(const Message *m, const char *s, size_t url_off, int tw);
 static int build_mlines(int tw) {
     int n = 0, width = tw;
     if (width < 4) width = 4;
-    int pw, ph;
-    preview_size(width, &pw, &ph);
     bool new_done = false;
     for (int i = 0; i < S.nmsgs; i++) {
         const Message *m = &S.msgs[i], *p = i ? &S.msgs[i - 1] : NULL;
@@ -2172,6 +3094,32 @@ static int build_mlines(int tw) {
             }
             if (ww < 4) ww = 4;
             if (m->voice_secs && s[q] == ATT_MARK) { at = le < len ? le + 1 : le; continue; }   /* №69: файл — в плеере */
+            /* видео-вложение: плашка без скачивания (превью кадров не строим), щелчок — плеер */
+            int vurl = vid_line(s, q, le);
+            if (vurl >= 0) {
+                ml_push(&n, i, L_VID, vurl, (int)q);
+                lastw = 1000;
+                at = le < len ? le + 1 : le;
+                continue;
+            }
+            /* аудио-вложение (песня): плашка без скачивания, щелчок — плеер (звук) */
+            int aurl = audio_line(s, q, le);
+            if (aurl >= 0) {
+                ml_push(&n, i, L_AUD, aurl, (int)q);
+                lastw = 1000;
+                at = le < len ? le + 1 : le;
+                continue;
+            }
+            /* GIF-вложение: при выключенных стикерах/GIF — плашка без скачивания; иначе — как картинка
+             * (медиапрокси отдаёт первый кадр JPEG), с меткой GIF */
+            int gurl = gif_line(s, q, le);
+            bool isgif = gurl >= 0;
+            if (isgif && !prefs()->media) {
+                ml_push(&n, i, L_GIF, gurl, (int)q);
+                lastw = 1000;
+                at = le < len ? le + 1 : le;
+                continue;
+            }
             int url = blk ? -1 : image_line(s, q, le);
             /* текстовый файл — блок превью (кроме спойлера: он остаётся строкой, содержимое не грузится) */
             int turl = blk || url >= 0 || (s[q] == ATT_MARK && le - q > 12 && !strncmp(s + q + 1 + strlen(TR("[файл: ")), "SPOILER_", 8)) ? -1 : text_line(s, q, le);
@@ -2193,15 +3141,44 @@ static int build_mlines(int tw) {
             if (url >= 0) {
                 /* вложение-спойлер (SPOILER_ в имени): до щелчка картинка не запрашивается вовсе */
                 bool sp = !strncmp(s + q + 1 + strlen(TR("[файл: ")), "SPOILER_", 8) && !spoil_open(m->id);
-                int pr = sp ? (ph > 6 ? 6 : ph) : preview_rows(s, (size_t)url, pw, ph);
-                for (int r = 0; r < pr; r++) { ml_push(&n, i, L_PREVIEW, url, r); if (sp) U.ml[n - 1].st = ST_SPOIL; }
+                int dw, dh, lpw, lph;
+                att_dims(s, (size_t)url, &dw, &dh);
+                if (!isgif && chat_img_big()) preview_rect_big(width, dw, dh, &lpw, &lph);   /* «картинки в чате»: бокс побольше */
+                else preview_rect(width, dw, dh, &lpw, &lph);   /* натуральные размеры — резерв строк сразу верный, без скачка после загрузки */
+                int pr = sp ? (lph > 6 ? 6 : lph) : lph;
+                for (int r = 0; r < pr; r++) { ml_push(&n, i, L_PREVIEW, url, r); if (sp) U.ml[n - 1].st = ST_SPOIL; else if (isgif) U.ml[n - 1].st = ST_GIF; }
                 lastw = 1000;
             }
             at = le < len ? le + 1 : le;
         }
+        /* голая ссылка на картинку Discord в тексте (без вложений): превью, как в оригинале */
+        if (!strchr(s, ATT_MARK) && len > 0) {
+            int lnk = img_link_line(s, len);
+            if (lnk >= 0) {
+                int lpw, lph;
+                bool linkgif = false;
+                {   const char *u = s + lnk; size_t j = 0;
+                    while (u[j] && u[j] != ' ' && u[j] != '\n') j++;
+                    for (size_t z = 0; z + 4 <= j && !linkgif; z++)
+                        if (u[z] == '.' && (u[z + 1] | 32) == 'g' && (u[z + 2] | 32) == 'i' && (u[z + 3] | 32) == 'f') linkgif = true;
+                }
+                if (!linkgif && chat_img_big()) preview_rect_big(width, 0, 0, &lpw, &lph);
+                else preview_rect(width, 0, 0, &lpw, &lph);
+                for (int r = 0; r < lph; r++) { ml_push(&n, i, L_PREVIEW, lnk, r); if (linkgif) U.ml[n - 1].st = ST_GIF; }
+            }
+        }
         bool any = n > before;
         if (m->voice_secs) ml_push(&n, i, L_VMSG, 0, 0);
-        else if (!any && !m->nemb && !m->poll) ml_push(&n, i, L_TEXT, 0, 0);  /* под аватаром всегда есть вторая строка */
+        else if (!any && !m->nemb && !m->poll && !m->nstick) ml_push(&n, i, L_TEXT, 0, 0);  /* под аватаром всегда есть вторая строка */
+        if (m->nstick) {
+            int skw, skh;
+            sticker_rect(width, &skw, &skh);
+            for (int si = 0; si < m->nstick; si++) {
+                stk_log(m->stick[si].id, m->stick[si].fmt, m->stick[si].name);
+                if (prefs()->media) for (int r = 0; r < skh; r++) ml_push(&n, i, L_STICK, si, r);
+                else ml_push(&n, i, L_STICKT, si, 0);   /* выключено: только подпись, без загрузки */
+            }
+        }
         for (int ei = 0; ei < m->nemb; ei++) {   /* №53: карточки (строки считаются без картинок и сети) */
             ERow er[96];
             int nr = emb_layout(&m->emb[ei], width, er, 96);
@@ -2526,8 +3503,21 @@ static const TextPeek *text_attachment_peek(const char *url, size_t want) {
     static TextPeek tp;
     static char buf[4096];
     memset(&tp, 0, sizeof tp);
-    (void)want;
-    if (!O.demo) { snprintf(tp.error, sizeof tp.error, TR("просмотр текста ещё не подключён")); return &tp; }
+    if (!O.demo) {
+        /* настоящий предпросмотр: первые КБ файла с CDN через img.c (кэш там же) */
+        const char *t = NULL;
+        size_t len = 0;
+        long size = 0;
+        bool trunc = false;
+        int r = img_text_peek(url, want, &t, &len, &size, &trunc);
+        if (r < 0) { snprintf(tp.error, sizeof tp.error, "%s", TR("файл недоступен")); return &tp; }
+        if (r == 0) { tp.busy = true; return &tp; }
+        tp.text = t;
+        tp.len = len;
+        tp.size = size;
+        tp.truncated = trunc;
+        return &tp;
+    }
     if (strstr(url, "404")) { snprintf(tp.error, sizeof tp.error, TR("файл недоступен (404)")); return &tp; }
     size_t o = 0;
     for (int i = 1; i <= 40 && o + 100 < sizeof buf; i++)
@@ -2695,7 +3685,6 @@ static void draw_txt(int mi, const char *s, size_t url_off, int r, int x, int y,
 
 /* ---- №53 эмбед: строка row карточки ei. Б-4: цвет — только полоской слева; Б-3: адрес — только показ и
  * копирование щелчком; Б-2: картинка — только вложение CDN (emb_img_ok), и только для видимой строки. ---- */
-#define C_EMBBG 0x2b2d31u
 #define C_POLLBAR 0x3b4270u
 static void draw_emb_row(int tx, int y, int tw, const Message *m, int ei, int row) {
     if (ei < 0 || ei >= m->nemb) return;
@@ -2743,12 +3732,29 @@ static void draw_emb_row(int tx, int y, int tw, const Message *m, int ei, int ro
         const char *url;
         emb_imgsize(e, cw, &pw, &ph, &url);
         if (!url) break;
-        const ImgCell *pc = att_cells(url, pw, ph, &ow, &oh);
+        if (!prefs()->media && img_url_gif(url)) {
+            /* «Показывать стикеры и GIF» выключено: GIF-картинка эмбеда не рисуется и не качается
+             * (раньше галочка не влияла на эмбеды — гифка оставалась и играла) */
+            g_rect(x, y, pw, 1, C_PH);
+            if (r->r == ph / 2) g_ctext(x, y, pw, TR("[ GIF выключен ]"), C_MUTED, 0);
+            break;
+        }
+        if (img_anim_heavy(url)) {
+            /* слишком тяжёлая анимация: не запускается (и не качается повторно) */
+            g_rect(x, y, pw, 1, C_PH);
+            if (r->r == ph / 2) g_ctext(x, y, pw, TR("[слишком тяжёлая анимация - не запускается]"), C_MUTED, 0);
+            break;
+        }
+        bool ronly = anim_raster_only(url);
+        const ImgCell *pc = ronly ? NULL : att_cells(url, pw, ph, fine_on ? 1 : 0, &ow, &oh);
         if (pc && ow > 0 && ow <= pw && oh <= ph) {
-            if (r->r < oh) { g_imgrow(x, y, ow, r->r, pc); ovl_note(x, y, ow, oh, r->r, url); }
+            if (r->r < oh) { g_imgrow(x, y, ow, r->r, pc); ovl_note(x, y, ow, oh, r->r, url, true, 0, 0); }
         } else {
             g_rect(x, y, pw, 1, C_PH);
             if (r->r == ph / 2) g_ctext(x, y, pw, TR("[ картинка ]"), C_MUTED, 0);
+#ifdef ASTRA_VIDEO
+            ovl_note(x, y, pw, ph, r->r, url, true, 0, 0);   /* растр: заявить и без клеток, иначе слой теряет кандидата, слот сбрасывается и клетки возвращаются */
+#endif
         }
         break;
     }
@@ -2989,7 +3995,7 @@ static void draw_update(int W, int H) {
     else snprintf(t, sizeof t, TR("Доступна версия %s"), ver);
     free(ver);
     g_texte(px + 3, py + 1, t, bw - 6, C_WHITE, AT_B);
-    snprintf(t, sizeof t, TR("сейчас у вас %s"), ASTRA_VERSION);
+    snprintf(t, sizeof t, TR("сейчас у вас %s"), ASTRA_VERSION_DISPLAY);
     if (!compact) g_texte(px + 3, py + 2, t, bw - 6, C_MUTED, 0);
     int y = compact ? py + 2 : py + 4, yb = py + bh - (compact ? 3 : 4);
     if (us->phase == UP_AVAILABLE && us->shared_dir) {   /* каталог программы доступен на запись другим — спросить */
@@ -3207,7 +4213,7 @@ static void draw_mline(int idx, int x, int y, int w) {
     }
     bool sel = U.focus == F_MESSAGES && U.sel_msg == l->mi;
     bool ment = mentions_me(m);
-    int tx = x + 6, tw = w - 7;
+    int tx = x + 7, tw = w - 8;
     if (ment) { g_bg(x, y, w, C_MENT); g_bg(x, y, 1, C_GOLD); }
     if (sel) g_bg(x + (ment ? 1 : 0), y, w - (ment ? 1 : 0), C_SEL);
     hit_add(x, y, w, 1, A_MSG, 0, l->mi, HV_MSG);
@@ -3251,7 +4257,7 @@ static void draw_mline(int idx, int x, int y, int w) {
         u += g_texte(tx + u, y, m->author ? m->author : "?", tw - tw_t - 3 > 4 ? tw - tw_t - 3 : 4, nc, AT_B);
         u += g_text(tx + u, y, ">", 1, nc, AT_B);
         int ui = user_index(m->author_id);
-        if (ui >= 0) { hit_add(tx, y, u, 1, A_MENT, 0, ui, HV_UL); hit_add(x + 1, y, 4, 1, A_MENT, 0, ui, HV_UL); }   /* имя, аватар -> карточка */
+        if (ui >= 0) { hit_add(tx, y, u, 1, A_MENT, 0, ui, HV_UL); hit_add(x + 1, y, 5, 1, A_MENT, 0, ui, HV_UL); }   /* имя, аватар -> карточка */
 #ifdef MC_WAVE1
         if (m->bot || m->webhook) { u += 1; g_pill(tx + u, y, 5, C_ACC); g_text(tx + u + 1, y, "BOT", 3, C_WHITE, AT_B); u += 5; }
 #endif
@@ -3300,6 +4306,89 @@ static void draw_mline(int idx, int x, int y, int w) {
     case L_POLL: draw_poll_row(tx, y, tw, l->mi, l->len); break;
     case L_COMP: draw_comp_row(tx, y, tw, l->mi, l->len); break;
     case L_VMSG: draw_vmsg_row(tx, y, tw, l->mi); break;
+    case L_VID: {
+        /* плашка видео-вложения: имя + подсказка; щелчок — открыть плеер (без скачивания) */
+        const Message *vm2 = &S.msgs[l->mi];
+        char nm2[160];
+        iv_name(vm2->content, l->len, nm2, sizeof nm2);
+        char *sn2 = san(nm2, false);
+        int w2 = tw < 56 ? tw : 56;
+        if (w2 >= 16) {
+            g_pill(tx, y, w2, C_EMBBG);
+            int u2 = g_text(tx + 1, y, TR("[видео] "), 8, C_WHITE, AT_B);
+            int u3 = g_texte(tx + 1 + u2, y, sn2, w2 - 2 - u2 - 9, C_TEXT, 0);
+            g_text(tx + 1 + u2 + u3, y, TR("· смотреть"), w2 - 2 - u2 - u3, C_MUTED, 0);
+            vid_hit(tx, y, w2, l->mi, l->off, l->len);
+        }
+        free(sn2);
+        break;
+    }
+    case L_AUD: {
+        /* плашка песни: имя + подсказка; щелчок — открыть плеер (без скачивания) */
+        const Message *vm3 = &S.msgs[l->mi];
+        char nm3[160];
+        iv_name(vm3->content, l->len, nm3, sizeof nm3);
+        char *sn3 = san(nm3, false);
+        int w3 = tw < 56 ? tw : 56;
+        if (w3 >= 16) {
+            g_pill(tx, y, w3, C_EMBBG);
+            int u2 = g_text(tx + 1, y, TR("[песня] "), 8, C_WHITE, AT_B);
+            int u3 = g_texte(tx + 1 + u2, y, sn3, w3 - 2 - u2 - 9, C_TEXT, 0);
+            g_text(tx + 1 + u2 + u3, y, TR("· слушать"), w3 - 2 - u2 - u3, C_MUTED, 0);
+            audio_hit(tx, y, w3, l->mi, l->off, l->len);
+        }
+        free(sn3);
+        break;
+    }
+    case L_GIF: {
+        /* плашка GIF-вложения: подпись без скачивания, анимации не показываем — кликов нет */
+        const Message *gm = &S.msgs[l->mi];
+        char nm4[160];
+        iv_name(gm->content, l->len, nm4, sizeof nm4);
+        char *sn4 = san(nm4, false);
+        int w4 = tw < 40 ? tw : 40;
+        if (w4 >= 10) {
+            g_pill(tx, y, w4, C_EMBBG);
+            g_text(tx + 1, y, TR("[Gif] "), 6, C_WHITE, AT_B);
+            g_texte(tx + 7, y, sn4, w4 - 8, C_MUTED, 0);
+        }
+        free(sn4);
+        break;
+    }
+    case L_STICK: {
+        /* стикер: настоящая картинка из кэша (как у эмбеда), в очереди — плашка с именем */
+        if (l->off < 0 || l->off >= m->nstick) break;
+        int pw, ph, ow = 0, oh = 0;
+        sticker_rect(tw, &pw, &ph);
+        if (l->len < 0 || l->len >= ph) break;
+        const Sticker *sk = &m->stick[l->off];
+        char su[40];
+        snprintf(su, sizeof su, "st:%llu:%u", (unsigned long long)sk->id, (unsigned)sk->fmt);
+        bool ronly = anim_raster_only(su);
+        const ImgCell *pc = ronly ? NULL : stk_cells(sk, pw, ph, &ow, &oh);
+        if (pc && ow > 0 && ow <= pw && oh <= ph) {
+            if (l->len < oh) { g_imgrow(tx, y, ow, l->len, pc); ovl_note(tx, y, ow, oh, l->len, su, true, 0, 0); }
+        } else {
+            g_rect(tx, y, pw, 1, C_PH);
+            if (l->len == ph / 2) {
+                char t[160];
+                if (img_anim_heavy(su)) snprintf(t, sizeof t, "%s", TR("[слишком тяжёлая анимация - не запускается]"));
+                else snprintf(t, sizeof t, TR("[стикер] %s"), sk->name && sk->name[0] ? sk->name : "");
+                g_texte(tx + 1, y, t, pw - 2, C_MUTED, 0);
+            }
+            ovl_note(tx, y, pw, ph, l->len, su, true, 0, 0);
+        }
+        break;
+    }
+    case L_STICKT: {
+        /* стикеры и GIF выключены в настройках: только подпись, ничего не качается */
+        if (l->off < 0 || l->off >= m->nstick) break;
+        const Sticker *sk = &m->stick[l->off];
+        char t[160];
+        snprintf(t, sizeof t, TR("[стикер: %s]"), sk->name && sk->name[0] ? sk->name : "");
+        g_texte(tx, y, t, tw, C_MUTED, 0);
+        break;
+    }
     case L_FILT: {
         int u = g_text(tx, y, ignored(m->author_id) ? TR("сообщение от того, кого вы игнорируете ") : TR("скрыто фильтром "), tw, C_MUTED, 0);
         int v = g_text(tx + u, y, TR("[показать]"), tw - u, C_URL, 0);
@@ -3307,8 +4396,10 @@ static void draw_mline(int idx, int x, int y, int w) {
         break;
     }
     case L_PREVIEW: {
-        int pw, ph;
-        preview_size(tw, &pw, &ph);
+        int pw, ph, dw, dh;
+        att_dims(m->content, (size_t)l->off, &dw, &dh);
+        if (!(l->st & ST_GIF) && chat_img_big()) preview_rect_big(tw, dw, dh, &pw, &ph);
+        else preview_rect(tw, dw, dh, &pw, &ph);
         if (l->st & ST_SPOIL) {
             /* закрытый спойлер: серая плашка «СПОЙЛЕР», картинка не запрошена; щелчок — открыть */
             int sh = ph > 6 ? 6 : ph;
@@ -3319,23 +4410,46 @@ static void draw_mline(int idx, int x, int y, int w) {
             hit_add(tx, y, pw, 1, A_SPOIL, 0, l->mi, HV_BG);
             break;
         }
-        /* превью картинки-вложения (l->off — смещение url в тексте, l->len — строка превью): ASCII из
-         * img.c в обычных клетках; в окне поверх — та же картинка мелкой сеткой x4 (128x32) */
+        /* превью картинки-вложения — ТЕКСТОВЫЙ ПЛЕЙСХОЛДЕР (пиксельная каша в ленте не нужна):
+         * ничего не скачивается и не декодируется; настоящий рендер — только по щелчку,
+         * в полноэкранном просмотре (A_IMGV -> iv_open -> img_bgra, растр с фильтрами).
+         * Исключение — GIF (ST_GIF): настоящая анимированная картинка клетками из кэша, кадры
+         * меняет img.c (слой пересылается по подписи с номером кадра); пока не скачалась — плашка. */
         char u2[2048];
-        att_url(m->content, (size_t)l->off, u2, sizeof u2, true);
+        att_url(m->content, (size_t)l->off, u2, sizeof u2, true);   /* vis: просроченная ссылка видимой строки — в очередь обновления */
         u32 under = bg_at(tx, y);
-        int ow = 0, oh = 0;
-        const ImgCell *pc = att_cells(u2, pw, ph, &ow, &oh);
-        if (pc && ow > 0 && ow <= pw && oh <= ph) {
-            if (l->len < oh) g_imgrow(tx, y, ow, l->len, pc);
-            ovl_note(tx, y, ow, oh, l->len, u2);
-            iv_hit(tx, y, ow, l->mi, l->off);
+        iv_hit(tx, y, pw, l->mi, l->off);
+        const ImgCell *gc = NULL;
+        int gow = 0, goh = 0;
+        bool gifr = (l->st & ST_GIF) && u2[0] && prefs()->media;
+        bool ronly = gifr && anim_raster_only(u2);
+        if (gifr && !ronly) gc = att_cells(u2, pw, ph, fine_on ? 1 : 0, &gow, &goh);
+        if (gc && gow > 0 && gow <= pw && goh > 0 && goh <= ph) {
+            if (l->len < goh) { g_imgrow(tx, y, gow, l->len, gc); ovl_note(tx, y, gow, goh, l->len, u2, true, dw, dh); }
         } else {
-            iv_hit(tx, y, pw, l->mi, l->off);
             g_rect(tx, y, pw, 1, C_PH);
-            if (l->len == ph / 2) g_ctext(tx, y, pw, img_click && !img_hold() ? TR("[ картинка: щелчок ]") : TR("[ картинка ]"), C_MUTED, 0);
-            g_round_corners(tx, y, pw, ph, l->len, under);
+            if (l->len == ph / 2) {
+                char nm[160];
+                iv_name(m->content, (size_t)l->off, nm, sizeof nm);
+                char t[200];
+                if (img_anim_heavy(u2)) snprintf(t, sizeof t, "%s", TR("[слишком тяжёлая анимация - не запускается]"));
+                else if (dw > 0 && dh > 0) snprintf(t, sizeof t, TR("[Картинка] %s · %dx%d"), nm, dw, dh);
+                else snprintf(t, sizeof t, TR("[Картинка] %s"), nm);
+                g_texte(tx + 1, y, t, pw - 2, C_MUTED, 0);   /* имя длинное — с многоточием */
+            }
+#ifdef ASTRA_VIDEO
+            /* GIF в окне с растром: слой заявляем сразу, не дожидаясь клеточной загрузки (она
+             * занимала слот и откладывала растр); пока растр качается — видна эта плашка.
+             * «Картинки в чате (бета)»: статика так же сразу растром (слой только растр, без клеток). */
+            if (ronly) ovl_note(tx, y, pw, ph, l->len, u2, true, dw, dh);
+            else if (!(l->st & ST_GIF) && chat_raster_only(u2)) ovl_note_ro(tx, y, pw, ph, l->len, u2, true, dw, dh);
+#endif
         }
+        if ((l->st & ST_GIF) && l->len == 0 && pw >= 8) {   /* GIF-вложение: метка на первом ряду */
+            g_pill(tx + pw - 6, y, 5, C_ACC);
+            g_text(tx + pw - 5, y, "GIF", 3, C_WHITE, AT_B);
+        }
+        g_round_corners(tx, y, pw, ph, l->len, under);
         break;
     }
     case L_REACT: {
@@ -3363,17 +4477,17 @@ typedef struct { const char *k, *d; } HelpItem;
 static const char PANIC_HERE[] = "";
 static const HelpItem HELP[] = {
     { NULL, "МЫШЬ" },
-    { "левый щелчок", "сервер, канал, сообщение, кнопка; категория, папка - свернуть/развернуть; голосовой канал - экран канала с кнопкой \"Присоединиться\"" },
-    { "правый щелчок", "меню сообщения (ответить, изменить, удалить, реакция, копировать), сервера, папки" },
-    { "протяжка сервера", "на плитку папки - в неё; выше плитки или под папку - из неё" },
+    { "левый щелчок", "сервер, канал, сообщение, кнопка; категория - свернуть/развернуть; голосовой канал - экран канала с кнопкой \"Присоединиться\"" },
+    { "правый щелчок", "по сообщению - меню: ответить, изменить, удалить, реакция, копировать" },
     { "колесо", "листать ленту, каналы, серверы, справку" },
     { "щелчок по реакции", "поставить или снять свою" },
     { NULL, "ПАНЕЛИ" },
     { "Tab / Shift+Tab", "переключить колонку: серверы, каналы, сообщения, ввод" },
-    { "Up / Down", "выбор; Alt - переставить сервер" },
-    { "Enter", "открыть канал, категорию или папку; на голосовом - экран канала, ещё Enter - войти" },
+    { "Up / Down", "выбор в колонке" },
+    { "Enter", "открыть канал или категорию; на голосовом - экран канала, ещё Enter - войти" },
     { "PgUp / PgDn", "листать сообщения; PgUp вверху подгружает более старые" },
-    { "Ctrl+Q", "выход; Ctrl+= - 0 - масштаб окна" },
+    { "@quit", "выход; Ctrl+= - 0 - масштаб окна" },
+    { "@qs", "быстрый переход к каналу по части имени" },
     { NULL, "СООБЩЕНИЯ" },
     { "r / e / d", "ответить, изменить своё, удалить своё" },
     { "+", "поставить реакцию" },
@@ -3388,21 +4502,23 @@ static const HelpItem HELP[] = {
     { "реакция", "эмодзи напрямую, :thumbsup: :heart: :fire: ... или номер" },
     { "Ctrl+O / +", "отправить файл до 10 МБ: путь к файлу, Enter; набранный текст уйдёт подписью" },
     { NULL, "ДРУЗЬЯ И ПОИСК" },
-    { "Ctrl+F", "поиск сообщений сервера или беседы: Enter искать, Up/Down и Enter - к каналу, Esc закрыть" },
+    { "@find", "поиск сообщений сервера или беседы: Enter искать, Up/Down и Enter - к каналу, Esc закрыть" },
+    { "@inbox", "входящие: упоминания и личные сообщения" },
     { "Друзья", "Left/Right вкладки, Up/Down, Enter написать или принять, Del удалить или отклонить, . меню" },
     { "+", "в колонке ЛС: новая личная беседа - выбрать друга, Enter" },
     { NULL, "ГОЛОС И ЗВОНКИ" },
-    { "F5 / F6 / F7", "микрофон, звук, отключиться (кнопки внизу слева; выключенное - красным с x)" },
-    { "F8", "рация (с --ptt)" },
+    { "@mic / @snd / @leave", "микрофон, звук, отключиться (кнопки внизу слева; выключенное - красным с x)" },
+    { "@ptt", "рация (с --ptt)" },
 #ifdef ASTRA_VIDEO
     { "F12 / Alt+C", "камера вкл/выкл в звонке (кнопка []/ - с выбором камеры; щелчок по []/ КАМЕРА внизу - выключить)" },
     { "Alt+E", "скрывать глаза на своей камере вкл/выкл (анонимизация; не уверен в лице - закрывается весь кадр)" },
 #endif
-    { "F9 / F10", "порог активации голосом -/+ 3 дБ (и в меню настроек *)" },
+    { "@vaddn / @vadup", "порог активации голосом -/+ 3 дБ (и в меню настроек *)" },
     { "+ / -", "громкость участника голосового канала (в списке каналов)" },
-    { "F4 / F2 / F3", "позвонить в ЛС ([позвонить]), принять входящий, отклонить" },
+    { "@call / @answer / @decline", "позвонить в ЛС ([позвонить]), принять входящий, отклонить" },
     { NULL, "АНОНИМНОСТЬ" },
-    { "F11 / Alt+V", "смена голоса по кругу: выкл, ниже, выше (кнопка [голос: ...]); работает и вне звонка" },
+    { "@vfx / Alt+V", "смена голоса по кругу: выкл, ниже, выше (кнопка [голос: ...]); работает и вне звонка" },
+    { "@gshow", "глобальная: показать или спрятать окно из любой программы (меняется в «Горячих клавишах»)" },
     { "R / C / D", "при VLESS: нет связи - переподключиться, сменить ссылку, отключить VLESS (напрямую)" },
     { "VLESS 85 мс", "в заголовке канала: трафик идёт через туннель, задержка проверки" },
     { NULL, PANIC_HERE },
@@ -3426,11 +4542,42 @@ static int help_wrap(const char *s, int w, char ***out) {
     return n;
 }
 /* Строки справки для колонки ширины w: клавиша слева, описание с переносом справа. */
+/* @метка в тексте клавиши справки -> текущее сочетание: "@qs" -> "Ctrl+K" (назначается в настройках,
+ * раздел «Горячие клавиши»; описания меток не касаются). */
+static void hk_fill(const char *s, char *out, size_t n) {
+    static const char *const M[HK_N] = { "qs", "find", "inbox", "quit", "full", "help", "mic", "snd", "leave",
+                                         "call", "answer", "decline", "vfx", "ptt", "vaddn", "vadup", "gshow", "panic" };
+    size_t o = 0;
+    for (size_t i = 0; s[i] && o + 12 < n; ) {
+        if (s[i] == '@') {
+            int a = -1;
+            for (int q = 0; q < HK_N; q++) {
+                size_t ml = strlen(M[q]);
+                if (!strncmp(s + i + 1, M[q], ml) && (s[i + 1 + ml] == 0 || s[i + 1 + ml] == ' ')) { a = q; i += 1 + ml; break; }
+            }
+            if (a >= 0) {
+                int w2 = snprintf(out + o, n - o, "%s", hk_key_name(hk_combo(a)));
+                if (w2 < 0) break;
+                o += (size_t)w2;
+                continue;
+            }
+        }
+        u32 c;
+        int len = utf8_dec(s + i, &c);
+        if (len < 1) len = 1;
+        if (i + (size_t)len > strlen(s) + 1) break;
+        memcpy(out + o, s + i, (size_t)len);
+        o += (size_t)len;
+        i += (size_t)len;
+    }
+    out[o < n ? o : n - 1] = 0;
+}
 static int help_build(int w, HLine **out, int *kwo) {
     int cap = 64, n = 0, kw = 0;
     HLine *o = xmalloc((size_t)cap * sizeof *o);
     enum { NFIX = (int)(sizeof HELP / sizeof *HELP) };
     HelpItem items[NFIX];
+    static char kbuf[NFIX][44];                  /* @метка -> имя клавиши (статик: items указывают сюда) */
     char pk[64];
     int nh = 0;
     const char *pn = panic_key_name();
@@ -3440,10 +4587,15 @@ static int help_build(int w, HLine **out, int *kwo) {
             char pnd[40];
             deco_ascii(pn, pnd, sizeof pnd);
             snprintf(pk, sizeof pk, "%s x3", pnd);
-            items[nh++] = (HelpItem){ pk, TR("паник-кей: стереть токен и ссылку VLESS и выйти (аккаунт Discord не трогается)") };
+            items[nh++] = (HelpItem){ pk, TR("паник-кей: скрыть окно из снимков экрана и трансляций (вам оно видно)") };
             continue;
         }
-        items[nh++] = (HelpItem){ HELP[i].k ? tr(HELP[i].k) : NULL, tr(HELP[i].d) };
+        if (HELP[i].k) {
+            hk_fill(tr(HELP[i].k), kbuf[nh], sizeof kbuf[nh]);   /* @qs -> «Ctrl+K» по назначению */
+            items[nh].k = kbuf[nh];
+        } else items[nh].k = NULL;
+        items[nh].d = tr(HELP[i].d);
+        nh++;
     }
     for (int i = 0; i < nh; i++) if (items[i].k && vw(items[i].k) > kw) kw = vw(items[i].k);
     kw += 2;
@@ -3573,6 +4725,10 @@ static const char *wv_uname(u64 uid) {
 }
 #endif
 static int draw_status(int x0, int x1, int y) {
+    /* Строка состояния — последняя: заливаем её целиком фоном слева, иначе правый край
+     * оставался клеткой bg=0 и в кадре вспыхивал темой #313338. */
+    u32 sbg = bg_at(x0, y);
+    g_rect(x0, y, x1 - x0, 1, sbg ? sbg : C_FEED);
     int x = x0, left = x1 - x0 - (x1 >= U.gw ? 1 : 0);
     bool ram = show_ram && left >= 40;           /* №13: место под память — справа, подсказки короче */
     if (ram) left -= 11;
@@ -3648,18 +4804,22 @@ static int draw_status(int x0, int x1, int y) {
         st_seg(&x, y, &left, t, C_WHITE, AT_B, C_GREEN);
         st_seg(&x, y, &left, "  ", C_MUTED, 0, 0);
     }
-    if (S.typing_until > now_ms() && S.typing_name[0]) {
+    if (S.ntyping > 0 && S.typing[0].until > now_ms() && S.typing[0].name[0]) {
         char t[120];
-        snprintf(t, sizeof t, TR("~ %s печатает..."), S.typing_name);
+        snprintf(t, sizeof t, TR("~ %s печатает..."), S.typing[0].name);
+        size_t tl = strlen(t);                    /* мини-анимация: хвост «...» -> 0..3 точки */
+        if (tl >= 3 && !strcmp(t + tl - 3, "...")) t[tl - 3 + (size_t)((now_ms() / 1200) % 4)] = 0;
         int xs = x;
         st_seg(&x, y, &left, t, C_TEXT, 0, 0);
-        g_fgset(xs + 2, y, vw(S.typing_name), C_WHITE, AT_B);
+        g_fgset(xs + 2, y, vw(S.typing[0].name), C_WHITE, AT_B);
         st_seg(&x, y, &left, "   ", C_MUTED, 0, 0);
     }
     if (U.notice_until > now_ms()) {
         char t[sizeof U.notice + 16];
         deco_ascii(U.notice, t, sizeof t);
+        int nx0 = x;                              /* по «сохранено: путь» можно щёлкнуть — откроется папка */
         st_seg(&x, y, &left, t, C_WHITE, AT_B, 0);
+        if (s_save_path[0]) hit_add(nx0, y, x - nx0, 1, A_BTN, B_SAVEPATH, 0, HV_UL);
     } else st_hint(&x, y, &left, focus_hint());
     if (ram) {                                   /* №13: память процесса справа в строке состояния */
         char rm[24];
@@ -3753,51 +4913,10 @@ static void draw_help(int W, int H) {
     free(hl);
 }
 
-/* №2 меню папки: какая папка (её первый сервер — папку ищем по нему: номера могут сдвинуться, пока меню открыто) */
-static u64 menu_fgid;
-/* цвета папки — из палитры Discord (как в «Настройках папки»); «по умолчанию» — без цвета, плитка 5865F2 */
-static const struct { u32 c; const char *n; } FOLD_PAL[] = {
-    { 0x1abc9cu, "Бирюзовый" }, { 0x2ecc71u, "Зелёный" }, { 0x3498dbu, "Синий" }, { 0x9b59b6u, "Фиолетовый" },
-    { 0xe91e63u, "Розовый" }, { 0xf1c40fu, "Жёлтый" }, { 0xe67e22u, "Оранжевый" }, { 0xe74c3cu, "Красный" },
-    { 0x95a5a6u, "Серый" }, { 0x607d8bu, "Сине-серый" },
-};
-enum { NFPAL = (int)(sizeof FOLD_PAL / sizeof *FOLD_PAL) };
-_Static_assert(MI_FC_0 + NFPAL < 256, "пункты меню — u8 в Hit.sub");
-static void fold_menu(u64 gid, int x, int y);
-static void menu_open(int kind, int mi, int x, int y);
-static const GuildFolder *menu_folder(void) {
-    const GuildFolder *fd = NULL;
-    int n = guild_folders(&fd);
-    for (int k = 0; k < n; k++) for (int q = 0; q < fd[k].n; q++) if (fd[k].gids[q] == menu_fgid) return &fd[k];
-    return NULL;
-}
 /* Пункты меню; вернуть число. danger — красный пункт (удалить). */
 static int menu_items(int kind, const Message *m, int *ids, const char **names, bool *danger) {
     int n = 0;
     static char fxl[64];
-    if (kind == MENU_FOLDER) {
-        ids[n] = MI_F_RENAME; danger[n] = false; names[n++] = TR("Переименовать");
-        ids[n] = MI_F_COLOR; danger[n] = false; names[n++] = TR("Цвет...");
-        {   /* «Не беспокоить»: заглушены все серверы папки - галочка */
-            static char ml[64];
-            snprintf(ml, sizeof ml, "%s %s", guild_folder_muted(menu_fgid) ? "[x]" : "[ ]", TR("Не беспокоить"));
-            ids[n] = MI_F_MUTE; danger[n] = false; names[n++] = ml;
-        }
-        ids[n] = MI_F_UNGROUP; danger[n] = true; names[n++] = TR("Распустить папку");
-        return n;
-    }
-    if (kind == MENU_FCOLOR) {                   /* перед названием — образец цвета (draw_menu), у текущего — '*' */
-        static char cl[NFPAL + 1][64];
-        const GuildFolder *f = menu_folder();
-        bool def = !f || !f->has_color || !f->color;
-        snprintf(cl[0], sizeof cl[0], "   %s %s", def ? "*" : " ", TR("По умолчанию"));
-        ids[n] = MI_FC_DEF; danger[n] = false; names[n++] = cl[0];
-        for (int i = 0; i < NFPAL; i++) {
-            snprintf(cl[i + 1], sizeof cl[0], "   %s %s", !def && f->color == FOLD_PAL[i].c ? "*" : " ", tr(FOLD_PAL[i].n));
-            ids[n] = MI_FC_0 + i; danger[n] = false; names[n++] = cl[i + 1];
-        }
-        return n;
-    }
     if (kind == MENU_SET) {
         VoiceFx fx = voicefx_get();
         snprintf(fxl, sizeof fxl, TR("Смена голоса: %s     F11"), fx == VFX_LOW ? TR("ниже") : fx == VFX_HIGH ? TR("выше") : TR("выкл"));
@@ -3810,7 +4929,6 @@ static int menu_items(int kind, const Message *m, int *ids, const char **names, 
     }
     if (kind == MENU_GUILD) {
         u64 g = cur_guild_id();
-        if (guild_in_folder(g)) { ids[n] = MI_G_UNFOLD; danger[n] = false; names[n++] = TR("Убрать из папки"); }
         ids[n] = MI_G_INV; danger[n] = false; names[n++] = TR("Пригласить людей");
         if (can_manage_guild(g)) { ids[n] = MI_G_SET; danger[n] = false; names[n++] = TR("Настройки сервера"); }
         if (can_manage_channels(g)) {
@@ -3888,6 +5006,9 @@ static int menu_items(int kind, const Message *m, int *ids, const char **names, 
         if (is_voice_t(c)) { ids[n] = MI_C_VSTATUS; danger[n] = false; names[n++] = TR("Изменить статус"); }
         if (is_thread(c)) { ids[n] = MI_T_JOIN; danger[n] = false; names[n++] = c->tflags & TF_JOINED ? TR("Покинуть ветку") : TR("Вступить в ветку"); }
         ids[n] = MI_C_ID; danger[n] = false; names[n++] = TR("Копировать ID канала");
+        if (c && c->type != CH_CATEGORY && !is_voice_t(c) && !is_forum(c)) {
+            ids[n] = MI_C_EXPORT; danger[n] = false; names[n++] = TR("Экспорт в txt");
+        }
         if (g && can_manage_channels(g)) { ids[n] = MI_C_DEL; danger[n] = true; names[n++] = c->type == CH_CATEGORY ? TR("Удалить категорию") : TR("Удалить канал"); }
         return n;
     }
@@ -3942,6 +5063,8 @@ static int menu_items(int kind, const Message *m, int *ids, const char **names, 
     ids[n] = MI_COPY; danger[n] = false; names[n++] = TR("Копировать текст");
     ids[n] = MI_COPYLINK; danger[n] = false; names[n++] = TR("Копировать ссылку на сообщение");
     ids[n] = MI_COPYID; danger[n] = false; names[n++] = TR("Копировать ID сообщения");
+    ids[n] = MI_R1H; danger[n] = false; names[n++] = TR("Напомнить через час");
+    ids[n] = MI_R1D; danger[n] = false; names[n++] = TR("Напомнить завтра в 9:00");
     if (m && m->author_id == S.me_id) { ids[n] = MI_DELETE; danger[n] = true; names[n++] = TR("Удалить сообщение d"); }
     return n;
 }
@@ -3961,6 +5084,7 @@ static void draw_menu(int ax, int ay, int aw, int ah) {
     if (y0 < ay) y0 = ay;
     if (U.menu_sel >= n) U.menu_sel = n - 1;
     ovl_cut(x0, y0, bw, bh);
+    Qr_menu_x = x0; Qr_menu_y = y0; Qr_menu_w = bw; Qr_menu_h = bh;   /* диагностика: что налезло на меню */
     u32 ut = bg_at(x0, y0), ub = bg_at(x0, y0 + bh - 1);
     g_rect(x0, y0, bw, bh, C_MENU);
     g_round_corners(x0, y0, bw, bh, 0, ut);
@@ -3970,15 +5094,13 @@ static void draw_menu(int ax, int ay, int aw, int ah) {
         int y = y0 + 1 + i;
         if (i == U.menu_sel) g_pill(x0 + 1, y, bw - 2, dg[i] ? C_DANGER : C_ACC);
         g_text(x0 + 3, y, nm[i], iw, i == U.menu_sel ? C_WHITE : dg[i] ? C_RED : C_TEXT, 0);
-        if (U.menu_kind == MENU_FCOLOR)          /* образец цвета папки */
-            g_rect(x0 + 3, y, 2, 1, ids[i] >= MI_FC_0 && ids[i] < MI_FC_0 + NFPAL ? FOLD_PAL[ids[i] - MI_FC_0].c : 0x5865f2u);
         hit_add(x0 + 1, y, bw - 2, 1, A_MENU, (u8)ids[i], 0, dg[i] ? HV_RED : HV_ACC);
     }
 }
 
 /* ---- экран настроек пользователя (шестерёнка в панели пользователя) ---- */
-static const char *const SET_SEC[] = { "Моя учётная запись", "Конфиденциальность", "Внешний вид", "Голос и видео", "Уведомления", "Горячие клавиши", "Производительность", "Обновления" };
-enum { SS_ACC, SS_PRIV, SS_LOOK, SS_VOICE, SS_NOTIF, SS_KEYS, SS_PERF, SS_UPD, NSEC };
+static const char *const SET_SEC[] = { "Моя учётная запись", "Конфиденциальность", "Внешний вид", "Голос и видео", "Уведомления", "Горячие клавиши", "Производительность", "Обновления", "Программа" };
+enum { SS_ACC, SS_PRIV, SS_LOOK, SS_VOICE, SS_NOTIF, SS_KEYS, SS_PERF, SS_UPD, SS_APP, NSEC };
 _Static_assert(sizeof SET_SEC / sizeof *SET_SEC == NSEC, "SET_SEC и SS_* разошлись");
 /* №140/146: устройства ввода/вывода — список читается при входе в «Голос и видео» (не на каждый кадр);
  * тест микрофона открыт только пока открыт этот раздел (ui_tick закрывает при уходе). */
@@ -3995,6 +5117,10 @@ static void dev_step(int out, int d) {
     voice_set_device(out, i < 0 ? "" : DEV.nm[out][i]);
     U.dirty = true;
 }
+/* Режим назначения горячей клавиши: следующий нажатый ключ назначается действию hk_capture
+ * (индекс HK_*), Esc — отмена. Обработка в handle_key (до Ctrl+Q); паник-кей проверяется
+ * раньше (ui_handle_input), мышь проходит мимо — по кнопке можно щёлкнуть снова. */
+static int hk_capture = -1;
 /* Поле выбора устройства как раскрывающийся список Discord: [<] имя [>], щелчок по имени — следующее. */
 static void dev_field(int x, int y, int w, int out) {
     const char *cur = voice_device(out);
@@ -4019,10 +5145,7 @@ static char sh_t[24][80];
 static const char *sh_names[25];
 static uintptr_t sh_ids[24];
 static int sh_n;
-/* поле «КАЧЕСТВО»: индексы - SHARE_Q_* (share.h). Без Nitro (premium_type 0 и 3) пункт 1080p виден, но неактивен:
- * серым, с подсказкой, «Начать трансляцию» на нём отказывает (как у Discord: Full HD - Nitro Classic и Nitro) */
-static const char *const SH_MODES[SHARE_Q_N] = { "720p 30 к/с, 1,8 Мбит/с", "720p 30 к/с, экономный поток 1 Мбит/с", "1080p 30 к/с, 4 Мбит/с (Nitro)" };
-static const char *const SH_MODES_NN[SHARE_Q_N] = { "720p 30 к/с, 1,8 Мбит/с", "720p 30 к/с, экономный поток 1 Мбит/с", "1080p 30 к/с - нужен Nitro" };
+static const char *const SH_MODES[] = { "720p 30 к/с, 1,8 Мбит/с", "720p 30 к/с, экономный поток 1 Мбит/с" };
 static void share_ui_stop(const char *why) {
     if (!sh_running) return;
     golive_stop();
@@ -4075,6 +5198,27 @@ static int set_row(int x, int y, int w, const char *k, const char *v, u32 vfg) {
 }
 static bool startup_direct(void);
 static void startup_direct_set(bool on);
+/* Смена аватара: системный диалог выбора файла -> profile_avatar_set (PNG/JPEG/GIF <= 256 КБ). */
+static void avatar_pick(void) {
+    static const char *const pats[] = { "*.png;*.jpg;*.jpeg;*.gif", "*.*" };
+    static const char *const descs[] = { "картинки (*.png *.jpg *.jpeg *.gif)", "все файлы (*.*)" };
+    char filter[256], path[1024], err[200] = "";
+    size_t o = 0;
+    for (int i = 0; i < 2; i++) {
+        const char *s = TR(descs[i]);
+        size_t ln = strlen(s) + 1;
+        if (o + ln + strlen(pats[i]) + 2 >= sizeof filter) break;
+        memcpy(filter + o, s, ln); o += ln;
+        s = pats[i];
+        ln = strlen(s) + 1;
+        memcpy(filter + o, s, ln); o += ln;
+    }
+    filter[o++] = 0;
+    if (plat_file_open(path, sizeof path, TR("выберите картинку для аватара"), filter, o) && path[0]) {
+        if (!profile_avatar_set(path, err, sizeof err)) ui_notice("%s", err);
+    }
+    U.dirty = true;
+}
 static void draw_settings(int W, int H) {
     VoiceStatus vs;
     voice_status(&vs);
@@ -4114,7 +5258,10 @@ static void draw_settings(int W, int H) {
         g_rect(x, y + 2, w, 7, C_RAIL);
         g_round_corners(x, y + 8, w, 9, 8, C_FEED);
         const char *me = S.me_name && *S.me_name ? S.me_name : TR("вы");
-        for (int r = 0; r < 3; r++) g_avatar(x + 2, y + 2 + r, 6, 3, r, S.me_id, me);
+        for (int r = 0; r < 3; r++) {              /* в окне — слой мелкой сетки/растр, как в ленте (не блоки клеток) */
+            g_avatar(x + 2, y + 2 + r, 6, 3, r, S.me_id, me);
+            strip_part(G_PANEL, x + 2, y + 2 + r, 6, 3, r, PK_AVR, S.me_id);
+        }
         g_text(x + 10, y + 3, me, w - 12, C_WHITE, AT_B);
         snprintf(t, sizeof t, "%s", O.invisible ? TR("Невидимый") : TR("В сети"));
         set_row(x + 2, y + 6, w - 4, TR("СТАТУС"), t, C_TEXT);
@@ -4123,6 +5270,14 @@ static void draw_settings(int W, int H) {
         y += set_row(x, y, w, TR("ТОКЕН"), t, C_TEXT);
         y += set_row(x, y, w, TR("ДАННЫЕ"), TR("сообщения не кэшируются, журналов нет, список участников сервера не загружается"), C_TEXT);
         g_button(x, y, TR("Изменить профиль"), w, 1, B_MEPROF);   /* №113 */
+        y += 2;
+        g_text(x, y, TR("АВАТАР"), w, C_MUTED, AT_B);
+        {
+            int ua = g_button(x, y + 1, TR("Сменить аватар"), w, 0, B_AVSET);
+            if (user_avatar(S.me_id)) g_button(x + ua + 1, y + 1, TR("Убрать"), w - ua - 1, 0, B_AVDEL);
+            y += 2;
+            g_texte(x, y, TR("PNG, JPEG или GIF до 256 КБ"), w, C_MUTED, 0);
+        }
         break;
     }
     case SS_VOICE: {
@@ -4227,7 +5382,19 @@ static void draw_settings(int W, int H) {
         y += set_row(x, y, w, TR("ТЕМА"), TR("тёмная"), C_TEXT);
         g_text(x, y, TR("КАРТИНКИ"), w, C_MUTED, AT_B);   /* №71 */
         g_button(x, y + 1, img_click ? TR("[x] Загружать только по щелчку") : TR("[ ] Загружать только по щелчку"), w, img_click ? 1 : 0, B_IMGCLICK);
+#ifdef ASTRA_VIDEO
+        g_button(x, y + 2, prefs()->chatimg ? TR("[x] Загружать картинки в чате (бета)") : TR("[ ] Загружать картинки в чате (бета)"),
+                 w, prefs()->chatimg ? 1 : 0, B_CHATIMG);
+        y += 4;
+#else
         y += 3;
+#endif
+        g_text(x, y, TR("СТИКЕРЫ И GIF"), w, C_MUTED, AT_B);
+        g_button(x, y + 1, prefs()->media ? TR("[x] Показывать стикеры и GIF") : TR("[ ] Показывать стикеры и GIF"), w, prefs()->media ? 1 : 0, B_MEDIA);
+        g_button(x, y + 2, prefs()->stickopt ? TR("[x] Оптимизация стикера") : TR("[ ] Оптимизация стикера"), w, prefs()->stickopt ? 1 : 0, B_STICKOPT);
+        g_button(x, y + 3, prefs()->stickheavy ? TR("[x] Поддержка тяжёлых стикеров и GIF") : TR("[ ] Поддержка тяжёлых стикеров и GIF"), w, prefs()->stickheavy ? 1 : 0, B_STICKHEAVY);
+        g_button(x, y + 4, prefs()->hwdec ? TR("[x] Аппаратное декодирование видео") : TR("[ ] Аппаратное декодирование видео"), w, prefs()->hwdec ? 1 : 0, B_HWDEC);
+        y += 6;
         if (term_subcell_scale() > 0) {          /* №16 */
             g_text(x, y, TR("ОКНО"), w, C_MUTED, AT_B);
             g_button(x, y + 1, TR("Во весь экран (Alt+Enter)"), w, 0, B_FULL);
@@ -4246,11 +5413,10 @@ static void draw_settings(int W, int H) {
     }
     case SS_UPD: {                               /* автообновление (update.c): только по явной кнопке */
         const UpdateState *us = update_state();
-        snprintf(t, sizeof t, "%s %s", APP_NAME, ASTRA_VERSION);
+        snprintf(t, sizeof t, "%s %s", APP_NAME, ASTRA_VERSION_DISPLAY);
         y += set_row(x, y, w, TR("ТЕКУЩАЯ ВЕРСИЯ"), t, C_TEXT);
-        g_button(x, y, update_auto() ? TR("[x] Проверять обновления при запуске") : TR("[ ] Проверять обновления при запуске"), w, update_auto() ? 1 : 0, B_UP_AUTO);
-        y += 2;
-        y += lg_para(x, y, w, TR("Раз в сутки, на GitHub; скачивание и замена - только по кнопке 'Обновить'."), C_MUTED, false) + 1;
+        y += lg_para(x, y, w, TR("Автообновление отключено: программа сама ничего не проверяет и не скачивает."), C_MUTED, false) + 1;
+        y += lg_para(x, y, w, TR("Проверить и обновить - только вручную, кнопками ниже."), C_MUTED, false) + 1;
         int u = g_button(x, y, TR("Проверить сейчас"), w, 0, B_UP_CHECK);
         const char *st2 = "";
         u32 sc = C_MUTED;
@@ -4270,6 +5436,8 @@ static void draw_settings(int W, int H) {
     case SS_PERF: {                              /* №153: сколько занимает программа сейчас */
         snprintf(t, sizeof t, TR("%.1f МБ (частная память процесса)"), (double)plat_private_bytes() / (1024.0 * 1024.0));
         y += set_row(x, y, w, TR("ПАМЯТЬ"), t, C_TEXT);
+        snprintf(t, sizeof t, TR("каждые 10 минут; при скрытии в трей - сразу"));
+        y += set_row(x, y, w, TR("ОЧИСТКА"), t, C_TEXT);
         snprintf(t, sizeof t, TR("картинки на экране %zu КБ; сетка %dx%d клеток %zu КБ; строк ленты %d"),
                  img_cache_bytes() / 1024, U.gw, U.gh, (size_t)U.gw * (size_t)U.gh * sizeof(Cell) / 1024, U.mlcap);
         y += set_row(x, y, w, TR("ИНТЕРФЕЙС"), t, C_TEXT);
@@ -4352,9 +5520,99 @@ static void draw_settings(int W, int H) {
 #endif
         const char *pn = panic_key_name();
         if (pn && *pn && streamer_on()) snprintf(t, sizeof t, TR("задан (скрыто: режим стримера)"));
-        else if (pn && *pn) snprintf(t, sizeof t, TR("%s x3: стереть токен и ссылку VLESS и выйти"), pn);
-        else snprintf(t, sizeof t, TR("не задан (флаг --panic=КЛАВИША, например F12)"));
+        else if (pn && *pn) snprintf(t, sizeof t, TR("%s x3: скрыть окно от снимков экрана и трансляций"), pn);
+        else snprintf(t, sizeof t, TR("не задан (назначается в «Горячих клавишах»)"));
         set_row(x, y, w, TR("ПАНИК-КЕЙ"), t, C_TEXT);
+        break;
+    }
+    case SS_KEYS: {
+        g_texte(x, y, TR("Щелчок по сочетанию справа - нажать новую клавишу. Esc отменяет."), w, C_MUTED, 0);
+        y += 2;
+        static const char *const HKL[HK_N] = {
+            "Быстрый переход к каналу", "Поиск", "Входящие упоминания", "Выйти из Astra DS", "Полный экран",
+            "Справка", "Микрофон вкл/выкл", "Звук вкл/выкл", "Отключиться от звонка", "Позвонить",
+            "Ответить на звонок", "Отклонить звонок", "Смена голоса", "Рация: передача",
+            "Порог голоса -3 дБ", "Порог голоса +3 дБ", "Показать Astra DS (глобальная)",
+            "Паник-кей (тройное нажатие)" };
+        for (int i = 0; i < HK_N; i++) {
+            g_text(x, y, TR(HKL[i]), w - 26, i == HK_GSHOW ? C_GOLD : C_TEXT, 0);
+            char kb[40];
+            const char *kn = hk_key_name(hk_combo(i));
+            if (i == HK_PANIC && hk_combo(i)->code == K_NONE) kn = TR("не задан");
+            snprintf(kb, sizeof kb, "[ %s ]", hk_capture == i ? TR("нажмите клавишу") : kn);
+            g_button(x + w - 24, y, kb, 24, hk_capture == i ? 1 : 0, B_HK_BASE + i);
+            y++;
+            if (i == HK_MIC) {
+                g_texte(x, y, TR("Микрофон глобален сам: работает и вне окна (в игре)."), w, C_MUTED, 0); y++;
+                g_texte(x, y, TR("Годится любая клавиша и одна без сочетаний (мышь 4/5 тоже);"), w, C_MUTED, 0); y++;
+                g_texte(x, y, TR("Ctrl/Alt+клавиша перехватывается, печатная - нет."), w, C_MUTED, 0); y++;
+            }
+            if (i == HK_GSHOW) {
+                g_texte(x, y, TR("Работает из любой программы: показать/спрятать окно."), w, C_MUTED, 0); y++;
+                g_texte(x, y, TR("Годятся только буквы, цифры и F1..F12."), w, C_MUTED, 0); y++;
+            }
+            if (i == HK_PANIC) {
+                g_texte(x, y, TR("Три нажатия подряд за 1,5 с: окно исчезает из снимков экрана и трансляций (вам видно)."), w, C_MUTED, 0); y++;
+                g_texte(x, y, TR("Вернуть окно: снять «Скрывать окно от снимков экрана и трансляций» в настройках."), w, C_MUTED, 0); y++;
+                g_texte(x, y, TR("Годятся F1..F12, Ctrl+буква, Esc/Tab/Enter или один символ."), w, C_MUTED, 0); y++;
+            }
+        }
+        bool anyh = false;
+        for (int i = 0; i < HK_N; i++) if (!hk_is_default(i)) { anyh = true; break; }
+        if (anyh)
+            g_button(x, y, TR("Сбросить все к прежним"), w, 0, B_HKRESET);
+        break;
+    }
+    case SS_APP: {
+        AppPrefs *ap = prefs();
+        g_text(x, y, TR("ТРЕЙ (ЗНАЧОК У ЧАСОВ)"), w, C_MUTED, AT_B);
+        g_button(x, y + 1, ap->tray ? TR("[x] Сворачивать в трей (кнопка минус)") : TR("[ ] Сворачивать в трей (кнопка минус)"),
+                 w, ap->tray ? 1 : 0, B_TRAY);
+        g_button(x, y + 2, ap->close_tray ? TR("[x] Крестик окна - в трей, а не выход") : TR("[ ] Крестик окна - в трей, а не выход"),
+                 w, ap->close_tray ? 1 : 0, B_CLOSETRAY);
+        y += 4;
+        g_text(x, y, TR("АВТОЗАПУСК"), w, C_MUTED, AT_B);
+        g_button(x, y + 1, ap->autostart ? TR("[x] Запускать вместе с Windows") : TR("[ ] Запускать вместе с Windows"),
+                 w, ap->autostart ? 1 : 0, B_AUTOST);
+        if (ap->autostart)
+            g_button(x, y + 2, ap->start_hidden ? TR("[x] Сразу свёрнутым в трей") : TR("[ ] Сразу свёрнутым в трей"),
+                     w, ap->start_hidden ? 1 : 0, B_STARTHID);
+        y += 4;
+        g_text(x, y, TR("УВЕДОМЛЕНИЯ: ЗВУК"), w, C_MUTED, AT_B);
+        int u = g_button(x, y + 1, ap->sound ? TR("[x] Короткий сигнал при уведомлении") : TR("[ ] Короткий сигнал при уведомлении"),
+                         w, ap->sound ? 1 : 0, B_NSOUND);
+        u += 1 + g_button(x + u + 1, y + 1, TR("Проверить звук"), w - u - 1, 0, B_SNDTEST);
+        y += 2;
+        {   /* живой статус вывода звука: имя устройства и код последнего открытия (обновляется само) */
+            char last[160], line[192];
+            audio_out_last(last, sizeof last);
+            snprintf(line, sizeof line, "%s: %s", TR("Вывод звука"), last);
+            g_texte(x, y, line, w, C_MUTED, 0);
+            y++;
+        }
+        y += 2;
+        {   /* картинки: размер превью и вовсе ли качать (фото, аватары) */
+            static const char *const pl[3] = { "мелкие", "крупные", "выкл" };
+            int pm = ap->photo < 0 || ap->photo > 2 ? 1 : ap->photo;
+            g_text(x, y, TR("КАРТИНКИ (ФОТО, АВАТАРЫ)"), w, C_MUTED, AT_B);
+            int cx = x, cy = y + 1;
+            for (int i = 0; i < 3; i++) {
+                char b[64];
+                snprintf(b, sizeof b, "%s %s", pm == i ? "(o)" : "( )", tr(pl[i]));
+                int bl = vw(b) + 4;
+                if (cx > x && cx + bl > x + w) { cx = x; cy++; }
+                cx += g_button(cx, cy, b, x + w - cx, pm == i ? 1 : 0, B_PHOTOM + i) + 1;
+            }
+            int dr = lg_para(x, cy + 2, w, pm == 2 ? TR("Ничего не качается с CDN: только текст, как --no-images.") :
+                    pm == 1 ? TR("Крупные превью фотографий в ленте и в окне. Картинки держатся в ОЗУ - расход памяти выше, чем без них.") :
+                              TR("Мелкие превью, как раньше (экономно). Картинки тоже держатся в ОЗУ, но их меньше."),
+                    pm == 2 ? C_GOLD : C_MUTED, false);
+            if (dr < 1) dr = 1;
+            char mb[96];
+            snprintf(mb, sizeof mb, TR("Под картинки занято сейчас: %llu КБ (+аватары до 64 КБ)."),
+                     (unsigned long long)(img_cache_bytes() / 1024));
+            g_texte(x, cy + 3 + dr, mb, w, C_MUTED, 0);
+        }
         break;
     }
     default: {
@@ -4371,30 +5629,49 @@ static void draw_settings(int W, int H) {
     }
 }
 
-/* ---- колонка участников, пока списка сервера нет (нет шлюза, ещё не пришёл): кто писал в открытом канале ---- */
+/* ---- колонка участников, пока списка сервера нет (нет шлюза, ещё не пришёл): кто писал в открытом канале.
+ * Группа ЛС: полный список участников из recipients (+ вы), клик — карточка. ---- */
+static u64 GRP_UIDS[48]; static int GRP_NUID;    /* участники группы ЛС: arg хитов A_GRPM (карточка) */
 static void draw_members_chat(int x, int w, int H, u64 gid) {
     u64 ids[48];
     const char *nm[48];
     u32 col[48];
     int n = 0;
-    for (int i = S.nmsgs - 1; i >= 0 && n < 48; i--) {
-        const Message *m = &S.msgs[i];
-        bool seen = false;
-        for (int k = 0; k < n; k++) if (ids[k] == m->author_id) seen = true;
-        if (seen) continue;
-        ids[n] = m->author_id; nm[n] = m->author ? m->author : "?"; col[n] = m->color; n++;
+    const Channel *gc = chan_find(S.open_ch);
+    bool grp = gc && gc->type == CH_GROUP;       /* группа ЛС: полный список участников, а не «кто писал» */
+    GRP_NUID = 0;
+    if (grp) {
+        for (int i = 0; i < gc->nrecip && n < 48; i++) {
+            const char *nmu = user_name(gc->recipients[i]);
+            ids[n] = gc->recipients[i]; nm[n] = nmu && *nmu ? nmu : "?"; col[n] = 0;
+            GRP_UIDS[n] = ids[i];
+            n++;
+        }
+        bool me = false;
+        for (int k = 0; k < n; k++) if (ids[k] == S.me_id) me = true;
+        if (!me && n < 48) { ids[n] = S.me_id; nm[n] = S.me_name ? S.me_name : TR("вы"); col[n] = 0; GRP_UIDS[n] = S.me_id; n++; }
+        GRP_NUID = n;
+    } else {
+        for (int i = S.nmsgs - 1; i >= 0 && n < 48; i--) {
+            const Message *m = &S.msgs[i];
+            bool seen = false;
+            for (int k = 0; k < n; k++) if (ids[k] == m->author_id) seen = true;
+            if (seen) continue;
+            ids[n] = m->author_id; nm[n] = m->author ? m->author : "?"; col[n] = m->color; n++;
+        }
+        bool me = false;
+        for (int k = 0; k < n; k++) if (ids[k] == S.me_id) me = true;
+        if (!me && n < 48) { ids[n] = S.me_id; nm[n] = S.me_name ? S.me_name : TR("вы"); col[n] = user_color(gid, S.me_id); n++; }
     }
-    bool me = false;
-    for (int k = 0; k < n; k++) if (ids[k] == S.me_id) me = true;
-    if (!me && n < 48) { ids[n] = S.me_id; nm[n] = S.me_name ? S.me_name : TR("вы"); col[n] = user_color(gid, S.me_id); n++; }
     for (int i = 1; i < n; i++)                  /* по имени, как в Discord */
         for (int j = i; j > 0 && strcmp(nm[j - 1], nm[j]) > 0; j--) {
             u64 a = ids[j]; ids[j] = ids[j - 1]; ids[j - 1] = a;
+            u64 ga = GRP_UIDS[j]; GRP_UIDS[j] = GRP_UIDS[j - 1]; GRP_UIDS[j - 1] = ga;
             const char *b = nm[j]; nm[j] = nm[j - 1]; nm[j - 1] = b;
             u32 c = col[j]; col[j] = col[j - 1]; col[j - 1] = c;
         }
     char t[64];
-    snprintf(t, sizeof t, TR("В ЧАТЕ - %d"), n);
+    snprintf(t, sizeof t, TR(grp ? "УЧАСТНИКИ - %d" : "В ЧАТЕ - %d"), n);
     g_text(x + 2, 2, t, w - 3, C_MUTED, AT_B);
     int y = 3;
     for (int i = 0; i < n && y < H - 1; i++, y++) {
@@ -4405,7 +5682,7 @@ static void draw_members_chat(int x, int w, int H, u64 gid) {
         }
         g_listav(x + 2, y, ids[i], nm[i], G_MEMB);
         g_texte(x + 7, y, nm[i], w - 8, col[i] ? col[i] : C_TEXT, 0);
-        hit_add(x + 1, y, w - 2, 1, A_NONE, 0, 0, 0);
+        hit_add(x + 1, y, w - 2, 1, grp ? A_GRPM : A_NONE, 0, grp ? i : 0, 0);
     }
 }
 /* ---- список участников сервера, как в Discord: группы ролей (hoist), «В сети», «Не в сети»; у участника
@@ -4442,7 +5719,7 @@ static void draw_members(int x, int w, int H, u64 gid, u64 cid) {
         }
         u64 uid = r->id;
         bool off = r->status == PS_OFFLINE;
-        u8 st = r->status, act = r->act;
+        u8 st = r->status;
         bool bot = r->bot;
         u32 col = off ? C_MUTED : r->color ? r->color : C_TEXT;
         char nm[80], tx[80];
@@ -4456,13 +5733,7 @@ static void draw_members(int x, int w, int H, u64 gid, u64 cid) {
         int u = g_texte(nx, y, nm, room - (bot ? bw + 1 : 0), col, 0);
         if (bot && u + 1 + bw <= room) { g_pill(nx + u + 1, y, bw, C_ACC); g_text(nx + u + 2, y, bt, bw - 2, C_WHITE, AT_B); }
         if (tx[0] && !off) {
-            switch (act) {
-            case MLA_STREAM: snprintf(t, sizeof t, TR("Стримит %s"), tx); break;
-            case MLA_LISTEN: snprintf(t, sizeof t, TR("Слушает %s"), tx); break;
-            case MLA_WATCH: snprintf(t, sizeof t, TR("Смотрит %s"), tx); break;
-            case MLA_COMPETE: snprintf(t, sizeof t, TR("Соревнуется в %s"), tx); break;
-            default: snprintf(t, sizeof t, "%s", tx); break;
-            }
+            act_text(r->act, tx, r->act_start, room, t, sizeof t);
             g_texte(nx, y + 1, t, room, C_MUTED, 0);
         }
         hit_add(x, y, w, 2, A_MEMB, 0, i, HV_BG);
@@ -4683,8 +5954,6 @@ static void tab_close(int i) {
     if (was == S.open_ch && TB.n) tab_go(i < TB.n ? i : TB.n - 1);
     U.dirty = true;
 }
-void ui_tabs_test_only_open(void);               /* selftest: вкладки — только открытый канал (после проверок со щелчками) */
-void ui_tabs_test_only_open(void) { TB.n = 0; if (S.open_ch) tab_add(S.open_ch); U.dirty = true; }
 /* Полоса вкладок в шапке (когда их две и больше): «#имя x»; выбранная — подсвечена. */
 static void draw_tabs(int x0, int x1) {
     int x = x0;
@@ -4707,6 +5976,72 @@ static void draw_tabs(int x0, int x1) {
 }
 static void draw_forum(int cx, int cw, int H, const Channel *oc);
 static int rq_btn(int x_end, int y, const char *t, u32 fg, int sub, int arg);
+/* «Печатает...» для нижней полосы чата: один - имя, двое - оба, больше - двое и сколько остальных. */
+static void typers_text(char *b, size_t bn) {
+    if (S.ntyping >= 3) snprintf(b, bn, TR("%s, %s и ещё %d пишут..."), S.typing[0].name, S.typing[1].name, S.ntyping - 2);
+    else if (S.ntyping == 2) snprintf(b, bn, TR("%s и %s пишут..."), S.typing[0].name, S.typing[1].name);
+    else snprintf(b, bn, TR("%s печатает..."), S.typing[0].name);
+    /* мини-анимация: хвост «...» сокращается до 0..3 точек по времени (строки не меняются) */
+    size_t L = strlen(b);
+    if (L >= 3 && !strcmp(b + L - 3, "...")) b[L - 3 + (size_t)((now_ms() / 1200) % 4)] = 0;
+}
+/* Хеш всех входных данных раскладки ленты (build_mlines): дёшево - один проход по данным. */
+static int s_ml_n;
+static u64 s_ml_hash;
+static u64 hstep(u64 h, const void *p, size_t n) {
+    const u8 *b = (const u8 *)p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;   /* FNV-1a 64 */
+    return h;
+}
+static u64 lay_hash(int tw) {
+    u64 h = 1469598103934665603ull;
+    h = hstep(h, &tw, sizeof tw);
+    h = hstep(h, &S.nmsgs, sizeof S.nmsgs);
+    for (int i = 0; i < S.nmsgs; i++) {
+        const Message *m = &S.msgs[i];
+        h = hstep(h, m, sizeof *m);           /* все поля разом: id, флаги, указатели, счётчики */
+        if (m->content) h = hstep(h, m->content, strlen(m->content));
+        /* raw — только исходный JSON для правки; раскладка его не читает, хешировать его
+         * каждый кадр (килобайты на сообщение) незачем */
+    }
+    h = hstep(h, &S.nusers, sizeof S.nusers);
+    for (int i = 0; i < S.nusers; i++) {
+        const User *u = &S.users[i];
+        h = hstep(h, u, sizeof *u);
+        if (u->name) h = hstep(h, u->name, strlen(u->name));
+    }
+    h = hstep(h, &U.sel_msg, sizeof U.sel_msg);
+    h = hstep(h, &U.focus, sizeof U.focus);
+    h = hstep(h, &U.new_from, sizeof U.new_from);
+    /* U.msg_scroll сюда НЕ входит: листание меняет только окно показа, а сам список
+     * строк (U.ml) от прокрутки не зависит. Раньше каждый щелчок колеса пересобирал
+     * раскладку всей ленты — это и жгло CPU при быстром листании. */
+    int pf[4] = { prefs()->media, prefs()->stickopt, prefs()->photo, prefs()->chatimg };
+    h = hstep(h, pf, sizeof pf);
+    bool cbig = chat_img_big();
+    h = hstep(h, &cbig, sizeof cbig);
+    int cp[2];
+    giv_px_size(1, 1, &cp[0], &cp[1]);
+    h = hstep(h, cp, sizeof cp);
+    h = hstep(h, spoil_ids, sizeof spoil_ids);
+    h = hstep(h, filt_shown, sizeof filt_shown);
+    return h;
+}
+/* Листание ленты сдвигом уже нарисованных пикселей: в кадре запоминаем сдвиг видимого окна
+ * (v_start) и геометрию ленты; render() перед gb_flush просит gui сдвинуть картинку и
+ * перерисовать только открывшуюся полосу/строки с наложением. Иначе каждый щелчок колеса
+ * честно перерисовывает все ~40 строк GDI — ~25 мс CPU. */
+#define SCR_MAX 512
+static struct {
+    bool ok;
+    u64 oc, lh;
+    int x, w, ytop, ybot, rows, total, pre, tw, vstart, mscroll, bar_y, pill, hov0, hov1;
+    u32 fh[SCR_MAX];                             /* хеш ленты без столбца полосы прокрутки */
+    u32 lhx[SCR_MAX], xh[SCR_MAX];               /* хеш слева/справа от ленты: там пиксели не сдвигаются */
+} s_scr, s_scr_pv;
+static int s_scr_n;                              /* сколько лент нарисовано в кадре (2 — не листаем) */
+static u8 s_scr_keep[SCR_MAX];
+
 static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
     if (is_forum(oc) || (oc && arch_view == oc->id)) { draw_forum(cx, cw, H, oc); return; }
     int nlin = U.mode == M_VLINK ? 1 : in_count_lines(in_width(cx, cw));
@@ -4720,8 +6055,37 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
         int idx = -1;
         if (msg_find(S.jump_id, &idx) && idx >= 0) { U.sel_msg = idx; U.focus = F_MESSAGES; U.follow_sel = true; U.msg_scroll = 0; U.jump_seen = S.jump_id; }
     }
-    int tw = cw - 7;
-    int nml = build_mlines(tw);
+    int tw = cw - 8;
+    /* Кэш раскладки ленты: пересобираем, только если изменился хеш всего, от чего она зависит
+     * (ширина, сообщения целиком, пользователи, выбор, фильтры, настройки). Набор текста,
+     * наведение и кадры анимации раскладку не меняют - 25 мс на кадр уходят. */
+    u64 lhash = lay_hash(tw);
+    int nml;
+    if (lhash == s_ml_hash) nml = s_ml_n;
+    else {
+        nml = build_mlines(tw);
+        s_ml_hash = lhash;
+        s_ml_n = nml;
+    }
+    /* Новое сообщение дописано в конец ленты, а пользователь прокрутил вверх: v_start считается
+     * от низа (total вырос - видимое окно поехало вниз, хотя строки не двигались). Компенсируем
+     * ростом msg_scroll, чтобы верхняя строка осталась на месте. Рост индексов сверху (подгрузка
+     * старых) и смена ширины (другой перенос) компенсации не требуют - их отсекают pv_first/tw. */
+    {
+        static int pv_nml, pv_tw, pv_nmsgs;
+        static u64 pv_first, pv_last;
+        (void)pv_first;
+        bool has_last = false;                   /* прежнее последнее сообщение ещё в ленте */
+        for (int i = 0; i < S.nmsgs && !has_last; i++) if (S.msgs[i].id == pv_last) has_last = true;
+        /* дописано снизу (в т.ч. когда сверху уже вытесняли старые): последнее сменилось, старое на месте */
+        bool appended = pv_last && has_last && S.nmsgs > pv_nmsgs && S.msgs[S.nmsgs - 1].id != pv_last;
+        if (appended && tw == pv_tw && U.msg_scroll > 0 && nml > pv_nml) U.msg_scroll += nml - pv_nml;
+        pv_nml = nml;
+        pv_tw = tw;
+        pv_nmsgs = S.nmsgs;
+        pv_first = S.nmsgs ? S.msgs[0].id : 0;
+        pv_last = S.nmsgs ? S.msgs[S.nmsgs - 1].id : 0;
+    }
     bool empty_ok = !U.loading && (!U.hist_state[0] || !strcmp(U.hist_state, "в канале пока нет сообщений"));
     bool welcome = oc && (S.history_end || (!nml && empty_ok));
     /* приветствие: круг 3 строки, заголовок и подпись с переносом по словам, пустая строка */
@@ -4833,6 +6197,7 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
             } else cl[cn++] = tr(U.hist_state);   /* «в канале пока нет сообщений» хранится по-русски (сравнение выше) */
         }
     }
+    int bar_y = -1;                              /* строка панели действий (реакции/ответ/…): её пиксели не сдвигаем */
     if (cn) g_card(cx, feed_top, cw, frows, -1, cl, cn, cb, nb, tfg, vst == VL_DOWN);
     else {
         char lab[96] = "";
@@ -4844,8 +6209,10 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
             if (welcome) {
                 /* как в Discord: большой круг со значком канала, «Добро пожаловать», «Это начало» */
                 if (v <= 2) {
-                    if (oc && !oc->guild_id && oc->type == CH_DM && oc->nrecip > 0) g_avatar(cx + 2, y, 6, 3, v, oc->recipients[0], lab);
-                    else g_circle_row(cx + 2, y, 6, 3, v, C_BTN2, is_voice(oc) ? "<)" : oc->guild_id ? "#" : "@", C_WHITE);
+                    if (oc && !oc->guild_id && oc->type == CH_DM && oc->nrecip > 0) {   /* в окне — слой/растр, как в ленте */
+                        g_avatar(cx + 2, y, 6, 3, v, oc->recipients[0], lab);
+                        strip_part(G_WELC, cx + 2, y, 6, 3, v, PK_AVR, oc->recipients[0]);
+                    } else g_circle_row(cx + 2, y, 6, 3, v, C_BTN2, is_voice(oc) ? "<)" : oc->guild_id ? "#" : "@", C_WHITE);
                 } else if (v - 3 < nwl) {
                     bool title = v - 3 < nwt;
                     g_text(cx + 2, y, wl[v - 3], cw - 3, title ? C_WHITE : C_MUTED, title ? AT_B : 0);
@@ -4891,6 +6258,7 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
                     x += vw(ic[i]) + 2;
                 }
                 U.bar_msg = bm->id;
+                bar_y = hy;                      /* панель на первой видимой строке сообщения — не сдвигаем */
             }
         }
         if (below && S.detached) {
@@ -4929,6 +6297,28 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
             int t0 = maxf ? (f * (rows - tl) + maxf / 2) / maxf : 0;
             for (int i = 0; i < rows; i++) g_bg(cx + cw - 1, feed_top + i, 1, i >= t0 && i < t0 + tl ? C_THUMB : C_SIDE);
         }
+    }
+    /* геометрия ленты для листания сдвигом пикселей (render() сверит с прошлым кадром) */
+    s_scr_n++;
+    if (!panel && cn == 0 && s_scr_n == 1) {
+        s_scr.ok = true;
+        s_scr.oc = oc ? oc->id : 0;
+        s_scr.lh = lhash;
+        s_scr.x = cx;
+        s_scr.w = cw;
+        s_scr.ytop = feed_top;
+        s_scr.ybot = feed_top + frows - 1;
+        s_scr.rows = rows;
+        s_scr.total = total;
+        s_scr.pre = pre;
+        s_scr.tw = tw;
+        s_scr.vstart = v_start;
+        s_scr.mscroll = U.msg_scroll;
+        s_scr.bar_y = bar_y;
+        s_scr.pill = below ? 1 : 0;
+        s_scr.hov0 = s_scr.hov1 = -1;
+    } else {
+        s_scr.ok = false;
     }
     for (int i = 0; i < nwhy; i++) free(why[i]);
     free(why);
@@ -5091,6 +6481,21 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
             rq_btn(rx - 1, H - 3 - ex, TR("Принять"), C_GREEN, B_RQ_OK, ci);
         }
     }
+    if (!lab[0] && S.ntyping > 0 && S.typing[0].until > now_ms()) {   /* «печатает...» на рамке ввода, справа (как в Discord) */
+        char tt[160];
+        typers_text(tt, sizeof tt);
+        int right2 = cx + cw - 4;
+#ifdef MC_PACKA
+        if (U.mode == M_NORMAL && U.in.len && (strstr(U.in.p, "http://") || strstr(U.in.p, "https://")) && cw >= 40)
+            right2 -= vw(U.no_embeds ? TR(" [ ] превью ссылок ") : TR(" [x] превью ссылок ")) + 1;   /* тумблер превью - не наезжать */
+#endif
+        int avail = right2 - (cx + 4);
+        if (avail > 12) {
+            int tyw = vw(tt);
+            if (tyw > avail) tyw = avail;
+            g_texte(right2 - tyw, H - 3 - ex, tt, tyw, C_MUTED, 0);
+        }
+    }
     int y = H - 2 - ex;
     bool ask = U.mode == M_DELETE || U.mode == M_VLOFF, vlink = U.mode == M_VLINK, file = U.mode == M_FILE;
     bool act = U.focus == F_INPUT || ask;
@@ -5149,6 +6554,7 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
             i += (size_t)k;
         }
         if (act && U.cur >= U.in.len && ln >= first && ln < first + vrows) g_ch(ix + col, y + ln - first, ' ', C_TEXT, AT_I);
+        g_rect(cx + cw - 1, H - 1, 1, 1, C_FEED);   /* правый край строки ввода: без клетки bg=0 */
         g_hbox(cx + 1, H - 1, cw - 2);
         int se2 = draw_status(cx + 2, cx + cw - 3, H - 1);
         if (se2 < cx + cw - 3) g_ch(se2, H - 1, ' ', C_MUTED, 0);
@@ -5198,6 +6604,7 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
         }
         g_texte_w(ix + used, y, ph, iw - used, C_MUTED, 0, false);
     }
+    g_rect(cx + cw - 1, H - 1, 1, 1, C_FEED);       /* правый край строки ввода: без клетки bg=0 */
     g_hbox(cx + 1, H - 1, cw - 2);
     int se = draw_status(cx + 2, cx + cw - 3, H - 1);
     if (se < cx + cw - 3) g_ch(se, H - 1, ' ', C_MUTED, 0);
@@ -5783,8 +7190,11 @@ static void draw_friends(int cx, int cw, int H) {
         case REL_OUT: bx = fr_btn(bx, by, nar ? "x" : TR("Отменить"), C_TEXT, FA_DECLINE, i, 0) - 1; break;
         default: bx = fr_btn(bx, by, nar ? TR("Разбл.") : TR("Разблокировать"), C_TEXT, FA_UNBLOCK, i, 0) - 1; break;
         }
+        char ftx[96];
+        int sw2 = (nar ? bx : lx + lw - 1) - lx - 8;
+        const char *sub = r->type == REL_FRIEND && r->act != MLA_NONE ? act_text(r->act, r->actn, r->act_start, sw2, ftx, sizeof ftx) : status_text(r);
         g_texte(lx + 7, y + 1, un(r->id), (nar ? lx + lw - 1 : bx) - lx - 8, C_WHITE, AT_B);
-        g_texte(lx + 7, y + 2, status_text(r), (nar ? bx : lx + lw - 1) - lx - 8, C_MUTED, 0);
+        g_texte(lx + 7, y + 2, sub, sw2, C_MUTED, 0);
     }
     free(ix);
     /* VLESS: окно «нет связи» / ввод ссылки / подтверждение — на «Друзьях» нет поля ввода, поэтому ссылка
@@ -5934,7 +7344,9 @@ static void draw_card(int W, int H) {
     if (noteon && !ns->busy && !ns->err[0] && ns->text[0]) { char *nt = san(ns->text, false); nnote = help_wrap(nt, bw - 4, &nl); free(nt); if (nnote > 3) { for (int i = 3; i < nnote; i++) free(nl[i]); nnote = 3; } }
     int note_rows = uid != S.me_id ? (noteon ? 1 + (nnote ? nnote : 1) : 1) : 0;
     extra += note_rows;
-    int bh = 13 + extra + (nbio ? nbio + 2 : 0) + (have && pf->nroles ? 1 : 0) + (have && pf->member_since_unix > 0 ? 1 : 0);
+    const Relation *rc = rel_find(uid);
+    bool actrow = rc && rc->type == REL_FRIEND && rc->act != MLA_NONE;   /* строка «игра - сколько играет» */
+    int bh = 13 + extra + (actrow ? 1 : 0) + (nbio ? nbio + 2 : 0) + (have && pf->nroles ? 1 : 0) + (have && pf->member_since_unix > 0 ? 1 : 0);
     if (bh > H - 2) bh = H - 2;
     if (bh < 10) { for (int i = 0; i < nbio; i++) free(bio[i]); free(bio); return; }
     int px = U.card_x + 2, py = U.card_y - bh / 2;
@@ -5951,7 +7363,16 @@ static void draw_card(int W, int H) {
     hit_add(px, py, bw, bh, A_BLOCK, 0, 0, 0);
     g_text(px + bw - 3, py, "x", 1, C_WHITE, AT_B);
     hit_add(px + bw - 4, py, 3, 1, A_BTN, B_CARD_X, 0, HV_RED);
-    for (int r = 0; r < 3; r++) { g_avatar(px + 2, py + 1 + r, 6, 3, r, uid, NULL); strip_part(G_POP, px + 2, py + 1 + r, 6, 3, r, PK_AVR, uid); }
+    for (int r = 0; r < 3; r++) g_avatar(px + 2, py + 1 + r, 6, 3, r, uid, NULL);
+#ifdef ASTRA_VIDEO
+    /* Аватар карточки — растром, как в списках: клеточный слой 6x3 — это крупные блоки 8x18,
+     * а растр даёт настоящие пиксели (и не качает ничего лишнего: тот же K_BG). Если растр ещё
+     * не готов — остаются клетки (и их слой, чтобы не терять вид загрузки). */
+    bool rast = fine_on && av_raster_at(px + 2, py + 1, 6, 3, uid, C_MENU);
+    if (!rast) for (int r = 0; r < 3; r++) strip_part(G_POP, px + 2, py + 1 + r, 6, 3, r, PK_AVR, uid);
+#else
+    for (int r = 0; r < 3; r++) strip_part(G_POP, px + 2, py + 1 + r, 6, 3, r, PK_AVR, uid);
+#endif
     hit_add(px + 2, py + 1, 6, 3, A_BTN, B_AVBIG, 0, HV_ICON);   /* №101: открыть крупно */
     const char *nm = have && pf->name && *pf->name ? pf->name : uid == S.me_id && S.me_name ? S.me_name : user_name(uid);
     int y = py + 5;
@@ -5969,6 +7390,10 @@ static void draw_card(int W, int H) {
     snprintf(t, sizeof t, "%s%s%s", rel, *rel && r && r->type == REL_FRIEND ? " - " : "", r && r->type == REL_FRIEND ? status_text(r) : "");
     if (r && r->type == REL_FRIEND) g_ch(px + 2, y, 'o', status_col(r->status), AT_B);
     g_texte(px + (r && r->type == REL_FRIEND ? 4 : 2), y++, t, bw - 6, C_MUTED, 0);
+    if (r && r->type == REL_FRIEND && r->act != MLA_NONE) {   /* активность — между статусом и чертой */
+        act_text(r->act, r->actn, r->act_start, bw - 6, t, sizeof t);
+        g_texte(px + 4, y++, t, bw - 6, C_MUTED, 0);
+    }
     for (int i = px + 2; i < px + bw - 2; i++) g_ch(i, y, '-', 0x3f4147u, 0);
     y++;
     if (pf && pf->id == uid && pf->busy) g_text(px + 2, y++, TR("загрузка профиля..."), bw - 4, C_MUTED, 0);
@@ -6638,6 +8063,8 @@ static void invite_close(void) { memset(&w2_inv, 0, sizeof w2_inv); }
 static char w2_link[64];
 static void invite_create(u64 c, int age, int uses) { (void)c; (void)age; (void)uses; snprintf(w2_link, sizeof w2_link, "%s", O.demo ? "https://discord.gg/Astra DS" : ""); }
 static const char *invite_created(void) { return w2_link[0] ? w2_link : NULL; }
+static bool invite_busy(void) { return false; }
+static const char *invite_error(void) { return ""; }
 static const char *role_name(u64 g, u64 r) { (void)g; (void)r; return NULL; }
 static bool chan_info(u64 c, ChanEdit *o) { Channel *ch = chan_find(c); if (!ch) return false; memset(o, 0, sizeof *o); o->name = ch->name; o->topic = ch->topic; o->bitrate = 64000; return true; }
 static const char *guild_description(u64 g) { (void)g; return ""; }
@@ -6645,12 +8072,11 @@ static const char *guild_description(u64 g) { (void)g; return ""; }
 
 enum { FF_TEXT, FF_CHOICE, FF_TOGGLE, FF_TRI, FF_INFO };
 enum { FM_NONE, FM_ADDSRV, FM_GCREATE, FM_JOIN, FM_JOINCARD, FM_INVITE, FM_GSET, FM_GDELETE, FM_LEAVE, FM_CHCREATE,
-       FM_CATCREATE, FM_CHEDIT, FM_CHDELETE, FM_PERMS, FM_ADDFRIEND, FM_THREAD, FM_ALERTS, FM_FILTER, FM_VSTATUS, FM_TRENAME, FM_FPOST, FM_GRENAME, FM_MEPROF, FM_FALT, FM_MOD, FM_STATUS, FM_NOTE, FM_SHARE, FM_CAM, FM_FRENAME, FM_FNEW };
+       FM_CATCREATE, FM_CHEDIT, FM_CHDELETE, FM_PERMS, FM_ADDFRIEND, FM_THREAD, FM_ALERTS, FM_FILTER, FM_VSTATUS, FM_TRENAME, FM_FPOST, FM_GRENAME, FM_MEPROF, FM_FALT, FM_MOD, FM_STATUS, FM_NOTE, FM_SHARE, FM_CAM };
 enum { FB_OK = 1, FB_CANCEL, FB_X1, FB_X2, FB_RETRY };     /* кнопки формы (sub у A_FORMB) */
 /* буфер поля — в куче на время окна: лимит поля в символах x 4 байта (тема 1024 символа целиком), иначе 256 */
 static void utf8_cpy(char *d, size_t n, const char *s);
-typedef struct { u8 kind; const char *label; char *val; size_t cap; int ch, nch; const char *const *chs; u32 oh; int och; int maxc;
-                 u32 dis; } FField;                /* dis: биты недоступных пунктов FF_CHOICE (видны серым) */
+typedef struct { u8 kind; const char *label; char *val; size_t cap; int ch, nch; const char *const *chs; u32 oh; int och; int maxc; } FField;
 static struct {
     int id, nf, foc;
     bool loading;                                /* значения ещё грузятся: поля не заполнены, «Сохранить» недоступно */
@@ -6670,6 +8096,7 @@ static const char *const AGE_N[] = { "30 минут", "1 час", "6 часов"
 static const int AGE_S[] = { 1800, 3600, 21600, 43200, 86400, 604800, 0 };
 static const char *const USES_N[] = { "без ограничений", "1", "5", "10", "25", "50", "100" };
 static const int USES_V[] = { 0, 1, 5, 10, 25, 50, 100 };
+static int inv_age = -1, inv_uses = -1;          /* параметры уже созданной ссылки (не плодить новые) */
 static const char *const CHK_N[] = { "Текстовый", "Голосовой" };
 static const char *const SLOW_N[] = { "выкл", "5 с", "10 с", "30 с", "1 мин", "5 мин", "15 мин", "1 ч", "6 ч" };
 static const int SLOW_S[] = { 0, 5, 10, 30, 60, 300, 900, 3600, 21600 };
@@ -6735,7 +8162,6 @@ static void perms_load(void) {
 }
 static u64 fm_mid;                               /* «Создать ветку»: из какого сообщения */
 static u64 fm_note_uid;                          /* №100: чья заметка в форме */
-static u64 fm_nf_src;                            /* «Новая папка»: перетаскиваемый сервер (FM.gid - сервер-цель) */
 static const char *const ST_CH[] = { "В сети", "Не активен", "Не беспокоить", "Невидимый" };
 static const char *const ST_DUR[] = { "бессрочно", "15 минут", "1 час", "8 часов", "24 часа", "3 дня" };
 static const int ST_DUR_MIN[] = { 0, 15, 60, 480, 1440, 4320 };
@@ -6781,6 +8207,7 @@ static void fm_open(int id, u64 gid, u64 cid) {
         fm_btn(TR("Отмена"), FB_CANCEL, 0); fm_btn(TR("Вступить на сервер"), FB_OK, 1);
         break;
     case FM_INVITE:
+        inv_age = inv_uses = -1;                 /* своё окно — параметры ссылки заново (старая могла истечь) */
         snprintf(FM.title, sizeof FM.title, TR("Пригласить друзей на %s"), g && g->name ? g->name : TR("сервер"));
         snprintf(FM.sub, sizeof FM.sub, TR("Ссылка ведёт в канал %s%s."), c && c->guild_id ? "#" : "", lab);
         fm_choice(fm_add(FF_CHOICE, "ИСТЕКАЕТ ЧЕРЕЗ", NULL), AGE_N, 7, 4);
@@ -6891,7 +8318,7 @@ static void fm_open(int id, u64 gid, u64 cid) {
         sh_names[sh_n] = "Весь экран";
         snprintf(FM.title, sizeof FM.title, "%s", TR("Демонстрация экрана"));
 #ifdef _WIN32
-        snprintf(FM.sub, sizeof FM.sub, "%s", TR("Эфир 720p, с Nitro - и 1080p, 30 к/с. Окно: видно только оно, даже под другими окнами; свёрнутое - зрители видят последний кадр. Весь экран: видно всё. Astra DS в эфир не попадает, включится режим стримера."));
+        snprintf(FM.sub, sizeof FM.sub, "%s", TR("Эфир 1280x720, 30 к/с. Окно: видно только оно, даже под другими окнами; свёрнутое - зрители видят последний кадр. Весь экран: видно всё. Astra DS в эфир не попадает, включится режим стримера."));
 #else
         if (share_wayland()) {                   /* Wayland: экран или окно выбирается в системном окне компоновщика */
             sh_n = 0;
@@ -6901,12 +8328,7 @@ static void fm_open(int id, u64 gid, u64 cid) {
         snprintf(FM.sub, sizeof FM.sub, "%s", TR("Внимание: в X11 при показе всего экрана видны все окна, в том числе это."));
 #endif
         fm_choice(fm_add(FF_CHOICE, "ИСТОЧНИК", NULL), sh_names, sh_n + 1, 0);
-        {
-            bool nitro = share_quality_nitro(S.me_premium);
-            FField *qf = fm_add(FF_CHOICE, "КАЧЕСТВО", NULL);
-            fm_choice(qf, nitro ? SH_MODES : SH_MODES_NN, SHARE_Q_N, SHARE_Q_720);
-            if (!nitro) qf->dis = 1u << SHARE_Q_1080;
-        }
+        fm_choice(fm_add(FF_CHOICE, "КАЧЕСТВО", NULL), SH_MODES, 2, 0);
         fm_add(FF_TOGGLE, "Транслировать звук", NULL)->ch = 1;   /* окно — звук его программы; экран — всё, кроме Astra DS */
         fm_btn(TR("Отмена"), FB_CANCEL, 0); fm_btn(TR("Начать трансляцию"), FB_OK, 1);
         break;
@@ -6937,25 +8359,6 @@ static void fm_open(int id, u64 gid, u64 cid) {
         fm_add(FF_TEXT, id == FM_TRENAME ? TR("НАЗВАНИЕ ВЕТКИ") : TR("НАЗВАНИЕ ГРУППЫ"), c && c->name ? c->name : "");
         fm_btn(TR("Отмена"), FB_CANCEL, 0); fm_btn(TR("Сохранить"), FB_OK, 1);
         break;
-    case FM_FRENAME: {                           /* №2 папка серверов: gid — её сервер */
-        char nm[FOLDER_NAME_MAX * 4 + 1];
-        guild_folder_name(gid, nm, sizeof nm);
-        snprintf(FM.title, sizeof FM.title, TR("Переименовать папку"));
-        snprintf(FM.sub, sizeof FM.sub, TR("Пусто - папка без названия. Не длиннее %d символов."), FOLDER_NAME_MAX);
-        fm_set(fm_add(FF_TEXT, "НАЗВАНИЕ ПАПКИ", NULL), nm);
-        fm_btn(TR("Отмена"), FB_CANCEL, 0); fm_btn(TR("Сохранить"), FB_OK, 1);
-        break;
-    }
-    case FM_FNEW: {                              /* сервер брошен на сервер: gid - цель, fm_nf_src - перетаскиваемый */
-        Guild *gs = guild_find(fm_nf_src);
-        snprintf(FM.title, sizeof FM.title, TR("Новая папка"));
-        snprintf(FM.sub, sizeof FM.sub, TR("Папка из серверов %s и %s. Название можно не вводить (до %d символов)."),
-                 g && g->name ? g->name : "?", gs && gs->name ? gs->name : "?", FOLDER_NAME_MAX);
-        fm_add(FF_TEXT, "НАЗВАНИЕ ПАПКИ", "");
-        fm_add(FF_TOGGLE, "Не беспокоить", NULL);   /* заглушить все серверы новой папки */
-        fm_btn(TR("Отмена"), FB_CANCEL, 0); fm_btn(TR("Создать"), FB_OK, 1);
-        break;
-    }
     case FM_FPOST:
         snprintf(FM.title, sizeof FM.title, TR("Новый пост в %s"), lab);
         fm_add(FF_TEXT, "НАЗВАНИЕ ПОСТА", "");
@@ -7091,11 +8494,20 @@ static void fm_open(int id, u64 gid, u64 cid) {
 /* Окно формы посреди экрана, подложка затемнена. */
 static void draw_form(int W, int H) {
     if (!FM.id) return;
+    /* Модальное окно: карта кликов своя. Фон под ним не должен кликаться, а при переполнении
+     * MAX_HITS фоновая карта ломала блок окна — щелчок мимо кнопки уходил под окно и, для
+     * «Пригласить друзей», каждый раз создавал новую ссылку. */
+    U.nhit = 0;
     int bw = W - 4 < 66 ? W - 4 : 66, iw = bw - 6;
     if (FM.id == FM_PERMS && FM.nf > 0 && FM.f[0].ch >= 0 && FM.f[0].ch < FM.ntg && FM.tg[FM.f[0].ch] != FM.tgt) {
         FM.tgt = FM.tg[FM.f[0].ch]; FM.tgt_type = FM.tgty[FM.f[0].ch]; perms_load();
     }
-    if (FM.id == FM_INVITE && FM.nf >= 3) { const char *l = invite_created(); if (l) utf8_cpy(FM.f[2].val, FM.f[2].cap, l); }
+    if (FM.id == FM_INVITE && FM.nf >= 3) {
+        const char *l = invite_created();
+        if (l) utf8_cpy(FM.f[2].val, FM.f[2].cap, l);
+        else if (!invite_busy() && invite_error()[0] && !strcmp(FM.f[2].val, TR("создаётся...")))   /* не осталось висеть навсегда */
+            snprintf(FM.f[2].val, FM.f[2].cap, TR("не создалось: %s"), invite_error());
+    }
     if (FM.loading && FM.id == FM_GSET && FM.nf >= 2) {
         const char *d = guild_description(FM.gid);
         if (d) { if (!fm_changed(&FM.f[1])) fm_set(&FM.f[1], d); else FM.f[1].oh = fnv(d, strlen(d)); FM.loading = false; }
@@ -7210,8 +8622,7 @@ static void draw_form(int W, int H) {
         g_pill(x - 1, y, iw + 2, C_RAIL);
         if (f->kind == FF_CHOICE) {
             g_text(x, y, "<", 1, C_TEXT, AT_B);
-            bool off = f->ch >= 0 && f->ch < 32 && (f->dis >> f->ch & 1);   /* недоступный пункт: серым, без жирного */
-            g_ctext(x + 2, y, iw - 4, f->nch ? tr(f->chs[f->ch]) : "", off ? C_MUTED : foc ? C_WHITE : C_TEXT, off ? 0 : AT_B);
+            g_ctext(x + 2, y, iw - 4, f->nch ? tr(f->chs[f->ch]) : "", foc ? C_WHITE : C_TEXT, AT_B);
             g_text(x + iw - 1, y, ">", 1, C_TEXT, AT_B);
             hit_add(x - 1, y, 3, 1, A_FORMF, 4, i, HV_UL);
             hit_add(x + iw - 2, y, 3, 1, A_FORMF, 5, i, HV_UL);
@@ -7249,7 +8660,12 @@ static void draw_form(int W, int H) {
     if (bx < x) bx = x;
     for (int i = 0; i < FM.nb; i++) {
         int w = g_button(bx, py + bh - 2, FM.b[i].t, px + bw - 2 - bx, FM.b[i].style, B_NOP);
-        if (w > 0 && U.nhit) { U.hit[U.nhit - 1].act = A_FORMB; U.hit[U.nhit - 1].sub = (u8)FM.b[i].id; U.hit[U.nhit - 1].tip = 0; }
+        /* только если g_button действительно добавил ЭТУ кнопку (иначе переполнение карты кликов
+         * переписало бы чужую область, например блок окна, на кнопку формы) */
+        if (w > 0 && U.nhit) {
+            Hit *hh = &U.hit[U.nhit - 1];
+            if (hh->act == A_BTN && hh->sub == B_NOP) { hh->act = A_FORMB; hh->sub = (u8)FM.b[i].id; hh->tip = 0; }
+        }
         if (FM.foc == FM.nf + i) g_fgset(bx + 2, py + bh - 2, w - 4, C_WHITE, AT_B | AT_U);
         bx += w + 1;
     }
@@ -7562,452 +8978,16 @@ static void draw_search(int x, int w, int H) {
  * Значок с картинкой — квадрат из img.c (в окне поверх — мелкая сетка, полосой подряд идущих значков);
  * без картинки — сокращение названия в скобках, как на эталоне: [CS] [M] [GT]. */
 #define RAIL_W 10
-/* №2: развёрнутые папки (fold_id) — только в памяти. Папка без id — по её первому серверу, а не по номеру
- * записи: номера сдвигаются при любой перестановке (и при fd_materialize новых серверов сверху), и раскрытой
- * оказывалась бы соседняя папка. */
+/* №2: развёрнутые папки (по id) — только в памяти */
 static i64 fold_open_ids[16];
-static i64 fold_id(const GuildFolder *fd, int k) {
-    if (fd[k].id) return fd[k].id;
-    return fd[k].n ? -(i64)(fd[k].gids[0] & 0x7FFFFFFFFFFFFFFFull) : 0;
-}
 static bool folder_open(i64 id) { for (int i = 0; i < 16; i++) if (fold_open_ids[i] == id && id) return true; return false; }
 static void folder_toggle(int k) {
     const GuildFolder *fd = NULL;
     int n = guild_folders(&fd);
     if (k < 0 || k >= n) return;
-    i64 id = fold_id(fd, k);
-    if (!id) return;
+    i64 id = fd[k].id ? fd[k].id : -(i64)(k + 1);
     for (int i = 0; i < 16; i++) if (fold_open_ids[i] == id) { fold_open_ids[i] = 0; return; }
     for (int i = 0; i < 16; i++) if (!fold_open_ids[i]) { fold_open_ids[i] = id; return; }
-}
-/* Клавиатура: курсор на плитке папки (fold_id; 0 — курсор на выбранном сервере). Курсор на папке сервер не
- * меняет: Enter раскрывает и сворачивает, m — меню папки, Alt+Up/Down — двигает папку целиком. */
-static i64 rail_fcur;
-static int fold_by_id(i64 id) {                  /* номер папки по fold_id, -1 — нет */
-    const GuildFolder *fd = NULL;
-    int n = guild_folders(&fd);
-    for (int k = 0; k < n && id; k++) if (fold_id(fd, k) == id && (fd[k].id || fd[k].n > 1)) return k;
-    return -1;
-}
-
-/* ---- №2 плитка свёрнутой папки, как в Discord: сетка 2x2 уменьшенных значков первых до 4 серверов на фоне
- * цвета папки; пустые клетки (1-3 сервера) — просто фон. Без значка — буквы, как на обычной плитке.
- * Раскладка для масштаба K (1 — обычные клетки 6x3, 2..4 — мелкая сетка 6K x 3K): значок 2K x K (квадрат),
- * остаток делят поля и промежуток. K=1: значки 2x1 по углам плитки; K=4: 8x4, поля 2 и 1, промежуток 4 и 2. */
-typedef struct { int qw, qh, mx, my, gx, gy; } FLay;
-static FLay fold_lay(int K) {
-    FLay l;
-    l.qh = K; l.qw = 2 * K;
-    int rw = 6 * K - 2 * l.qw, rh = 3 * K - 2 * l.qh;
-    l.mx = rw / 4; l.gx = rw - 2 * l.mx;
-    l.my = rh / 4; l.gy = rh - 2 * l.my;
-    return l;
-}
-static u32 fold_color(const GuildFolder *f) { return f->has_color && f->color ? f->color : 0x5865f2u; }
-static u32 fold_bg(const GuildFolder *f, bool open) { return mix(fold_color(f), C_RAIL, open ? 170 : 120); }
-static int fold_firsts(const GuildFolder *f, const Guild **g4) {   /* первые до 4 серверов папки, что есть в store */
-    int n = 0;
-    for (int q = 0; q < f->n && n < 4; q++) { const Guild *g = guild_find(f->gids[q]); if (g) g4[n++] = g; }
-    return n;
-}
-/* Буквы сервера не шире maxc клеток (обычная сетка: как на плитке, обрезано). */
-static void abbr_cut(const char *name, char *out, size_t n, int maxc) {
-    char a[32];
-    abbr(name, a, sizeof a);
-    size_t o = 0;
-    int cells = 0;
-    for (const char *p = a; *p; ) {
-        u32 c;
-        int k = utf8_dec(p, &c), w = shown_w(c);
-        if (cells + w > maxc || o + (size_t)k + 1 > n) break;
-        memcpy(out + o, p, (size_t)k);
-        o += (size_t)k; cells += w; p += k;
-    }
-    out[o] = 0;
-}
-/* Буквы сервера для мелкой сетки: там только ASCII — кириллица латиницей по первой букве (Ш -> S). */
-static void abbr_ascii(const char *name, char *out, int maxc) {
-    static const char CYR[] = "ABVGDEZZIJKLMNOPRSTUFHCCSS'Y'EUY";   /* А..Я */
-    char a[32];
-    abbr(name, a, sizeof a);
-    int o = 0;
-    for (const char *p = a; *p && o < maxc; ) {
-        u32 c;
-        p += utf8_dec(p, &c);
-        char ch = '?';
-        if (c >= 0x21 && c < 0x7F) ch = (char)c;
-        else if (c >= 0x410 && c <= 0x42F) ch = CYR[c - 0x410];
-        else if (c >= 0x430 && c <= 0x44F) { ch = CYR[c - 0x430]; if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32); }
-        else if (c == 0x401) ch = 'E';
-        else if (c == 0x451) ch = 'e';
-        if (ch == '\'') continue;
-        out[o++] = ch;
-    }
-    if (!o) out[o++] = '?';
-    out[o] = 0;
-}
-/* Буквы мини-значка в мелкой сетке: шрифт 3x4 «пикселя» (пиксель — мелкая клетка-пробел цвета букв), чтобы
- * буквы были размером с обычный текст, а не в 4 раза мельче. Строка глифа — 4 цифры (строки сверху вниз),
- * цифра — биты 4 (слева), 2, 1 (справа). Строчные — как прописные, Ё — как Е; нет глифа — '?'. */
-static const char *mini_glyph(u32 c) {
-    static const char *const DIG[10] = { "7557", "2627", "6127", "7317", "5571", "7616", "4757", "7122", "7757", "7571" };
-    static const char *const LAT[26] = { "2575", "6765", "7447", "6556", "7647", "7644", "7457", "5755", "7227", "1157", "5665",
-                                         "4447", "5775", "6555", "2552", "7574", "2553", "7565", "3416", "7222", "5557", "5552",
-                                         "5577", "5225", "5522", "7127" };
-    static const char *const CYR[32] = { "2575", "7476", "6765", "7444", "2557", "7647", "5275", "6136", "5765", "2565", "5665",
-                                         "3555", "5775", "5755", "2552", "7555", "7574", "7447", "7222", "5524", "2772", "5225",
-                                         "5573", "5571", "5577", "5577", "6376", "4655", "4476", "7137", "5775", "3535" };
-    if (c >= '0' && c <= '9') return DIG[c - '0'];
-    if (c >= 'a' && c <= 'z') c -= 32;
-    if (c >= 'A' && c <= 'Z') return LAT[c - 'A'];
-    if (c >= 0x430 && c <= 0x44F) c -= 0x20;
-    if (c == 0x401 || c == 0x451) c = 0x415;
-    if (c >= 0x410 && c <= 0x42F) return CYR[c - 0x410];
-    return "6121";                               /* '?' */
-}
-static void cell_set(ImgCell *c, char ch, u32 fg, u32 bg);
-/* Буквы abbr (до двух) шрифтом 3x4 в место qw x qh мелкой сетки с клетки (x0, y0); false — место мало. */
-static bool mini_letters(const char *name, ImgCell *out, int W, int x0, int y0, int qw, int qh) {
-    if (qw < 7 || qh < 4) return false;
-    char a[32];
-    abbr_cut(name, a, sizeof a, 2);
-    u32 cs[2];
-    int n = 0;
-    for (const char *p = a; *p && n < 2; ) { u32 c; p += utf8_dec(p, &c); cs[n++] = c; }
-    int tw = n * 3 + (n - 1), tx = x0 + (qw - tw + 1) / 2, ty = y0 + (qh - 4) / 2;
-    for (int i = 0; i < n; i++) {
-        const char *g = mini_glyph(cs[i]);
-        for (int r = 0; r < 4; r++) for (int b = 0; b < 3; b++)
-            if ((g[r] - '0') >> (2 - b) & 1) cell_set(&out[(ty + r) * W + tx + i * 4 + b], ' ', C_WHITE, C_WHITE);
-    }
-    return true;
-}
-static void cell_set(ImgCell *c, char ch, u32 fg, u32 bg) {
-    c->ch = ch;
-    c->fg[0] = (u8)(fg >> 16); c->fg[1] = (u8)(fg >> 8); c->fg[2] = (u8)fg;
-    c->bg[0] = (u8)(bg >> 16); c->bg[1] = (u8)(bg >> 8); c->bg[2] = (u8)bg;
-}
-/* Плитка папки в мелкой сетке K: 6K x 3K клеток. false — какой-то значок ещё качается (слой не шлём: видны
- * обычные клетки с серым местом под него). */
-static bool fold_compose(const GuildFolder *f, int K, ImgCell *out) {
-    FLay l = fold_lay(K);
-    int W = 6 * K, H = 3 * K;
-    u32 bg = fold_bg(f, false);
-    for (int i = 0; i < W * H; i++) cell_set(&out[i], ' ', bg, bg);
-    const Guild *g4[4];
-    int n = fold_firsts(f, g4);
-    bool ok = true;
-    ImgCell mini[2 * FINE_K * FINE_K];
-    for (int q = 0; q < n; q++) {
-        int x0 = l.mx + (q & 1) * (l.qw + l.gx), y0 = l.my + (q >> 1) * (l.qh + l.gy);
-        if (g4[q]->icon[0]) {
-            if (l.qw * l.qh > (int)(sizeof mini / sizeof *mini) || !pic_icon_mini(g4[q], W, H, l.qw, l.qh, mini)) { ok = false; continue; }
-            for (int r = 0; r < l.qh; r++) memcpy(&out[(y0 + r) * W + x0], &mini[r * l.qw], (size_t)l.qw * sizeof(ImgCell));
-            continue;
-        }
-        for (int r = 0; r < l.qh; r++) for (int i = 0; i < l.qw; i++) cell_set(&out[(y0 + r) * W + x0 + i], ' ', C_BTN2, C_BTN2);
-        if (mini_letters(g4[q]->name, out, W, x0, y0, l.qw, l.qh)) continue;   /* K=4: буквы размером с обычный текст */
-        char t[16];                              /* мельче: ASCII-буквы мелким шрифтом */
-        abbr_ascii(g4[q]->name, t, l.qw < 15 ? l.qw : 15);
-        int tl = (int)strlen(t), tx = x0 + (l.qw - tl) / 2, ty = y0 + l.qh / 2;
-        for (int i = 0; i < tl; i++) cell_set(&out[ty * W + tx + i], t[i], C_WHITE, C_BTN2);
-    }
-    return ok;
-}
-/* Подпись слоя мелкой сетки: номер папки (младшие 16 бит) и содержимое плитки (серверы, значки, буквы, цвет). */
-static u64 fold_part_id(const GuildFolder *f, int fk) {
-    const Guild *g4[4];
-    int n = fold_firsts(f, g4);
-    u32 h = 2166136261u ^ fold_color(f);
-    for (int q = 0; q < n; q++) {
-        const char *ps[2] = { g4[q]->icon, g4[q]->name ? g4[q]->name : "" };
-        h = (h ^ (u32)g4[q]->id ^ (u32)(g4[q]->id >> 32)) * 16777619u;
-        for (int j = 0; j < 2; j++) for (const char *p = ps[j]; *p; p++) h = (h ^ (u8)*p) * 16777619u;
-    }
-    return (u64)h << 16 | (u64)(fk & 0xFFFF);
-}
-static bool fold_pic(u64 id, int pw, int ph, ImgCell *dst) {   /* fine_pic: плитка папки из подписи */
-    const GuildFolder *fd = NULL;
-    int n = guild_folders(&fd), fk = (int)(id & 0xFFFF), K = pw / 6;
-    if (fk >= n || K < 2 || K > FINE_K || pw != 6 * K || ph != 3 * K || fold_part_id(&fd[fk], fk) != id) return false;
-    return fold_compose(&fd[fk], K, dst);
-}
-/* Та же плитка обычными клетками (терминал и подложка под мелкой сеткой): значки 2x1 по углам. */
-static void draw_fold_tile(int y, const GuildFolder *f) {
-    FLay l = fold_lay(1);
-    g_rect(1, y, 6, 3, fold_bg(f, false));
-    const Guild *g4[4];
-    int n = fold_firsts(f, g4), bw = 6, bh = 3;
-    if (fine_on) {                               /* в окне значок заказывается один раз — в размере мелкой сетки */
-        int K = term_subcell_scale() > FINE_K ? FINE_K : term_subcell_scale();
-        if (K >= 2) { bw = 6 * K; bh = 3 * K; }
-    }
-    for (int q = 0; q < n; q++) {
-        int x = 1 + l.mx + (q & 1) * (l.qw + l.gx), yy = y + l.my + (q >> 1) * (l.qh + l.gy);
-        ImgCell mini[2];
-        if (g4[q]->icon[0]) {
-            if (pic_icon_mini(g4[q], bw, bh, 2, 1, mini)) g_imgrow(x, yy, 2, 0, mini);
-            else g_rect(x, yy, 2, 1, C_PH);     /* качается: серое место */
-            continue;
-        }
-        char t[16];
-        abbr_cut(g4[q]->name, t, sizeof t, 2);
-        g_rect(x, yy, 2, 1, C_BTN2);
-        g_ctext(x, yy, 2, t, C_WHITE, AT_B);
-    }
-}
-/* selftest: плитка папки fk в мелкой сетке K (6K x 3K клеток) и её фон; раскрыта ли папка */
-bool ui_fold_tile(int fk, int K, ImgCell *out, u32 *bg);
-bool ui_fold_tile(int fk, int K, ImgCell *out, u32 *bg) {
-    const GuildFolder *fd = NULL;
-    int n = guild_folders(&fd);
-    if (fk < 0 || fk >= n || K < 1 || K > FINE_K) return false;
-    *bg = fold_bg(&fd[fk], false);
-    return fold_compose(&fd[fk], K, out);
-}
-void ui_fold_close_all(void);                    /* selftest: все папки свёрнуты */
-void ui_fold_close_all(void) { memset(fold_open_ids, 0, sizeof fold_open_ids); rail_fcur = 0; }
-bool ui_fold_open(int fk);
-bool ui_fold_open(int fk) {
-    const GuildFolder *fd = NULL;
-    int n = guild_folders(&fd);
-    return fk >= 0 && fk < n && folder_open(fold_id(fd, fk));
-}
-/* Подсказка над папкой: её название, без названия — серверы через запятую (как в Discord). */
-static void fold_title(int fk, char *out, size_t n) {
-    const GuildFolder *fd = NULL;
-    int nf = guild_folders(&fd);
-    out[0] = 0;
-    if (fk < 0 || fk >= nf) return;
-    if (fd[fk].name && *fd[fk].name) { snprintf(out, n, "%s", fd[fk].name); return; }
-    size_t o = 0;
-    for (int q = 0; q < fd[fk].n && o + 8 < n; q++) {
-        const Guild *g = guild_find(fd[fk].gids[q]);
-        if (!g) continue;
-        int w = snprintf(out + o, n - o, "%s%s", o ? ", " : "", g->name ? g->name : "?");
-        if (w < 0 || (size_t)w >= n - o) { o = n - 1; break; }
-        o += (size_t)w;
-    }
-    if (o >= n - 1 && n > 4) {                   /* не влезло: обрезать по символу и «...» */
-        size_t k = n - 4;
-        while (k && ((unsigned char)out[k] & 0xC0) == 0x80) k--;
-        memcpy(out + k, "...", 4);
-    }
-}
-/* Элементы полосы в порядке показа: kind 0 — сервер (idx в S.guilds + 1; fk >= 0 — в развёрнутой папке),
- * 1 — плитка папки fk; gid — сервер (у плитки — первый из её серверов). */
-typedef struct { short kind, idx, fk; u64 gid; } RItem;
-static int rail_items(RItem **out) {
-    const GuildFolder *fd = NULL;
-    int nfd = guild_folders(&fd);
-    RailEnt *re;
-    int nre = guild_rail(&re), ni = 0;
-    RItem *it = xmalloc((size_t)(2 * nre + 1) * sizeof(RItem));
-    for (int i = 0; i < nre; i++) {
-        Guild *g = guild_find(re[i].gid);
-        int fk = re[i].fk;
-        if (!g) continue;
-        short idx = (short)(g - S.guilds + 1);
-        if (fk < 0 || fk >= nfd) { it[ni++] = (RItem){ 0, idx, -1, re[i].gid }; continue; }
-        if (!i || re[i - 1].fk != fk) it[ni++] = (RItem){ 1, 0, (short)fk, re[i].gid };
-        if (folder_open(fold_id(fd, fk))) it[ni++] = (RItem){ 0, idx, (short)fk, re[i].gid };
-    }
-    free(re);
-    *out = it;
-    return ni;
-}
-/* Что нарисовано на полосе (для перетаскивания): верхняя строка значка и элемент. */
-#define RH_MAX 160
-static struct { int y; RItem it; } RH[RH_MAX];
-static int nrh;
-/* Перетаскивание сервера (или папки целиком) мышью: нажатие на значке — «взят», движение с зажатой
- * левой — тащим, отпускание над полосой — guild_move. */
-static struct { bool armed, on, whole, toggled; u64 gid; int fk, x0, y0, x, y; } GD;
-typedef struct { int how; u64 ref; bool top; int line_y, box_y; } RailDrop;
-static bool fold_has(int fk, u64 g) {            /* сервер g в папке fk */
-    const GuildFolder *fd = NULL;
-    int n = guild_folders(&fd);
-    for (int q = 0; fk >= 0 && fk < n && q < fd[fk].n; q++) if (fd[fk].gids[q] == g) return true;
-    return false;
-}
-static bool fold_last(int fk, u64 g) {           /* g — последний (из пришедших) сервер папки fk */
-    const GuildFolder *fd = NULL;
-    int n = guild_folders(&fd);
-    if (fk < 0 || fk >= n) return false;
-    for (int q = fd[fk].n - 1; q >= 0; q--) if (guild_find(fd[fk].gids[q])) return fd[fk].gids[q] == g;
-    return false;
-}
-/* Куда ляжет сервер (или папка целиком) при отпускании над (x, y). Из раскрытой папки вынимают: вверх — на
- * плитку этой же папки (сервер встаёт перед папкой), вниз — в промежуток под её последним сервером (после папки),
- * или на любое место вне папки. Черта внутри папки — короткая (по значку), черта общего списка — во всю колонку. */
-static bool rail_target(int x, int y, RailDrop *d) {
-    if (x < 0 || x >= RAIL_W || !nrh) return false;
-    memset(d, 0, sizeof *d);
-    d->line_y = d->box_y = -1;
-    const int step = 4;
-    if (y < RH[0].y) { d->how = GM_BEFORE; d->ref = RH[0].it.gid; d->top = true; d->line_y = RH[0].y - 1; return true; }
-    int k = -1;
-    for (int i = 0; i < nrh; i++) if (y >= RH[i].y && y < RH[i].y + step) k = i;
-    if (k < 0) { d->how = GM_AFTER; d->ref = RH[nrh - 1].it.gid; d->top = true; d->line_y = RH[nrh - 1].y + 3; return true; }
-    const RItem *t = &RH[k].it;
-    int r = y - RH[k].y, y0 = RH[k].y;
-    d->ref = t->gid;
-    if (t->kind == 1) {                         /* плитка папки */
-        bool open = k + 1 < nrh && RH[k + 1].it.kind == 0 && RH[k + 1].it.fk == t->fk;
-        bool own = !GD.whole && fold_has(t->fk, GD.gid);   /* свой сервер на плитку своей папки — вынуть наверх */
-        if (r == 0 || (r == 1 && (GD.whole || own))) { d->how = GM_BEFORE; d->top = true; d->line_y = y0 - 1; }
-        else if (r == 1) { d->how = GM_INTO; d->box_y = y0; }
-        else if (open && !GD.whole) { d->how = GM_BEFORE; d->top = false; d->line_y = y0 + 3; }   /* в начало папки */
-        else { d->how = GM_AFTER; d->top = true; d->line_y = y0 + 3; }
-    } else if (t->fk < 0) {                     /* сервер верхнего уровня */
-        /* середина плитки - новая папка (рамка; при отпускании - окно «Новая папка»), края - перестановка */
-        if (r == 0 || (r == 1 && (GD.whole || t->gid == GD.gid))) { d->how = GM_BEFORE; d->top = true; d->line_y = y0 - 1; }
-        else if (r == 1) { d->how = GM_NEWFOLDER; d->box_y = y0; }
-        else { d->how = GM_AFTER; d->top = true; d->line_y = y0 + 3; }
-    } else {                                    /* сервер в развёрнутой папке */
-        d->top = GD.whole;
-        if (r == 0) { d->how = GM_BEFORE; d->line_y = y0 - 1; }
-        else { d->how = GM_AFTER; d->line_y = y0 + 3; }
-        if (!GD.whole && r == 3 && fold_last(t->fk, t->gid)) d->top = true;   /* промежуток под папкой — после неё */
-    }
-    return true;
-}
-static void rail_move(u64 src, bool whole, int how, u64 ref, bool top) {
-    char err[160];
-    if (!guild_move(src, whole, how, ref, top, err, sizeof err) && err[0]) ui_notice("%s", err);
-    U.dirty = true;
-}
-static void rail_arm(const Key *k, u64 gid, bool whole, int fk, bool toggled) {
-    memset(&GD, 0, sizeof GD);
-    if (!gid) return;
-    GD.armed = true;
-    GD.gid = gid; GD.whole = whole; GD.fk = fk; GD.toggled = toggled;
-    GD.x0 = GD.x = k->x; GD.y0 = GD.y = k->y;
-}
-static void rail_drag(const Key *k) {
-    if (!GD.on && (k->y != GD.y0 || k->x - GD.x0 > 1 || GD.x0 - k->x > 1)) {
-        GD.on = true;
-        if (GD.toggled) { folder_toggle(GD.fk); GD.toggled = false; }   /* папку тащат, а не открывают */
-    }
-    GD.x = k->x; GD.y = k->y;
-    U.dirty = true;
-}
-static void rail_release(const Key *k) {
-    RailDrop d;
-    if (GD.on && rail_target(k->x, k->y, &d)) {
-        if (d.how == GM_NEWFOLDER) {            /* папка - только после подтверждения в окне */
-            if (guild_find(GD.gid) && guild_find(d.ref) && GD.gid != d.ref) { fm_nf_src = GD.gid; fm_open(FM_FNEW, d.ref, 0); }
-        } else rail_move(GD.gid, GD.whole, d.how, d.ref, d.top);
-    }
-    memset(&GD, 0, sizeof GD);
-    U.dirty = true;
-}
-/* Где курсор клавиатуры на полосе: элемент rail_items (плитка папки с курсором, выбранный сервер или плитка
- * свёрнутой папки, где он); -1 — «домой». */
-static int rail_cur_pos(const RItem *it, int ni) {
-    const GuildFolder *fd = NULL;
-    guild_folders(&fd);
-    if (rail_fcur) for (int i = 0; i < ni; i++) if (it[i].kind == 1 && fold_id(fd, it[i].fk) == rail_fcur) return i;
-    for (int i = 0; i < ni; i++) if (it[i].kind == 0 && it[i].idx == U.sel_guild && U.sel_guild) return i;
-    if (U.sel_guild >= 1 && U.sel_guild <= S.nguilds)
-        for (int i = 0; i < ni; i++) if (it[i].kind == 1) for (int q = 0; q < fd[it[i].fk].n; q++) if (fd[it[i].fk].gids[q] == S.guilds[U.sel_guild - 1].id) return i;
-    return -1;
-}
-/* Up/Down в колонке серверов — по тому, что видно на полосе: серверы, плитки папок (курсор на папке сервер не
- * меняет), серверы раскрытых папок; Home/End — края. */
-static void rail_step(int d) {
-    RItem *it;
-    int ni = rail_items(&it), pos = rail_cur_pos(it, ni);
-    int np = d == -2 ? -1 : d == 2 ? ni - 1 : pos + d;
-    if (np >= ni) np = ni - 1;
-    if (np < -1) np = -1;
-    if (np >= 0 && it[np].kind == 1) {
-        const GuildFolder *fd = NULL;
-        guild_folders(&fd);
-        rail_fcur = fold_id(fd, it[np].fk);
-        U.dirty = true;
-    } else select_guild(np >= 0 ? it[np].idx : 0);
-    free(it);
-}
-/* Enter / пробел на папке — раскрыть или свернуть; Right — раскрыть, Left — свернуть (с сервера раскрытой
- * папки — свернуть её, курсор на плитку). true — клавиша съедена. */
-static bool rail_fold_key(int code) {
-    int k = fold_by_id(rail_fcur);
-    const GuildFolder *fd = NULL;
-    guild_folders(&fd);
-    if (k < 0 && code == K_LEFT && U.sel_guild >= 1 && U.sel_guild <= S.nguilds) {
-        RItem *it;
-        int ni = rail_items(&it), fk = -1;
-        for (int i = 0; i < ni; i++) if (it[i].kind == 0 && it[i].idx == U.sel_guild && it[i].fk >= 0) fk = it[i].fk;
-        free(it);
-        if (fk < 0) return false;
-        folder_toggle(fk);
-        rail_fcur = fold_id(fd, fk);
-        return true;
-    }
-    if (k < 0) return false;
-    bool open = folder_open(rail_fcur);
-    if (code == K_ENTER || (code == K_RIGHT && !open) || (code == K_LEFT && open)) folder_toggle(k);
-    return code != K_LEFT || open;
-}
-/* Alt+Up/Down в колонке серверов: сдвинуть выбранный сервер (в свёрнутой папке — папку целиком) на шаг,
- * заходя в развёрнутые папки и выходя из них на краях, как при перетаскивании. */
-static void rail_key_move(int dir) {
-    int fcur = fold_by_id(rail_fcur);
-    if (fcur < 0 && (U.sel_guild < 1 || U.sel_guild > S.nguilds)) return;
-    u64 src = fcur < 0 ? S.guilds[U.sel_guild - 1].id : 0;
-    RItem *it;
-    int ni = rail_items(&it), c = -1;
-    bool whole = false;
-    if (fcur >= 0) {                            /* курсор на папке: двигаем её целиком */
-        for (int i = 0; i < ni; i++) if (it[i].kind == 1 && it[i].fk == fcur) { c = i; src = it[i].gid; whole = true; }
-    } else for (int i = 0; i < ni; i++) if (it[i].kind == 0 && it[i].gid == src) c = i;
-    if (c < 0 && fcur < 0) {                    /* в свёрнутой папке: двигаем папку */
-        const GuildFolder *fd = NULL;
-        guild_folders(&fd);
-        for (int i = 0; i < ni && c < 0; i++) if (it[i].kind == 1) for (int q = 0; q < fd[it[i].fk].n; q++) if (fd[it[i].fk].gids[q] == src) c = i;
-        whole = true;
-    }
-    if (c < 0) { free(it); return; }
-    int fk = it[c].fk;
-    if (whole) {
-        if (dir < 0 && c > 0) rail_move(src, true, GM_BEFORE, it[c - 1].gid, true);
-        else if (dir > 0) {
-            int n = c + 1;
-            while (n < ni && it[n].kind == 0 && it[n].fk == fk) n++;
-            if (n < ni) rail_move(src, true, GM_AFTER, it[n].gid, true);
-        }
-    } else if (fk < 0) {                        /* сервер верхнего уровня */
-        if (dir < 0 && c > 0) {
-            const RItem *p = &it[c - 1];
-            if (p->kind == 0 && p->fk >= 0) rail_move(src, false, GM_AFTER, p->gid, false);   /* в конец развёрнутой папки */
-            else rail_move(src, false, GM_BEFORE, p->gid, true);
-        } else if (dir > 0 && c + 1 < ni) {
-            const RItem *n = &it[c + 1];
-            bool open = n->kind == 1 && c + 2 < ni && it[c + 2].kind == 0 && it[c + 2].fk == n->fk;
-            if (open) rail_move(src, false, GM_BEFORE, it[c + 2].gid, false);   /* в начало развёрнутой папки */
-            else rail_move(src, false, GM_AFTER, n->gid, true);
-        }
-    } else {                                    /* сервер в развёрнутой папке */
-        u64 other = 0;                          /* другой сервер той же папки */
-        for (int i = 0; i < ni; i++) if (i != c && it[i].kind == 0 && it[i].fk == fk) { other = it[i].gid; break; }
-        bool first = it[c - 1].kind == 1, last = c + 1 >= ni || !(it[c + 1].kind == 0 && it[c + 1].fk == fk);
-        if (dir < 0) {
-            if (!first) rail_move(src, false, GM_BEFORE, it[c - 1].gid, false);
-            else if (other) rail_move(src, false, GM_BEFORE, other, true);   /* выйти из папки вверх */
-            else if (c >= 2) rail_move(src, false, GM_AFTER, it[c - 2].gid, true);
-        } else {
-            if (!last) rail_move(src, false, GM_AFTER, it[c + 1].gid, false);
-            else if (other) rail_move(src, false, GM_AFTER, other, true);    /* выйти из папки вниз */
-            else if (c + 1 < ni) rail_move(src, false, GM_BEFORE, it[c + 1].gid, true);
-        }
-    }
-    free(it);
-    if (fcur >= 0) {                            /* папка без id: её номер сменился — курсор следом */
-        const GuildFolder *fd = NULL;
-        int n = guild_folders(&fd);
-        for (int k = 0; k < n; k++) for (int q = 0; q < fd[k].n; q++) if (fd[k].gids[q] == src) rail_fcur = fold_id(fd, k);
-    }
 }
 static void draw_rail(int H) {
     g_rect(0, 0, RAIL_W, H, C_RAIL);
@@ -8016,24 +8996,39 @@ static void draw_rail(int H) {
     int top = 6, step = 4;
     int vg = (H - top - step) / step;            /* значков помещается (3 строки + промежуток), снизу «+» */
     if (vg < 1) vg = 1;
-    /* №2: порядок полосы — как в Discord (guild_rail: новые сверху, дальше guild_folders); папка свёрнутая —
-     * одна плитка, развёрнутая — шапка и её серверы на подложке цвета папки */
+    /* №2: порядок полосы — серверы по порядку store; сервер из папки показывается в месте папки: свёрнутая —
+     * одна плитка папки, развёрнутая — шапка папки и её серверы на подложке цвета папки */
     const GuildFolder *fd = NULL;
-    guild_folders(&fd);
-    if (rail_fcur && fold_by_id(rail_fcur) < 0) rail_fcur = 0;   /* папки с курсором больше нет */
-    RItem *it;
-    int ni = rail_items(&it);
-    nrh = 0;
+    int nfd = guild_folders(&fd);
+    typedef struct { short kind, idx, fk; } RItem;   /* kind 0 — сервер (idx в S.guilds + 1), 1 — шапка папки fk */
+    int cap = S.nguilds + nfd + 1;              /* ревью 15 К1: каждый сервер — не больше одного раза, запись — в пределах cap */
+    RItem *it = xmalloc((size_t)cap * sizeof(RItem));
+    int ni = 0;
+    bool *done = xcalloc((size_t)(nfd > 0 ? nfd : 1), sizeof(bool));
+    bool *shown = xcalloc((size_t)(S.nguilds > 0 ? S.nguilds : 1), sizeof(bool));
+    for (int gi = 0; gi < S.nguilds; gi++) {
+        int fk = -1;
+        for (int k = 0; k < nfd && fk < 0; k++)
+            if (fd[k].n > 1 || fd[k].id) for (int q = 0; q < fd[k].n; q++) if (fd[k].gids[q] == S.guilds[gi].id) fk = k;
+        if (fk < 0) { if (!shown[gi] && ni < cap) { shown[gi] = true; it[ni++] = (RItem){ 0, (short)(gi + 1), -1 }; } continue; }
+        if (done[fk]) continue;
+        done[fk] = true;
+        if (ni < cap) it[ni++] = (RItem){ 1, 0, (short)fk };
+        if (folder_open(fd[fk].id ? fd[fk].id : -(i64)(fk + 1)))
+            for (int q = 0; q < fd[fk].n; q++)
+                for (int gj = 0; gj < S.nguilds; gj++)
+                    if (S.guilds[gj].id == fd[fk].gids[q] && !shown[gj] && ni < cap) { shown[gj] = true; it[ni++] = (RItem){ 0, (short)(gj + 1), (short)fk }; }
+    }
+    free(done);
+    free(shown);
     int selpos = -1;
     for (int i = 0; i < ni; i++) if (it[i].kind == 0 && it[i].idx == U.sel_guild) selpos = i;
     if (selpos < 0 && U.sel_guild >= 1)          /* выбранный сервер в свёрнутой папке — на её плитке */
         for (int i = 0; i < ni; i++) if (it[i].kind == 1) for (int q = 0; q < fd[it[i].fk].n; q++)
             if (U.sel_guild - 1 < S.nguilds && fd[it[i].fk].gids[q] == S.guilds[U.sel_guild - 1].id) selpos = i;
-    int seepos = selpos;                         /* что держать на виду: курсор на папке или выбранный сервер */
-    if (rail_fcur) for (int i = 0; i < ni; i++) if (it[i].kind == 1 && fold_id(fd, it[i].fk) == rail_fcur) seepos = i;
-    if (!U.guild_free && seepos >= 0) {
-        if (seepos < U.guild_scroll) U.guild_scroll = seepos;
-        if (seepos >= U.guild_scroll + vg) U.guild_scroll = seepos - vg + 1;
+    if (!U.guild_free && selpos >= 0) {
+        if (selpos < U.guild_scroll) U.guild_scroll = selpos;
+        if (selpos >= U.guild_scroll + vg) U.guild_scroll = selpos - vg + 1;
     }
     if (U.guild_scroll > ni - vg) U.guild_scroll = ni - vg;
     if (U.guild_scroll < 0) U.guild_scroll = 0;
@@ -8044,22 +9039,20 @@ static void draw_rail(int H) {
         int y = ry < 0 ? 0 : top + ry * step;
         if (pos >= ni || y + 2 >= H) break;
         last_y = y;
-        if (pos >= 0 && nrh < RH_MAX) { RH[nrh].y = y; RH[nrh].it = it[pos]; nrh++; }
         if (pos >= 0 && it[pos].kind == 1) {     /* плитка папки */
             const GuildFolder *f = &fd[it[pos].fk];
-            u32 fc = fold_color(f);
-            bool open = folder_open(fold_id(fd, it[pos].fk)), fsel = pos == selpos;
-            bool fcur = U.focus == F_GUILDS && rail_fcur && rail_fcur == fold_id(fd, it[pos].fk);
+            u32 fc = f->has_color && f->color ? f->color : 0x5865f2u;
+            bool open = folder_open(f->id ? f->id : -(i64)(it[pos].fk + 1)), fsel = pos == selpos;
             int ment = 0;
             bool unr = false;
             for (int q = 0; q < f->n; q++) { int mm = 0; Guild *gg = guild_find(f->gids[q]); if (gg && guild_unread(gg->id, &mm)) unr = true; ment += mm; }
-            g_rect(1, y, 6, 3, fold_bg(f, open));
+            g_rect(1, y, 6, 3, mix(fc, C_RAIL, open ? 170 : 120));
             if (open) g_ctext(1, y + 1, 6, "v", C_WHITE, AT_B);
             else {
-                /* мини-значки 2x2; в окне поверх — та же плитка мелкой сеткой */
-                draw_fold_tile(y, f);
-                u64 pid = fold_part_id(f, it[pos].fk);
-                for (int r = 0; r < 3; r++) strip_part(G_RAIL, 1, y + r, 6, 3, r, PK_FOLDER, pid);
+                char t2[8];
+                snprintf(t2, sizeof t2, "%d", f->n);
+                for (int r = 0; r < 3; r++) { g_ch(1, y + r, '[', fc, AT_B); g_ch(6, y + r, ']', fc, AT_B); }
+                g_ctext(2, y + 1, 4, t2, C_WHITE, AT_B);
                 if (fsel) g_rect(0, y, 1, 3, C_WHITE);
                 else if (unr) g_rect(0, y + 1, 1, 1, C_WHITE);
                 if (ment) {
@@ -8070,12 +9063,7 @@ static void draw_rail(int H) {
                     g_text(RAIL_W - 1 - bw, y + 2, mb, bw, C_WHITE, AT_B);
                 }
             }
-            if (fcur) {                          /* курсор клавиатуры на папке: черта снизу и «>» слева */
-                g_fgset(1, y + 2, 6, C_WHITE, AT_B | AT_U);
-                if (!fsel) g_ch(0, y + 1, '>', C_WHITE, AT_B);
-            }
             hit_add(1, y, 6, 3, A_FOLDER, 0, it[pos].fk, HV_ICON);
-            U.hit[U.nhit - 1].tip = T_FOLDER;
             if (open) for (int r = 3; r < step && y + r < H; r++) g_rect(1, y + r, 6, 1, mix(fc, C_RAIL, 200));
             continue;
         }
@@ -8103,7 +9091,13 @@ static void draw_rail(int H) {
             if (sel) g_rect(1, y, 6, 3, C_SEL);
             for (int r = 0; r < 3; r++) g_text(1, y + r, home[r], 6, sel ? C_WHITE : C_TEXT, AT_B);
         } else if (g->icon[0]) {
-            bool pic = pic_icon(g, 6, 3, ic);
+#ifdef ASTRA_VIDEO
+            bool rast = giv_ok() && ic_raster_at(1, y, 6, 3, g->id, bg_at(1, y));
+#else
+            bool rast = false;
+#endif
+            bool pic = !rast && pic_icon(g, 6, 3, ic);
+            if (!rast)
             for (int r = 0; r < 3; r++) {
                 if (pic) { g_imgrow(1, y + r, 6, r, ic); strip_part(G_RAIL, 1, y + r, 6, 3, r, PK_ICON, g->id); }
                 else g_rect(1, y + r, 6, 1, C_PH);   /* качается: серый квадрат без букв */
@@ -8114,7 +9108,7 @@ static void draw_rail(int H) {
             for (int r = 0; r < 3; r++) { g_ch(1, y + r, '[', C_MUTED, AT_B); g_ch(6, y + r, ']', C_MUTED, AT_B); }
             g_ctext(2, y + 1, 4, lab, tc, AT_B);
         }
-        if (sel && U.focus == F_GUILDS && !rail_fcur) g_fgset(1, y + 2, 6, C_WHITE, AT_B | AT_U);
+        if (sel && U.focus == F_GUILDS) g_fgset(1, y + 2, 6, C_WHITE, AT_B | AT_U);
         /* «пилюля» слева: выбран — во всю высоту значка, непрочитанное — маленькая */
         if (sel) g_rect(0, y, 1, 3, C_WHITE);
         else if (unread) g_rect(0, y + 1, 1, 1, C_WHITE);
@@ -8129,13 +9123,6 @@ static void draw_rail(int H) {
         if (!g) U.hit[U.nhit - 1].tip = T_HOME;
     }
     free(it);
-    RailDrop dd;
-    if (GD.on && rail_target(GD.x, GD.y, &dd)) {   /* куда ляжет перетаскиваемый: черта или рамка */
-        bool inner = !dd.top && dd.how != GM_INTO;   /* место внутри папки — короткая черта по значку */
-        if (dd.line_y >= 0 && dd.line_y < H) g_rect(inner ? 2 : 0, dd.line_y, inner ? 4 : RAIL_W - 1, 1, C_WHITE);
-        /* рамка - по бокам значка (столбцы 0 и 7): поверх картинки значка (окно) скобки не видны; фон - колонки (не «пилюля», не бейдж) */
-        if (dd.box_y >= 0) for (int r = 0; r < 3 && dd.box_y + r < H; r++) { g_rect(0, dd.box_y + r, 1, 1, C_RAIL); g_rect(7, dd.box_y + r, 1, 1, C_RAIL); g_ch(0, dd.box_y + r, '[', C_WHITE, AT_B); g_ch(7, dd.box_y + r, ']', C_WHITE, AT_B); }
-    }
     /* «+» добавить сервер: серый квадрат с зелёным плюсом */
     int py = last_y + step;
     if (py + 2 < H) {
@@ -8374,7 +9361,21 @@ static int draw_sidebar(int sx, int sw0, int H, const VoiceStatus *vs) {
     g_uline(sx, user_top - 1, sw);
     /* ---- панель пользователя: аватар 4x2 со статусом, имя, статус, мик / наушники / шестерёнка ---- */
     const char *me = S.me_name && *S.me_name ? S.me_name : TR("вы");
-    for (int r = 0; r < 2; r++) { g_avatar(sx + 1, user_top + r, 4, 2, r, S.me_id, me); strip_part(G_PANEL, sx + 1, user_top + r, 4, 2, r, PK_AVR, S.me_id); }
+    /* Свой аватар — тем же путём, что аватары списков: растровый слот заявляется сразу при рисовке,
+     * не в общем потоке слоёв (иначе панель с низким приоритетом могла не попасть в 20 слотов кадра
+     * и оставалась крупными клетками 4x2). Фон вокруг круга — панель, а не пиксель аватара: иначе
+     * поля вписывания растягивали аватар на всю высоту клеток. */
+    u32 av_bg = bg_at(sx + 1, user_top);
+    bool av_rast = false;
+#ifdef ASTRA_VIDEO
+    av_rast = fine_on && av_raster_at(sx + 1, user_top, 4, 2, S.me_id, av_bg);
+#else
+    (void)av_bg;
+#endif
+    for (int r = 0; r < 2; r++) {
+        g_avatar(sx + 1, user_top + r, 4, 2, r, S.me_id, me);
+        if (!av_rast) strip_part(G_PANEL, sx + 1, user_top + r, 4, 2, r, PK_AVR, S.me_id);
+    }
     char gst[128];
     deco_ascii(gw_status_text(), gst, sizeof gst);
     bool online = O.demo || (S.ready && (!gst[0] || !strcmp(gst, "в сети")));
@@ -8511,19 +9512,6 @@ static void wv_step(int d) {                    /* Alt+стрелки: сосе�
     for (int i = 0; i < n; i++) if (WV.cam ? WV.sk[i] && WV.su[i] == WV.cam : !WV.sk[i] && WV.su[i] == WS.user) cur = i;
     if (n > 0) wv_pick(cur < 0 ? 0 : (cur + d + n) % n);
 }
-/* Громкость звука смотримой трансляции (отдельно от голоса стримера): d = -1/+1 — шаг 10 %, 0 — 100 %. */
-static void wv_svol(int d) {
-    u64 u = WS.user;
-    if (WV.cam || WS.phase == GW_OFF || !u) return;
-    voice_stream_volume_set(u, d ? voice_stream_volume(u) + d * 0.1f : 1.0f);
-    U.dirty = true;
-}
-static void wv_smute(void) {
-    u64 u = WS.user;
-    if (WV.cam || WS.phase == GW_OFF || !u) return;
-    voice_stream_mute_set(u, !voice_stream_muted(u));
-    U.dirty = true;
-}
 static bool wv_key(const Key *k) {
     bool alt = k->alt && !k->ctrl;
     if (k->code == K_ESC && WV.full && !WV.chat && !U.menu && !U.card_uid && !U.ep && !U.qs && !FM.id) { WV.full = false; U.full = U.dirty = true; return true; }
@@ -8532,13 +9520,6 @@ static bool wv_key(const Key *k) {
         u32 c = k->ch;
         if (c == 'w' || c == 'W' || c == 0x446 || c == 0x426) { WV.chat = !WV.chat; WV.ch = S.open_ch; WV.gd = U.sel_guild; U.full = U.dirty = true; return true; }   /* ц */
         if ((c == 'f' || c == 'F' || c == 0x430 || c == 0x410) && !WV.chat) { WV.full = !WV.full; U.full = U.dirty = true; return true; }   /* а */
-        /* звук трансляции: Alt+- / Alt+= (Alt++) — громкость, Alt+0 — 100 %, Alt+M (Alt+ь) — вкл/выкл */
-        if (!WV.cam && WS.phase != GW_OFF) {
-            if (c == '-' || c == '_') { wv_svol(-1); return true; }
-            if (c == '=' || c == '+') { wv_svol(1); return true; }
-            if (c == '0') { wv_svol(0); return true; }
-            if (c == 'm' || c == 'M' || c == 0x44C || c == 0x42C) { wv_smute(); return true; }
-        }
     }
     return false;
 }
@@ -8547,28 +9528,6 @@ static void wv_rbtn(int *right, const char *t, int style, int id, int tip) {   /
     *right -= w;
     if (g_button(*right, 0, t, w, style, id)) U.hit[U.nhit - 1].tip = (u8)tip;
     *right -= 1;
-}
-/* строка под видео: «Звук трансляции: 80 % [-10 %] [+10 %] [100 %] [Выкл. звук]     Alt+- Alt+= Alt+M» */
-static void wv_svol_row(int x, int w, int y) {
-    u64 u = WS.user;
-    bool m = voice_stream_muted(u), narrow = w < 72;
-    int pc = (int)(voice_stream_volume(u) * 100 + 0.5f), r = x + w - 1, px = x + 1;
-    char val[48];
-    if (m) snprintf(val, sizeof val, "%s (%d %%)", TR("выкл."), pc);
-    else snprintf(val, sizeof val, "%d %%", pc);
-    px += g_text(px, y, narrow ? TR("Звук:") : TR("Звук трансляции:"), r - px, C_MUTED, AT_B) + 1;
-    if (r - px > 0) px += g_text(px, y, val, r - px, m ? C_RED : C_WHITE, AT_B) + 1;
-    struct { const char *t; int id, tip; bool on; } b[] = {
-        { TR("-10 %"), B_WSV_DN, T_WSVOL, true }, { TR("+10 %"), B_WSV_UP, T_WSVOL, true },
-        { TR("100 %"), B_WSV_0, T_WSVOL, pc != 100 }, { m ? TR("Вкл. звук") : TR("Выкл. звук"), B_WSV_MUTE, T_WSMUTE, true },
-    };
-    for (int i = 0; i < 4; i++) {
-        if (!b[i].on || vw(b[i].t) + 4 > r - px) continue;
-        px += g_button(px, y, b[i].t, r - px, i == 3 && m ? 1 : 0, b[i].id) + 1;
-        U.hit[U.nhit - 1].tip = (u8)b[i].tip;
-    }
-    const char *hint = "Alt+- Alt+= Alt+M";
-    if (!narrow && r - px > vw(hint) + 2) g_rtext(r - 1, y, hint, vw(hint), C_MUTED, 0);
 }
 static void draw_watch(int x, int w, int H) {
     g_rect(x, 0, w, H, C_FEED);
@@ -8579,6 +9538,16 @@ static void draw_watch(int x, int w, int H) {
     wv_rbtn(&right, narrow ? "x" : TR("Выйти"), 2, B_WATCH_STOP, T_WSTOP);
     wv_rbtn(&right, WV.full ? (narrow ? "][" : TR("Обычный вид")) : (narrow ? "[ ]" : TR("Во весь экран")), 0, B_WATCH_FULL, T_WFULL);
     wv_rbtn(&right, narrow ? "#" : TR("Чат"), 0, B_WATCH_CHAT, T_WCHAT);
+    if (!WV.cam) {                              /* звук трансляции: СВОЙ ключ (voice_stream_volume) — не голос участника */
+        float sv = voice_stream_volume(who);
+        wv_rbtn(&right, sv > 0.005f ? "<))" : "<x)", sv > 0.005f ? 0 : 2, B_WATCH_VMUTE, T_WMUTE);
+        wv_rbtn(&right, narrow ? "+" : "[+]", 0, B_WATCH_VUP, T_WVOL);
+        char vt[8];
+        snprintf(vt, sizeof vt, "%d%%", (int)(sv * 100 + 0.5f));
+        int vtw = vw(vt);
+        if (right - vtw - 2 > x + 24) { right -= vtw; g_text(right, 0, vt, vtw, C_MUTED, 0); right -= 1; }
+        wv_rbtn(&right, narrow ? "-" : "[-]", 0, B_WATCH_VDN, T_WVOL);
+    }
     char *nm = san(wv_uname(who), true);
     g_text(x + 1, 0, "[>]", 3, C_MUTED, AT_B);
     int px = x + 5;
@@ -8625,10 +9594,6 @@ static void draw_watch(int x, int w, int H) {
     int vx = x + 1, vy = y + 1, vwd = w - 2, vh = H - 2 - vy;
     if (vh < 1) vh = 1;
     g_rect(vx, vy, vwd, vh, 0x000000u);
-    if (!WV.cam && WS.phase != GW_OFF && WS.user) {
-        hit_add(vx, vy, vwd, vh, A_AR_WATCH, 0, 0, 0);   /* колесо над видео — громкость звука трансляции */
-        if (H - 2 > vy) wv_svol_row(x, w, H - 2);
-    }
     int cy = vy + vh / 2;
     if (WV.cam) cu_frame(vx, vy, vwd, vh, WV.cam);   /* камера крупно: окно отдаёт полный кадр под размер области */
     else if (WS.phase == GW_FAILED) {
@@ -8647,8 +9612,8 @@ static void draw_watch(int x, int w, int H) {
     } else {
         if (!WS.vpkts) g_ctext(vx, cy, vwd, TR("Ждём первый кадр..."), C_MUTED, 0);
         else if (O.demo) g_ctext(vx, cy, vwd, TR("демо: здесь будет видео трансляции"), C_MUTED, 0);
-        /* растр поверх клеток закрыл бы меню, карточки и окна — пока они открыты, видео прячется */
-        bool cover = U.menu || U.pick || U.card_uid || U.ep || U.qs || FM.id || IV.on || AVB.uid || tm_on || rules_on || upd_on || CSEL.on;
+        /* растр поверх клеток закрыл бы меню, карточки, окна и окно входящего звонка — пока они открыты, видео прячется */
+        bool cover = U.menu || U.pick || U.card_uid || U.ep || U.qs || FM.id || IV.on || AVB.uid || tm_on || rules_on || upd_on || CSEL.on || S.call.ringing;
         if (!cover) g_video_area(vx, vy, vwd, vh);
     }
     draw_status(x, x + w, H - 1);
@@ -8663,20 +9628,40 @@ static void draw_main(int W, int H) {
     if (sw > (PW.side ? W / 2 : 34)) sw = PW.side ? W / 2 : 34;
     int sx = RAIL_W, cx = sx + sw, cw = W - cx;
 #ifdef ASTRA_VIDEO
-    if (wv_on() && !WV.chat && (S.open_ch != WV.ch || U.sel_guild != WV.gd)) WV.chat = true;   /* ушли в другой канал — к чату */
+
     {
         cu_areas = 0; cu_anim = false;
         Channel *oc0 = chan_find(S.open_ch);      /* своя плитка будет в центре — предпросмотр в колонке не нужен */
         cu_center = cu_on() && oc0 && is_voice(oc0) && vs.phase != VS_IDLE && vs.channel_id == oc0->id && !(wv_on() && !WV.chat);
         if (WV.cam == S.me_id && !WV.chat && cu_on()) cu_center = true;   /* себя смотрим крупно — в колонке не дублировать */
     }
-    if (wv_on() && !WV.chat) {                   /* просмотр трансляции или камеры: панель видео вместо центра */
+    if (wv_on()) {                              /* просмотр трансляции или камеры: слева видео, справа чат */
+        int chw = WV.chat && cw >= 60 ? cw * 40 / 100 : 0;
+        if (chw && chw < 33) chw = 33;
+        if (chw > 46) chw = 46;
+        int vw0 = cw - chw;
         if (WV.full || cw < 44) draw_watch(0, W, H);
         else {
             draw_rail(H);
             draw_sidebar(sx, sw, H, &vs);
             hit_add(cx - 1, 1, 1, H - 3, A_SPLIT, 0, 0, HV_ACC);
-            draw_watch(cx, cw, H);
+            draw_watch(cx, vw0, H);
+            if (chw) {                          /* чат канала рядом с видео: демонстрация не закрывается */
+                int px = cx + vw0;
+                for (int y = 0; y < H; y++) g_ch(px, y, '|', C_LINE, 0);
+                px++; chw--;
+                g_rect(px, 0, chw, H, C_FEED);
+                Channel *oc = chan_find(S.open_ch);
+                if (oc) {
+                    char lab[96];
+                    chan_label(oc, lab, sizeof lab);
+                    g_text(px + 1, 0, oc->type == CH_DM ? "@" : "#", 1, C_MUTED, AT_B);
+                    g_texte(px + 3, 0, lab, chw - 8, C_WHITE, AT_B);
+                    g_icon_btn(px + chw - 3, 0, "x", C_TEXT, B_CHATX, T_CHATX);
+                    g_uline(px, 0, chw);
+                    draw_chat(px, chw, H, oc, true);
+                }
+            }
         }
         if (U.menu) draw_menu(MENU_LEFT(U.menu_kind) ? sx : cx, 1, MENU_LEFT(U.menu_kind) ? W - sx : cw, H - 1);
         if (U.pick) draw_picker(W, H, sx + sw - 4, 5);
@@ -8741,7 +9726,7 @@ static void draw_main(int W, int H) {
     if (srw > 56) srw = 56;
     if (srw && cw - srw < 50) srw = cw;          /* лента уже 50 клеток нечитаема — панель на весь центр */
     U.rp_full = srw && srw == cw;
-    int memw = !srw && oc && oc->guild_id && !U.members_off && W >= 100 ? (PW.memb ? PW.memb : W * 18 / 100) : 0;
+    int memw = !srw && oc && (oc->guild_id || oc->type == CH_GROUP) && !U.members_off && W >= 100 ? (PW.memb ? PW.memb : W * 18 / 100) : 0;
     if (memw > 28 && !PW.memb) memw = 28;
     if (memw > cw - 40) memw = cw - 40 > 0 ? cw - 40 : 0;
     int fw = cw - memw - srw;
@@ -9733,9 +10718,7 @@ void ui_startup_direct_set(bool on) { startup_direct_set(on); }
  * наибольшим приоритетом в пределах SEND_BYTES. Картинки для отправляемых слоёв запрашиваются у img.c в
  * каждом кадре (кэша нет: что не запросили — забыто); слой уходит в поток, только если он новый, сдвинулся
  * или его строки перерисованы (окно его сняло). Картинка ещё качается — слой не шлём (видны обычные клетки). */
-#define FINE_MAXW (FINE_K * 48)
-#define FINE_MAXH (FINE_K * 40)
-typedef struct { int oi, x, y, w, h, prio; } Cand;
+typedef struct { int oi, x, y, w, h, prio, k; } Cand;   /* k — масштаб слоя: у крупного превью/просмотра меньше, чем у окна */
 /* Клетка (x, y) под картинкой части слоя? */
 static bool part_covers(const Ovl *o, int x, int y) {
     for (int q = 0; q < o->np; q++) {
@@ -9788,7 +10771,7 @@ static bool fine_pic(int kind, u64 id, int pw, int ph, u32 under, ImgCell *dst) 
         }
         if (fcache[i].age < fcache[lru].age) lru = i;
     }
-    bool ok = kind == PK_AVR ? pic_avatar(id, pw, ph, true, under, dst) : kind == PK_FOLDER ? fold_pic(id, pw, ph, dst) : pic_icon(guild_find(id), pw, ph, dst);
+    bool ok = kind == PK_AVR ? pic_avatar(id, pw, ph, true, under, dst) : pic_icon(guild_find(id), pw, ph, dst);
     if (!ok || n > 24 * 12 * 2) return ok;      /* качается — не запоминаем; крупное (логотип) — тоже */
     if (!fcache[lru].px || (size_t)fcache[lru].w * (size_t)fcache[lru].h < n) { free(fcache[lru].px); fcache[lru].px = xmalloc(n * sizeof(ImgCell)); }
     memcpy(fcache[lru].px, dst, n * sizeof(ImgCell));
@@ -9797,6 +10780,328 @@ static bool fine_pic(int kind, u64 id, int pw, int ph, u32 under, ImgCell *dst) 
     return true;
 }
 static void fine_cache_drop(void) { for (int i = 0; i < FC_N; i++) { free(fcache[i].px); fcache[i].px = NULL; fcache[i].age = 0; } }
+
+/* ---- диагностика: почему картинка пошла мелкой сеткой, а не пикселями (причины отказа раstra) ---- */
+static bool menu_olap(int x, int y, int w, int h) {
+    return Qr_menu_w > 0 && x < Qr_menu_x + Qr_menu_w && Qr_menu_x < x + w &&
+           y < Qr_menu_y + Qr_menu_h && Qr_menu_y < y + h;
+}
+#ifdef ASTRA_VIDEO
+/* ---- растровые превью ленты (окно): пиксели вместо клеток ----
+ * Превью заявляется слоту gui_grid.c (giv_pic) — бэкенд blit'ит его настоящими пикселями клетки
+ * в клетку, без блочности слоя мелкой сетки. Пока картинка качается (или слоты заняты) — 0:
+ * рисуется слоем, как раньше. Буферы-пулы по числу слотов (GIV_PICS gui_grid.c): img.c кэширует
+ * вписанный растр по указателю dst (img_bgra -> bg_ready), поэтому у буфера тэг (url, размер, фон):
+ * чужой картинке тот же буфер не отдаётся — свежий указатель гарантирует честную пересборку. */
+#define PIC_POOL 48                              /* как GIV_PICS в gui_grid.c (превью + аватары ленты и списков) */
+#define PIC_BYTES (24u << 20)                    /* суммарный предел буферов пула: строгий контроль памяти при большом числе растров */
+static struct { u32 *buf; size_t cap; char url[2048]; int dw, dh; u32 bar; unsigned used; } picpool[PIC_POOL];
+static size_t s_pic_bytes;
+static void picpool_drop(void) {
+    for (int i = 0; i < PIC_POOL; i++) {
+        if (picpool[i].buf) { wipe(picpool[i].buf, picpool[i].cap); free(picpool[i].buf); }
+        picpool[i].buf = NULL;
+        picpool[i].cap = 0;
+        picpool[i].url[0] = 0;
+        picpool[i].dw = picpool[i].dh = 0;
+        picpool[i].bar = 0;
+        picpool[i].used = 0;
+    }
+    s_pic_bytes = 0;
+    img_bg_inval();                             /* все адреса буферов ушли — кэш вписывания недействителен */
+}
+/* Демо (--demo без сети): тот же синтез, что рисует клетки (pic_attach -> synth_eval), но сразу
+ * в пиксели области — в окне превью тоже чистое, а не мыльное. */
+static bool pic_demo_bgra(const char *url, int pw, int ph, u32 *dst) {
+    bool meme = strstr(url, "meme") != NULL;
+    int kind = meme ? SY_MEME : strstr(url, "face") ? SY_AVATAR : SY_PHOTO;
+    u64 seed = 0;
+    for (const char *p = url; *p; p++) seed = seed * 131 + (unsigned char)*p;
+    for (int y = 0; y < ph; y++) {
+        u32 *row = dst + (size_t)y * pw;
+        for (int x = 0; x < pw; x++) {
+            float L, r, g, b;
+            synth_eval(seed, kind, x, y, ((float)x + 0.5f) / (float)pw, ((float)y + 0.5f) / (float)ph, &L, &r, &g, &b);
+            if (L < 0) L = 0;
+            if (L > 1) L = 1;
+            int ri = (int)(L * r * 255.f), gi = (int)(L * g * 255.f), bi = (int)(L * b * 255.f);
+            if (ri > 255) ri = 255;
+            if (gi > 255) gi = 255;
+            if (bi > 255) bi = 255;
+            row[x] = 0xff000000u | (u32)ri << 16 | (u32)gi << 8 | (u32)bi;
+        }
+    }
+    return true;
+}
+/* Буфер пула под тэг (url или av:uid, размер, фон): совпал — тот же (кэш img.c честный), нет —
+ * свежий: пустой слот, иначе самый давно не использованный (LRU). Суммарные байты — не больше
+ * PIC_BYTES: перед выделением высвобождается старьё (не заявленное в этом кадре), не влезло — -1. */
+static int pic_buf(const char *tag, int pw, int ph, u32 bar) {
+    int pi = -1, fi = -1, lu = -1;
+    for (int i = 0; i < PIC_POOL; i++) {
+        if (picpool[i].buf && picpool[i].dw == pw && picpool[i].dh == ph && picpool[i].bar == bar && !strcmp(picpool[i].url, tag)) {
+            picpool[i].used = frame_no;
+            return i;
+        }
+        if (!picpool[i].buf) { if (fi < 0) fi = i; continue; }
+        if (lu < 0 || picpool[i].used < picpool[lu].used) lu = i;
+    }
+    pi = fi >= 0 ? fi : lu;
+    if (pi == lu && picpool[lu].used == frame_no) return -1;   /* все слоты заявлены в этом кадре — клетки */
+    size_t need = (size_t)pw * (size_t)ph * 4;
+    size_t have = s_pic_bytes - (picpool[pi].buf ? picpool[pi].cap : 0);
+    if (have + need > PIC_BYTES) {              /* не влезает: высвободить не заявленное в этом кадре */
+        for (int i = 0; i < PIC_POOL && have + need > PIC_BYTES; i++) {
+            if (i == pi || !picpool[i].buf || picpool[i].used == frame_no) continue;
+            wipe(picpool[i].buf, picpool[i].cap); free(picpool[i].buf);
+            have -= picpool[i].cap;
+            picpool[i].buf = NULL; picpool[i].cap = 0; picpool[i].url[0] = 0;
+            picpool[i].dw = picpool[i].dh = 0; picpool[i].bar = 0; picpool[i].used = 0;
+        }
+        if (have + need > PIC_BYTES) return -1; /* и после чистки не влезает — клетки (слой), как раньше */
+    }
+    if (picpool[pi].buf) {
+        wipe(picpool[pi].buf, picpool[pi].cap); free(picpool[pi].buf);
+        picpool[pi].buf = NULL;
+        picpool[pi].cap = 0;
+    }
+    s_pic_bytes = have;
+    img_bg_inval();                             /* перевыделение: recycled-адрес мог совпасть со старым */
+    picpool[pi].buf = xmalloc(need);
+    if (!picpool[pi].buf) { picpool[pi].cap = 0; picpool[pi].dw = picpool[pi].dh = 0; return -1; }
+    picpool[pi].cap = need;
+    snprintf(picpool[pi].url, sizeof picpool[pi].url, "%s", tag);
+    picpool[pi].dw = pw;
+    picpool[pi].dh = ph;
+    picpool[pi].bar = bar;
+    picpool[pi].used = frame_no;
+    s_pic_bytes += need;
+    return pi;
+}
+/* Диагностика: почему картинка пошла мелкой сеткой, а не пикселями (причины отказа раstra). */
+static int Qr_ok, Qr_st, Qr_hold, Qr_px, Qr_slot, Qr_load, Qr_giv, Qr_gif;
+static int Qr_att, Qr_att2, Qr_att3, Qr_att4, Qr_attbad, Qr_attskip;   /* слои вложений: сколько и на каком k */
+/* 1 — превью o заявлено растром (слой мелкой сетки для него не нужен); 0 — клетками, как раньше.
+ * url «av:<uid>» — аватар (круг; bar — фон вокруг круга): img_avatar_bgra, у картинок — img_bgra.
+ * «st:<id>:<fmt>» — стикер: настоящий растр (img_sticker_bgra); Lottie (fmt 3) — живой растр
+ * (img_sticker_live: кадры рендерятся по требованию). */
+static void anim_slot_note(const char *url, int x, int y, int w, int h, int pw, int ph, int pi);
+static void anim_slot_note_partial(const char *url, int x, int y, int w, int h, int pw, int ph, int pi, int cpi, int fpw, int fph, int cy);
+static bool att_raster(Ovl *o, int w, int h) {
+    bool st = o->url && !strncmp(o->url, "st:", 3);
+    u64 stid = st ? (u64)strtoull(o->url + 3, NULL, 10) : 0;
+    unsigned stfmt = 1;
+    bool anim2 = false;                          /* анимированный APNG/GIF: сначала пробуем настоящие пиксели */
+    if (st) {
+        const char *cl = strchr(o->url + 3, ':');
+        if (cl) stfmt = (unsigned)strtoul(cl + 1, NULL, 10);
+        anim2 = stfmt == 2;
+    } else if (o->url && img_url_gif(o->url)) anim2 = true;
+    if (anim2) Qr_gif++;
+    bool av = o->url && !strncmp(o->url, "av:", 3);
+    u64 avuid = av ? (u64)strtoull(o->url + 3, NULL, 10) : 0;
+    if (!av && !st && (!img_allowed(o->url) || img_hold())) { Qr_hold++; return false; }
+    if ((av || st) && img_hold()) { Qr_hold++; return false; }
+    if (av && avatar_hold(avuid)) { Qr_hold++; return false; }
+    int pw = 0, ph = 0;
+    giv_px_size(w, h, &pw, &ph);
+    if (pw < 1 || ph < 1 || (i64)pw * ph > PIC_PX) { Qr_px++; return false; }
+    u32 bar = av ? C_IVBG : C_FEED;
+    /* буфер с тэгом: тот же url+размер — тот же буфер (кэш img.c честный), другой — свежий (LRU пула) */
+    int pi = pic_buf(o->url, pw, ph, bar);
+    if (pi < 0) { Qr_slot++; return false; }      /* некуда (слоты/байты): клетки (слой), как раньше */
+    int r;
+    if (O.demo) r = pic_demo_bgra(o->url, pw, ph, picpool[pi].buf) ? IMG_BG_NEW : IMG_BG_NONE;
+    else if (av) r = img_avatar_bgra(avuid, avuid && avuid == av_ovr_id ? av_ovr_hash : user_avatar(avuid), pw, ph, bar, picpool[pi].buf);
+    else if (st) r = stfmt == 3 ? img_sticker_live(stid, stfmt, pw, ph, bar, picpool[pi].buf)
+                                : stfmt == 2 ? img_anim_bgra(o->url, pw, ph, bar, picpool[pi].buf)
+                                             : img_sticker_bgra(stid, stfmt, pw, ph, bar, picpool[pi].buf);
+    else if (anim2) r = img_anim_bgra(o->url, pw, ph, bar, picpool[pi].buf);
+    else r = img_bgra(o->url, o->dw, o->dh, pw, ph, bar, picpool[pi].buf);
+    if (r == IMG_BG_NONE) { Qr_load++; return false; }   /* качается — клетки (слой), придёт — растр */
+    if (giv_pic(o->x, o->y, w, h, picpool[pi].buf, pw, ph) < 0) { Qr_giv++; return false; }
+    if (st ? (stfmt == 2 || stfmt == 3) : anim2) anim_slot_note(o->url, o->x, o->y, w, h, pw, ph, pi);   /* для лёгкого обновления кадров */
+    Qr_ok++;
+    return true;
+}
+/* Частично видимый слой (верх/низ картинки за краем ленты): кадр анимации живёт в размере
+ * целого слоя (один ключ K_BG/PixAnim на url, без размеров при прокрутке), а giv_pic требует
+ * буфер ровно на видимую область — режем из полного кадра полосу видимых строк в отдельный
+ * буфер пула (тэг «cp:<отступ>:<высота>:<url>»). Пока грузится — false (плашка). */
+static bool att_raster_partial(Ovl *o, int w, int h) {
+    if (!o || !o->url || !o->url[0] || o->w < 1 || o->ph < 1 || w != o->w || h < 1 ||
+        o->r0 < 0 || o->r0 + h > o->ph) return false;
+    bool st = !strncmp(o->url, "st:", 3);
+    bool anim = false;
+    if (st) {
+        const char *cl = strchr(o->url + 3, ':');
+        unsigned fmt = cl ? (unsigned)strtoul(cl + 1, NULL, 10) : 1;
+        if (fmt != 2) return false;               /* Lottie — только целиком */
+        if (img_hold()) return false;
+        anim = true;
+    } else {
+        anim = img_url_gif(o->url);
+        if (!anim && !o->ro) return false;        /* статика — только по настройке «картинки в чате» */
+        if (!img_allowed(o->url) || img_hold()) return false;
+    }
+    int fpw = 0, fph = 0, vpw = 0, vph = 0;
+    giv_px_size(o->w, o->ph, &fpw, &fph);
+    giv_px_size(w, h, &vpw, &vph);
+    if (fpw < 1 || fph < 1 || vpw < 1 || vph < 1 || vpw != fpw || (i64)fpw * fph > PIC_PX) return false;
+    int cw = 1, ch = 1;
+    giv_px_size(1, 1, &cw, &ch);
+    if (cw < 1 || ch < 1) return false;
+    int cy = o->r0 * ch;
+    if (cy < 0 || cy + vph > fph) return false;
+    int pi = pic_buf(o->url, fpw, fph, C_FEED);
+    if (pi < 0) { Qr_slot++; return false; }
+    int r;
+    if (anim) r = img_anim_bgra(o->url, fpw, fph, C_FEED, picpool[pi].buf);
+    else r = img_bgra(o->url, o->dw, o->dh, fpw, fph, C_FEED, picpool[pi].buf);
+    if (r == IMG_BG_NONE) { Qr_load++; return false; }
+    picpool[pi].used = frame_no;                  /* полный буфер заявлен в этом кадре — не вытеснять */
+    char tag[2100];
+    snprintf(tag, sizeof tag, "cp:%d:%d:%s", cy, vph, o->url);
+    int cpi = pic_buf(tag, vpw, vph, C_FEED);
+    if (cpi < 0) { Qr_slot++; return false; }
+    memcpy(picpool[cpi].buf, picpool[pi].buf + (size_t)cy * (size_t)fpw, (size_t)vpw * (size_t)vph * 4);
+    if (giv_pic(o->x, o->y, w, h, picpool[cpi].buf, vpw, vph) < 0) { Qr_giv++; return false; }
+    if (anim) anim_slot_note_partial(o->url, o->x, o->y, w, h, vpw, vph, pi, cpi, fpw, fph, cy);
+    Qr_ok++;
+    return true;
+}
+/* --- анимация растра без полной перерисовки: реестр слотов последнего кадра ---
+ * Кадр анимации меняется часто, а интерфейс вокруг — нет. Обновляем только буферы слотов
+ * (giv_pic) и заявляем их области: без draw_main и без потока мелкой сетки. Реестр
+ * пересобирается на каждом полном кадре; если слот пула успели вытеснить, честно
+ * откатываемся к полной перерисовке. */
+typedef struct { char url[2048]; int x, y, w, h, pw, ph, pi; int fpw, fph, cy, cpi; } AnimSlot;   /* url целиком: подписанные ссылки Discord длиннее 95 символов */
+#define ANIM_SLOTS 16
+static AnimSlot s_as[ANIM_SLOTS];
+static int s_nas;
+static void anim_slot_note(const char *url, int x, int y, int w, int h, int pw, int ph, int pi) {
+    if (s_nas >= ANIM_SLOTS) return;
+    AnimSlot *a = &s_as[s_nas++];
+    memset(a, 0, sizeof *a);
+    snprintf(a->url, sizeof a->url, "%s", url ? url : "");
+    a->x = x; a->y = y; a->w = w; a->h = h; a->pw = pw; a->ph = ph; a->pi = pi;
+}
+static void anim_slot_note_partial(const char *url, int x, int y, int w, int h, int pw, int ph, int pi, int cpi, int fpw, int fph, int cy) {
+    if (s_nas >= ANIM_SLOTS) return;
+    AnimSlot *a = &s_as[s_nas++];
+    memset(a, 0, sizeof *a);
+    snprintf(a->url, sizeof a->url, "%s", url ? url : "");
+    a->x = x; a->y = y; a->w = w; a->h = h; a->pw = pw; a->ph = ph; a->pi = pi;
+    a->fpw = fpw; a->fph = fph; a->cy = cy; a->cpi = cpi;
+}
+static int s_afr;                                /* причина отказа лёгкого обновления (диагностика) */
+static bool ui_anim_refresh(void) {
+    bool any = false, skip = false;
+#ifndef ASTRA_DIAG_PREFIX
+    bool act = gb_active();                      /* не в фокусе: кадры Lottie не трогаем (CPU) */
+#else
+    bool act = true;
+#endif
+    frame_no++;                                  /* этот тик — новый кадр: пул вправе вытеснить старьё */
+    for (int i = 0; i < s_nas; i++) {
+        AnimSlot *a = &s_as[i];
+        if (a->pi < 0 || a->pi >= PIC_POOL) { s_afr = 1; return false; }
+        int edw = a->fpw > 0 ? a->fpw : a->pw;
+        int edh = a->fph > 0 ? a->fph : a->ph;
+        if (strcmp(picpool[a->pi].url, a->url) || picpool[a->pi].dw != edw ||
+            picpool[a->pi].dh != edh || picpool[a->pi].bar != C_FEED) {
+            /* слот пула вытеснили/перевыделили — заново берём буфер по тэгу, без полного кадра */
+            int np = pic_buf(a->url, edw, edh, C_FEED);
+            if (np < 0) { s_afr = 2; return false; }
+            a->pi = np;
+        }
+        picpool[a->pi].used = frame_no;
+        int r = IMG_BG_NONE;
+        if (!strncmp(a->url, "st:", 3)) {
+            u64 id = (u64)strtoull(a->url + 3, NULL, 10);
+            unsigned fmt = 1;
+            const char *cl = strchr(a->url + 3, ':');
+            if (cl) fmt = (unsigned)strtoul(cl + 1, NULL, 10);
+            if (fmt == 3) {
+                if (!act) { skip = true; continue; }   /* окно не в фокусе: живой Lottie не перерисовываем */
+                r = img_sticker_live(id, fmt, edw, edh, C_FEED, picpool[a->pi].buf);
+            }
+            else if (fmt == 2) r = img_anim_bgra(a->url, edw, edh, C_FEED, picpool[a->pi].buf);
+        } else {
+            r = img_anim_bgra(a->url, edw, edh, C_FEED, picpool[a->pi].buf);
+        }
+        if (r == IMG_BG_NONE) { s_afr = 3; return false; }
+        if (a->fpw > 0) {                         /* частично видимый слой: вырезать видимую полосу строк */
+            char ctag[2100];
+            snprintf(ctag, sizeof ctag, "cp:%d:%d:%s", a->cy, a->ph, a->url);
+            if (a->cpi < 0 || a->cpi >= PIC_POOL || strcmp(picpool[a->cpi].url, ctag) ||
+                picpool[a->cpi].dw != a->pw || picpool[a->cpi].dh != a->ph || picpool[a->cpi].bar != C_FEED) {
+                int np = pic_buf(ctag, a->pw, a->ph, C_FEED);
+                if (np < 0) { s_afr = 5; return false; }
+                a->cpi = np;
+            }
+            picpool[a->cpi].used = frame_no;
+            if (a->cy < 0 || a->cy + a->ph > edh || a->pw > edw) { s_afr = 6; return false; }
+            memcpy(picpool[a->cpi].buf, picpool[a->pi].buf + (size_t)a->cy * (size_t)edw,
+                   (size_t)a->pw * (size_t)a->ph * 4);
+            if (giv_pic(a->x, a->y, a->w, a->h, picpool[a->cpi].buf, a->pw, a->ph) < 0) { s_afr = 4; return false; }
+        } else if (giv_pic(a->x, a->y, a->w, a->h, picpool[a->pi].buf, a->pw, a->ph) < 0) { s_afr = 4; return false; }
+        any = true;
+    }
+    return any || skip;                          /* skip: только Lottie, их не рисовали — полный кадр не нужен */
+}
+
+static bool av_raster_at(int x, int y, int w, int h, u64 uid, u32 bar) {
+    Qr_av++;
+    if (img_hold() || avatar_hold(uid)) {
+        if (w == 4 && h == 2) { static i64 t; if (now_ms() - t >= 1000) { t = now_ms(); win_log("avp: uid=%llu hold img=%d av=%d", (unsigned long long)uid, img_hold() ? 1 : 0, avatar_hold(uid) ? 1 : 0); } }
+        return false;
+    }
+    int pw = 0, ph = 0;
+    giv_px_size(w, h, &pw, &ph);
+    if (pw < 1 || ph < 1 || (i64)pw * ph > PIC_PX) return false;
+    char tag[48];
+    snprintf(tag, sizeof tag, "av:%llu", (unsigned long long)uid);
+    int pi = pic_buf(tag, pw, ph, bar);
+    if (pi < 0) {
+        if (w == 4 && h == 2) { static i64 t; if (now_ms() - t >= 1000) { t = now_ms(); win_log("avp: uid=%llu pic_buf fail px=%dx%d bar=%06X", (unsigned long long)uid, pw, ph, bar); } }
+        return false;
+    }
+    int r = img_avatar_bgra(uid, uid && uid == av_ovr_id ? av_ovr_hash : user_avatar(uid), pw, ph, bar, picpool[pi].buf);
+    int gp = r == IMG_BG_NONE ? -99 : giv_pic(x, y, w, h, picpool[pi].buf, pw, ph);
+    if (w == 4 && h == 2) {
+        static i64 t;
+        if (now_ms() - t >= 1000) {
+            t = now_ms();
+            win_log("avp: uid=%llu px=%dx%d pi=%d r=%d giv=%d bar=%06X hash=%.12s", (unsigned long long)uid,
+                    pw, ph, pi, r, gp, bar, uid && uid == av_ovr_id ? av_ovr_hash : (user_avatar(uid) ? user_avatar(uid) : "-"));
+        }
+    }
+    if (r == IMG_BG_NONE || gp < 0) return false;
+    Qr_avok++;
+    return true;
+}
+static bool ic_raster_at(int x, int y, int w, int h, u64 gid, u32 bar) {
+    if (img_hold()) return false;
+    const Guild *g = guild_find(gid);
+    if (!g || !g->icon[0]) return false;
+    int pw = 0, ph = 0;
+    giv_px_size(w, h, &pw, &ph);
+    if (pw < 1 || ph < 1 || (i64)pw * ph > PIC_PX) return false;
+    char tag[48];
+    snprintf(tag, sizeof tag, "ic:%llu", (unsigned long long)gid);
+    int pi = pic_buf(tag, pw, ph, bar);
+    if (pi < 0) return false;
+    if (img_icon_bgra(gid, g->icon, pw, ph, bar, picpool[pi].buf) == IMG_BG_NONE) return false;
+    if (giv_pic(x, y, w, h, picpool[pi].buf, pw, ph) < 0) return false;
+    return true;
+}
+static bool av_raster(const Part *pt) {
+    u32 bar = pt->x < U.gw && pt->y < U.gh ? GC(pt->x, pt->y).bg : C_FEED;
+    return av_raster_at(pt->x, pt->y, pt->w, pt->nr, pt->id, bar);
+}
+#endif
+
 /* c — буфер для кусков потока (сам кадр уже выведен). */
 static bool sync_open;                           /* ?2026h уже выведен в этом кадре */
 static void sync_begin(void) { if (!sync_open) { term_write("\x1b[?2026h", 8); sync_open = true; } }
@@ -9806,14 +11111,21 @@ static void emit_fine(Buf *c) {
     int K = term_subcell_scale();
     if (K > FINE_K) K = FINE_K;
     if (!term_fine_images() || K < 2) { nsent = 0; return; }
+    img_pixels(true);                            /* картинки слоёв — настоящие пиксели, а не цветные буквы */
     int maxr = FINE_MAXH / K, maxc = FINE_MAXW / K;   /* участок больше — режется на несколько слоёв */
     /* кандидаты */
-    Cand cd[32];
+    Cand cd[64];
     int nc = 0;
-    for (int i = 0; i < novl && nc < 32; i++) {
+    for (int i = 0; i < novl && nc < 64; i++) {
         Ovl *o = &ovl[i];
         if (o->kind != OV_STRIP) {
-            if (o->w > 0) cd[nc++] = (Cand){ i, o->x, o->y, o->w, o->kind == OV_ATT ? o->r1 - o->r0 + 1 : o->h, o->prio };
+            if (o->w > 0) {
+                int ck = K;
+                if (o->kind == OV_ATT) {     /* крупное превью/просмотр: мельчайший масштаб, влезающий в пределы img.c */
+                    while (ck > 2 && (o->w * ck > IMG_MAX_W || ck * o->ph > IMG_MAX_H || (o->r1 - o->r0 + 1) * ck > FINE_MAXH)) ck--;
+                }
+                cd[nc++] = (Cand){ i, o->x, o->y, o->w, o->kind == OV_ATT ? o->r1 - o->r0 + 1 : o->h, o->prio, ck };
+            }
             continue;
         }
         if (!o->np) continue;
@@ -9825,37 +11137,83 @@ static void emit_fine(Buf *c) {
             if (pt->y < y0) y0 = pt->y;
             if (pt->y + pt->nr > y1) y1 = pt->y + pt->nr;
         }
-        for (int y = y0; y < y1 && nc < 32; ) {
+        for (int y = y0; y < y1 && nc < 64; ) {
             if (!row_clean(o, x0, x1, y)) { y++; continue; }
             int e = y;
             while (e < y1 && e - y < maxr && row_clean(o, x0, x1, e)) e++;
-            for (int xa = x0; xa < x1 && nc < 32; xa += maxc) {
+            for (int xa = x0; xa < x1 && nc < 64; xa += maxc) {
                 int xb = xa + maxc < x1 ? xa + maxc : x1;
                 bool any = false;                /* в участке есть картинка */
                 for (int q = 0; q < o->np && !any; q++)
                     if (o->p[q].y < e && o->p[q].y + o->p[q].nr > y && o->p[q].x < xb && o->p[q].x + o->p[q].w > xa) any = true;
-                if (any) cd[nc++] = (Cand){ i, xa, y, xb - xa, e - y, o->prio };
+                if (any) cd[nc++] = (Cand){ i, xa, y, xb - xa, e - y, o->prio, K };
             }
             y = e;
         }
     }
+    Qr_cand = nc;                                 /* диагностика: картинок в кадре */
     for (int i = 1; i < nc; i++)                 /* по приоритету, порядок кадра сохраняется */
         for (int j = i; j > 0 && cd[j - 1].prio < cd[j].prio; j--) { Cand t = cd[j]; cd[j] = cd[j - 1]; cd[j - 1] = t; }
     size_t bytes = 0;
     for (int ci = 0; ci < nc && ns < MAX_SEND; ci++) {
         Cand *cn = &cd[ci];
         Ovl *o = &ovl[cn->oi];
-        int fw = K * cn->w, fh = K * cn->h;
-        if (fw > FINE_MAXW || fh > FINE_MAXH || cn->h <= 0 || cn->w <= 0) continue;
+        int k = cn->k;                           /* масштаб слоя: у превью/просмотра — свой */
+        int fw = k * cn->w, fh = k * cn->h;
+#ifdef ASTRA_VIDEO
+        if (o->kind == OV_ATT) {                  /* диагностика: масштаб слоёв вложений */
+            Qr_att++;
+            if (k == 2) Qr_att2++;
+            else if (k == 3) Qr_att3++;
+            else if (k == 4) Qr_att4++;
+        }
+#endif
+#ifdef ASTRA_VIDEO
+        if (o->kind == OV_ATT && o->rast && o->w > 0 && o->url && o->url[0]) {
+            bool full = o->r0 == 0 && o->r1 == o->ph - 1;
+            if (full && att_raster(o, cn->w, cn->h)) continue;   /* пикселями: слой мелкой сетки не нужен */
+            if (o->ro) {
+                /* «Картинки в чате (бета)»: статика только растром — пока качается/не влезла,
+                 * остаётся заглушка под слоем; клеточной копии и fallback'а нет. */
+                if (!full) att_raster_partial(o, cn->w, cn->h);
+                continue;
+            }
+            if (anim_raster_only(o->url)) {
+                /* Тяжёлая анимация (GIF/APNG/Lottie) идёт только растром: клеточную копию ради
+                 * статичного первого кадра не заказываем — иначе она занимала единственный слот
+                 * загрузки и откладывала сам растр. Частично видимый слой рисуем полосой строк
+                 * из кадра полного размера (один ключ загрузки на слой при прокрутке). */
+                if (!full) att_raster_partial(o, cn->w, cn->h);
+                continue;
+            }
+        }
+        if (o->kind == OV_STRIP) {               /* аватары полосы — растром (готовые — пикселями поверх клеток) */
+            for (int q = 0; q < o->np; q++) {
+                const Part *pt = &o->p[q];
+                if (pt->kind != PK_AVR) continue;
+                if (pt->y + pt->nr <= cn->y || pt->y >= cn->y + cn->h || pt->x + pt->w <= cn->x || pt->x >= cn->x + cn->w) continue;
+                if (av_raster(pt) && menu_olap(pt->x, pt->y, pt->w, pt->nr)) Qr_mrl++;   /* область слота уйдёт из текста (vid_rects) — смешивание безопасно */
+            }
+        }
+#endif
+        if (fw > (o->kind == OV_ATT ? IMG_MAX_W : FINE_MAXW) || fh > FINE_MAXH || cn->h <= 0 || cn->w <= 0) continue;
         size_t need = (size_t)fw * (size_t)fh * 7;
-        if (bytes + need > SEND_BYTES) continue;
+        if (bytes + need > SEND_BYTES) {
+#ifdef ASTRA_VIDEO
+            if (o->kind == OV_ATT) Qr_attskip++;
+#endif
+            continue;
+        }
         /* подпись: место и содержимое */
         u32 key;
         {
             char sig[160];
-            snprintf(sig, sizeof sig, "%d;%d;%d;%d;%d;%d;%d;", o->kind, K, cn->x, cn->y, cn->w, cn->h, o->r0);
+            snprintf(sig, sizeof sig, "%d;%d;%d;%d;%d;%d;%d;", o->kind, k, cn->x, cn->y, cn->w, cn->h, o->r0);
             key = fnv(sig, strlen(sig));
             if (o->url) { key ^= fnv(o->url, strlen(o->url)); key *= 16777619u; }
+            /* GIF/стикер: номер текущего кадра анимации в подписи — кадр сменился, слой пересылается заново */
+            key ^= img_anim_seq(o->url);
+            key *= 16777619u;
             for (int q = 0; q < o->np; q++) {
                 const Part *pt = &o->p[q];
                 if (pt->y + pt->nr <= cn->y || pt->y >= cn->y + cn->h || pt->x + pt->w <= cn->x || pt->x >= cn->x + cn->w) continue;
@@ -9864,7 +11222,7 @@ static void emit_fine(Buf *c) {
             }
         }
         bool dirty = true;
-        for (int k = 0; k < nsent; k++) if (ovl_sent[k] == key) dirty = false;
+        for (int j = 0; j < nsent; j++) if (ovl_sent[j] == key) dirty = false;
         for (int y = cn->y; y < cn->y + cn->h && !dirty; y++) if (span_dirty(y, cn->x, cn->x + cn->w)) dirty = true;
         if (!dirty) { bytes += need; sent[ns++] = key; continue; }   /* окно держит его: ни картинок, ни потока */
         /* картинки слоя: превью — готовая сетка img.c; полоса — картинки её частей подряд в одном блоке
@@ -9881,12 +11239,36 @@ static void emit_fine(Buf *c) {
             if (msh < 1) continue;
             ox = (fw - nm * 2 * msh) / 2; oy = (fh - nm * msh) / 2;
         } else if (o->kind == OV_ATT) {
-            if (!o->url || fw > FINE_K * 32 || K * o->ph > FINE_K * 16) ok = false;
-            else if (O.demo) {
-                pool = xmalloc((size_t)fw * (size_t)(K * o->ph) * sizeof(ImgCell));
-                if (!pic_attach(o->url, fw, K * o->ph, pool, &ow, &oh)) ok = false;
+            if (!o->url || fw > IMG_MAX_W || k * o->ph > IMG_MAX_H) ok = false;   /* «крупные» превью и просмотр тоже рисуются */
+            else if (!strncmp(o->url, "av:", 3)) {   /* аватар крупно (draw_avbig): сетка ровно под слой, без округления */
+                pool = xmalloc((size_t)fw * (size_t)(k * o->ph) * sizeof(ImgCell));
+                if (!pic_avatar((u64)strtoull(o->url + 3, NULL, 10), fw, k * o->ph, false, C_IVBG, pool)) ok = false;
+                else { ow = fw; oh = k * o->ph; att = pool; }
+            } else if (!strncmp(o->url, "st:", 3)) {   /* стикер: свой URL (столько же клеток, что и в ленте) */
+                u64 sid = (u64)strtoull(o->url + 3, NULL, 10);
+                unsigned sfmt = 1;
+                const char *cl = strchr(o->url + 3, ':');   /* «st:<id>:<fmt>»: format_type из сообщения */
+                if (cl) sfmt = (unsigned)strtoul(cl + 1, NULL, 10);
+                if (sfmt == 3) {
+                    /* Lottie: анимацию рисует живой растр (att_raster выше); клеточная раскадровка в 4x
+                     * стоила секунды на стикер и вешала окно. Под растр остаётся базовая версия в ленте. */
+                    ok = false;
+                } else if (O.demo) {
+                    pool = xmalloc((size_t)fw * (size_t)(k * o->ph) * sizeof(ImgCell));
+                    synth(sid, SY_PHOTO, fw, k * o->ph, pool);
+                    ow = fw; oh = k * o->ph; att = pool;
+                } else att = img_sticker_peek(sid, sfmt, fw, k * o->ph, 0, &ow, &oh);
+                if (ok && (!att || ow > fw)) ok = false;
+            } else if (O.demo) {
+                pool = xmalloc((size_t)fw * (size_t)(k * o->ph) * sizeof(ImgCell));
+                if (!pic_attach(o->url, fw, k * o->ph, pool, &ow, &oh)) ok = false;
                 att = pool;
-            } else att = img_attachment_peek(o->url, 0, 0, fw, K * o->ph, &ow, &oh);
+            } else {
+                /* Анимированный растр (GIF/APNG) ведёт растровый путь att_raster лёгким обновлением
+                 * слотов; клеточная копия в ленте — только статичный первый кадр. Иначе анимация
+                 * клеток каждые 100 мс звала полный rebuild_rows ленты: окно лагало на гифках. */
+                att = img_attachment_peek(o->url, 0, 0, fw, k * o->ph, o->rast ? 1 : 0, &ow, &oh);
+            }
             if (!att || ow > fw) ok = false;
         } else {
             size_t tot = 0;
@@ -9894,31 +11276,38 @@ static void emit_fine(Buf *c) {
                 const Part *pt = &o->p[q];
                 bool in = pt->y < cn->y + cn->h && pt->y + pt->nr > cn->y && pt->x < cn->x + cn->w && pt->x + pt->w > cn->x;
                 poff[q] = in ? (int)tot : -1;
-                if (in) tot += (size_t)(K * pt->w) * (size_t)(K * pt->ih);
+                if (in) tot += (size_t)(k * pt->w) * (size_t)(k * pt->ih);
             }
             pool = tot ? xmalloc(tot * sizeof(ImgCell)) : NULL;
             for (int q = 0; q < o->np && ok; q++) {
                 if (poff[q] < 0) continue;
                 const Part *pt = &o->p[q];
-                int pw = K * pt->w, ph = K * pt->ih;
+                int pw = k * pt->w, ph = k * pt->ih;
                 u32 under = pt->x < U.gw && pt->y < U.gh ? GC(pt->x, pt->y).bg : C_FEED;
                 ImgCell *dst = pool + poff[q];
                 ok = fine_pic(pt->kind, pt->id, pw, ph, under, dst);
             }
         }
-        if (!ok) { free(pool); continue; }
+        if (!ok) {
+#ifdef ASTRA_VIDEO
+            if (o->kind == OV_ATT) Qr_attbad++;
+#endif
+            free(pool);
+            continue;
+        }
+        if (menu_olap(cn->x, cn->y, cn->w, cn->h)) Qr_mrc++;   /* диагностика: блок мелкой сетки поверх меню */
         bytes += need;
         sent[ns++] = key;
         if (!dirty) { free(pool); continue; }
         char hdr[96];
-        int hn = snprintf(hdr, sizeof hdr, "\x1b_astra-img;%d;%d;%d;%d;%d;", cn->x, cn->y, cn->w, cn->h, K);
+        int hn = snprintf(hdr, sizeof hdr, "\x1b_astra-img;%d;%d;%d;%d;%d;", cn->x, cn->y, cn->w, cn->h, k);
         sync_begin();
         fine_put(c, hdr, (size_t)hn);
         char e[13];
         for (int fy = 0; fy < fh; fy++) {
-            int cy = cn->y + fy / K;
+            int cy = cn->y + fy / k;
             for (int fx = 0; fx < fw; fx++) {
-                int cx = cn->x + fx / K;
+                int cx = cn->x + fx / k;
                 if (o->kind == OV_QR) {
                     int mx = fx - ox, my = fy - oy;
                     bool d = mx >= 0 && my >= 0 && mx < nm * 2 * msh && my < nm * msh && qr_dark(mx / (2 * msh), my / msh);
@@ -9929,21 +11318,21 @@ static void emit_fine(Buf *c) {
                 }
                 const ImgCell *px = NULL;
                 if (o->kind == OV_ATT) {
-                    int sy = o->r0 * K + fy;
+                    int sy = o->r0 * k + fy;
                     if (sy < oh && fx < ow) px = &att[sy * ow + fx];
                 } else {
                     for (int q = o->np - 1; q >= 0 && !px; q--) {
                         const Part *pt = &o->p[q];
                         if (poff[q] < 0 || cy < pt->y || cy >= pt->y + pt->nr) continue;
-                        int lx = (cn->x - pt->x) * K + fx, pw = K * pt->w;
+                        int lx = (cn->x - pt->x) * k + fx, pw = k * pt->w;
                         if (lx < 0 || lx >= pw) continue;
-                        int sy = (pt->r0 + cy - pt->y) * K + fy % K;
-                        if (sy >= K * pt->ih) continue;
+                        int sy = (pt->r0 + cy - pt->y) * k + fy % k;
+                        if (sy >= k * pt->ih) continue;
                         const ImgCell *s = &pool[poff[q] + sy * pw + lx];
                         if (s->ch) px = s;
                     }
                 }
-                if (px) fine_cell(e, (u32)(unsigned char)px->ch, rgb3(px->fg), rgb3(px->bg));
+                if (px && px->ch) fine_cell(e, (u32)(unsigned char)px->ch, rgb3(px->fg), rgb3(px->bg));
                 else {
                     /* фон: клетка под слоем (линии '-' '_' — тонкой чертой мелкого шрифта) */
                     Cell ce = cx < U.gw && cy < U.gh ? GC(cx, cy) : (Cell){ ' ', C_TEXT, C_FEED };
@@ -9957,8 +11346,39 @@ static void emit_fine(Buf *c) {
         free(pool);
     }
     if (c->len) { term_write(c->p, c->len); c->len = 0; }
+    img_pixels(false);                           /* обычные клетки (терминал, большой просмотр) — ASCII как раньше */
     memcpy(ovl_sent, sent, sizeof(u32) * (size_t)ns);
     nsent = ns;
+    {                                             /* диагностика раз в 2 с: слои/клетки и что налезло на меню */
+        static i64 qt;
+        i64 t = now_ms();
+        if (!qt) qt = t;
+        if (t - qt >= 2000 && (Qr_cand || Qr_mrl || Qr_mrc || Qr_cut)) {
+            int a = 1, b = 1;
+            giv_px_size(1, 1, &a, &b);
+            int nr = s_nrend > 0 ? s_nrend : 1;
+            i64 ad = s_draw_sum / nr, af = s_fine_sum / nr;
+#ifdef ASTRA_VIDEO
+            win_log("img: fine cand=%d rast=%d cells[st=%d gif=%d hold=%d px=%d slot=%d load=%d giv=%d] av=%d/%d cut=%d menu[rast=%d cells=%d %dx%d] att[%d k2=%d k3=%d k4=%d bad=%d skip=%d] fine=%d giv_ok=%d k=%d cell=%dx%d rend=%d draw=%lldms fine=%lldms",
+                    Qr_cand, Qr_ok, Qr_st, Qr_gif, Qr_hold, Qr_px, Qr_slot, Qr_load, Qr_giv,
+                    Qr_avok, Qr_av, Qr_cut, Qr_mrl, Qr_mrc, Qr_menu_w, Qr_menu_h,
+                    Qr_att, Qr_att2, Qr_att3, Qr_att4, Qr_attbad, Qr_attskip,
+                    fine_on ? 1 : 0, giv_ok() ? 1 : 0, term_subcell_scale(), a, b, nr, (long long)ad, (long long)af);
+#else
+            win_log("img: fine cand=%d cut=%d menu[cells=%d %dx%d] fine=%d cell=%dx%d rend=%d draw=%lldms fine=%lldms",
+                    Qr_cand, Qr_cut, Qr_mrc, Qr_menu_w, Qr_menu_h, fine_on ? 1 : 0, a, b, nr, (long long)ad, (long long)af);
+#endif
+            s_draw_sum = s_fine_sum = 0;
+            s_nrend = 0;
+            Qr_cand = Qr_mrl = Qr_mrc = Qr_cut = 0;
+#ifdef ASTRA_VIDEO
+            Qr_ok = Qr_st = Qr_hold = Qr_px = Qr_slot = Qr_load = Qr_giv = 0;
+            Qr_av = Qr_avok = 0;
+            Qr_att = Qr_att2 = Qr_att3 = Qr_att4 = Qr_attbad = Qr_attskip = 0;
+#endif
+            qt = t;
+        }
+    }
 }
 
 /* Discord просит проверку (капча) для запроса (net.c держит запрос, пока пользователь не решит): окно поверх
@@ -9986,11 +11406,17 @@ static void draw_captcha(int W, int H) {
     g_card(0, 0, W, H, -1, ln, n, b, nb, C_GOLD, true);
 }
 static void render(void) {
+    i64 t_render = now_ms();
     int W, H;
     if (snap_out) { W = snap_w; H = snap_h; } else term_size(&W, &H);
     if (W < 1) W = 1;
     if (H < 1) H = 1;
     if (W != U.W || H != U.H) { U.W = W; U.H = H; U.full = true; }
+    bool was_full = U.full || snap_out;
+    /* Пиксели окна = прошлый кадр только если области обновления нет: иначе сдвигать нечего/небезопасно. */
+    bool scr_ready0 = !snap_out && gb_scroll_ready();
+    if (!snap_out && !was_full && s_scr_pv.ok && U.msg_scroll != s_scr_pv.mscroll)
+        gb_scroll_arm(true);                     /* кадр листания: слоты, переехавшие с текстом, не invalidate'им */
     if (U.full || snap_out) {
         free(U.hash);
         U.hash = xcalloc((size_t)H, sizeof(u32));
@@ -10001,16 +11427,20 @@ static void render(void) {
         if (!snap_out) term_write("\x1b[0m\x1b[2J", 8);
         U.full = false;
     }
+    s_scr_n = 0;                                 /* лент в этом кадре: 1 — можно листать сдвигом */
+    s_scr.ok = false;
     grid_ensure(W, H);
     U.nhit = 0;
     novl = 0;
     for (int i = 0; i < n_lkt; i++) free(lkt[i].url);
-    n_ivh = n_cbt = n_lkt = 0;
+    n_ivh = n_cbt = n_lkt = n_vph = n_aph = 0;
     MDC.s = NULL;
     cm_frame(W, H);
     sel_norm();
     frame_no++;
+    Qr_menu_w = Qr_menu_h = 0;                     /* диагностика: меню налезет на себя само в этом кадре */
     fine_on = !snap_out && term_fine_images() && term_subcell_scale() >= 2;
+    img_pixels(fine_on);                         /* окно: все картинки (и клетки, и слои) — пиксели; терминал — ASCII */
     memset(row_emitted, 0, sizeof row_emitted);
     img_frame();                                 /* качается только видимое */
     if (W < 50 || H < 12) draw_small(W, H);
@@ -10019,11 +11449,27 @@ static void render(void) {
         else if (U.help) { draw_help(W, H); draw_status(0, W, H - 1); }
         else if (U.settings) draw_settings(W, H);
         else draw_main(W, H);
-        if (!LG.on) { if (tm_on) draw_tmembers(W, H); if (rules_on) draw_rules(W, H); if (upd_on) draw_update(W, H); if (AVB.uid) draw_avbig(W, H); else if (IV.on && !U.help && !U.settings) draw_iv(W, H); if (CSEL.on && !U.help && !U.settings) draw_comp_sel(W, H); if (reactors_state() && reactors_state()->on) draw_rv(W, H); draw_form(W, H); draw_captcha(W, H); }
+        if (!LG.on) { if (tm_on) draw_tmembers(W, H); if (rules_on) draw_rules(W, H); if (upd_on) draw_update(W, H); if (AVB.uid) draw_avbig(W, H); else if (vplay_state()->on && !U.help && !U.settings) draw_vp(W, H); else if (IV.on && !U.help && !U.settings) draw_iv(W, H); if (CSEL.on && !U.help && !U.settings) draw_comp_sel(W, H); if (reactors_state() && reactors_state()->on) draw_rv(W, H); draw_form(W, H); draw_captcha(W, H); }
         hover_paint();
+        s_scr.hov0 = s_scr.hov1 = -1;             /* строки под мышью (подсветка/подсказка): их пиксели не сдвигаем */
+        /* Только если мышь над самой лентой: подсветка списка слева от ленты не едет вместе с ней. */
+        if (U.hov_on && U.hov.x < s_scr.x + s_scr.w && U.hov.x + U.hov.w > s_scr.x) {
+            int h0 = U.hov.y, h1 = U.hov.y + U.hov.h - 1;
+            if (U.hov.tip) {                      /* подсказка — строкой выше или ниже */
+                int ty = U.hov.y > 0 ? U.hov.y - 1 : U.hov.y + U.hov.h;
+                if (ty < h0) h0 = ty;
+                if (ty > h1) h1 = ty;
+            }
+            s_scr.hov0 = h0 < 0 ? 0 : h0;
+            s_scr.hov1 = h1;
+        }
     }
+    i64 t_draw = now_ms();
+    static int s_perf = -1;                        /* ASTRA_PERF=1: раз в 2 с — раскладка фаз кадра в winlog */
+    if (s_perf < 0) s_perf = getenv("ASTRA_PERF") != NULL;
     Buf *f = &U.frame;
     f->len = 0;
+    int bc = s_scr.ok ? s_scr.x + s_scr.w - 1 : -1;   /* столбец полосы прокрутки: в хеш строки не входит */
     for (int y = 0; y < H; y++) {
         U.line.len = 0;
         int lim = y == H - 1 ? W - 1 : W;
@@ -10033,6 +11479,16 @@ static void render(void) {
             int a = seg_x(sg, W), b = seg_x(sg + 1, W);
             u32 h = fnv((const char *)&GC(a, y), (size_t)(b - a) * sizeof(Cell)) | 1;
             if (seg_hash[y * NSEG + sg] != h) { seg_hash[y * NSEG + sg] = h; ch |= (u8)(1 << sg); }
+        }
+        if (s_scr.ok && y < SCR_MAX) {            /* хеши для сдвига: лента едет, края стоят */
+            const char *base = (const char *)&GC(0, y);
+            s_scr.fh[y] = bc >= 0 && bc < W
+                        ? fnv(base + (size_t)s_scr.x * sizeof(Cell), (size_t)(s_scr.w - 1) * sizeof(Cell)) | 1
+                        : 0;
+            s_scr.lhx[y] = s_scr.x > 0 ? fnv(base, (size_t)s_scr.x * sizeof(Cell)) | 1 : 1;
+            s_scr.xh[y] = s_scr.x + s_scr.w < W
+                        ? fnv(base + (size_t)(s_scr.x + s_scr.w) * sizeof(Cell), (size_t)(W - s_scr.x - s_scr.w) * sizeof(Cell)) | 1
+                        : 1;
         }
         if (y < (int)sizeof row_emitted) row_emitted[y] = ch;
         for (int sg = 0; sg < NSEG; ) {
@@ -10048,19 +11504,117 @@ static void render(void) {
             sg = e;
         }
     }
+    i64 t_build = now_ms();
+    /* Листание ленты: если видимое окно сдвинулось ровно на dy строк и содержимое остальной
+     * ленты — тот же текст (строки совпали со строками прошлого кадра со сдвигом), просим gui
+     * сдвинуть уже нарисованные пиксели и дорисовать только открывшуюся полосу и наложения
+     * (панель действий/подсказка/полоса прокрутки). Иначе — обычная перерисовка. */
+    if (!snap_out && !was_full && s_scr.ok && s_scr_n == 1 && s_scr_pv.ok && s_scr.ybot < SCR_MAX) {
+        int dy = s_scr.vstart - s_scr_pv.vstart;
+        int ytop = s_scr.ytop, ybot = s_scr.ybot;
+        int sb = s_scr.pill ? ybot - 1 : ybot;   /* строка «старые сообщения» стоит на месте */
+        bool go = s_scr.oc == s_scr_pv.oc && s_scr.lh == s_scr_pv.lh &&
+                  s_scr.rows == s_scr_pv.rows && s_scr.total == s_scr_pv.total &&
+                  s_scr.pre == s_scr_pv.pre && s_scr.tw == s_scr_pv.tw &&
+                  s_scr.x == s_scr_pv.x && s_scr.w == s_scr_pv.w &&
+                  ytop == s_scr_pv.ytop && ybot == s_scr_pv.ybot &&
+                  dy != 0 && dy > -s_scr.rows && dy < s_scr.rows && sb >= ytop && scr_ready0;
+        if (go) {
+            memset(s_scr_keep, 0, sizeof s_scr_keep);
+            int e0, e1;
+            if (dy > 0) { e0 = sb - dy + 1; e1 = sb; }     /* открылось снизу */
+            else { e0 = ytop; e1 = ytop - dy - 1; }        /* открылось сверху */
+            for (int y = e0; y <= e1; y++) if (y >= ytop && y <= ybot) s_scr_keep[y] = 1;
+            int mism = 0, out = 0, side = 0;
+            for (int y = ytop; y <= sb; y++) {             /* остальные строки — сдвиг прошлого кадра */
+                int src = y + dy;                          /* пиксели строки y приехали из y+dy */
+                if (src < ytop || src > sb) { s_scr_keep[y] = 1; out++; }
+                else if (s_scr.fh[y] != s_scr_pv.fh[src]) { s_scr_keep[y] = 1; mism++; }
+                /* Слева/справа от ленты пиксели не сдвигаются: их сравниваем на месте. */
+                if (s_scr.lhx[y] != s_scr_pv.lhx[y] || s_scr.xh[y] != s_scr_pv.xh[y]) { s_scr_keep[y] = 1; side++; }
+            }
+            if (s_perf) {                             /* не чаще раза в секунду: запись в лог на каждом кадре искажает CPU */
+                static i64 sl; static int sn, ldy, lyt, lyb, lsb, lm, lo, ls, lk, lv, lpv, lh0, lh1, lb, lp;
+                sn++;
+                int kp = 0;
+                for (int y = ytop; y <= ybot; y++) kp += s_scr_keep[y] != 0;
+                ldy = dy; lyt = ytop; lyb = ybot; lsb = sb; lm = mism; lo = out; ls = side; lk = kp;
+                lv = s_scr.vstart; lpv = s_scr_pv.vstart; lh0 = s_scr.hov0; lh1 = s_scr.hov1;
+                lb = s_scr.bar_y; lp = s_scr.pill;
+                if (!sl) sl = now_ms();
+                else if (now_ms() - sl >= 1000) {
+                    win_log("scr: n=%d dy=%d rows=%d..%d sb=%d mism=%d out=%d side=%d keep=%d v=%d/%d hov=%d..%d bar=%d pill=%d", sn,
+                            ldy, lyt, lyb, lsb, lm, lo, ls, lk, lv, lpv, lh0, lh1, lb, lp);
+                    sn = 0; sl = now_ms();
+                }
+            }
+            if (s_scr.bar_y >= 0) s_scr_keep[s_scr.bar_y] = 1;
+            if (s_scr_pv.bar_y >= 0) {               /* след старой панели после сдвига — стереть */
+                int y = s_scr_pv.bar_y - dy;
+                if (y >= ytop && y <= ybot) s_scr_keep[y] = 1;
+            }
+            if (s_scr.hov0 >= 0)
+                for (int y = s_scr.hov0; y <= s_scr.hov1; y++) if (y >= ytop && y <= ybot) s_scr_keep[y] = 1;
+            if (s_scr_pv.hov0 >= 0)
+                for (int y = s_scr_pv.hov0; y <= s_scr_pv.hov1; y++) {   /* след старой подсветки */
+                    int yy = y - dy;
+                    if (yy >= ytop && yy <= ybot) s_scr_keep[yy] = 1;
+                }
+            /* Вне полосы сдвига строки стоят на месте: сравниваем их хеши без сдвига. row_emitted
+             * здесь не годится — в строке мог поменяться только столбец полосы прокрутки, а его
+             * мы заливаем отдельно (иначе каждый кадр дорисовывали лишнюю строку с «пилюлей»). */
+            for (int y = 0; y < H && y < SCR_MAX; y++)
+                if (y < ytop || y > sb)
+                    s_scr_keep[y] = s_scr.fh[y] != s_scr_pv.fh[y] ||
+                                    s_scr.lhx[y] != s_scr_pv.lhx[y] ||
+                                    s_scr.xh[y] != s_scr_pv.xh[y];
+            gb_scroll_plan(s_scr.x, s_scr.w, ytop, sb, dy, s_scr.x + s_scr.w - 1, s_scr_keep, H);
+        }
+    }
     if (U.line.cap > (16u << 10)) buf_free(&U.line);
     if (U.mlcap > 4096) { free(U.ml); U.ml = NULL; U.mlcap = 0; }
+    i64 t_term = 0, t_fine = 0;
     if (!snap_out) {
         /* синхронный вывод: строки кадра, затем слои мелкой сетки кусками (буфер кадра — под куски) */
         sync_open = false;
         if (f->len) { sync_begin(); term_write(f->p, f->len); }
+        t_term = now_ms();
         f->len = 0;
         emit_fine(f);
+        t_fine = now_ms();
+        s_draw_ms = t_draw - t_render;
+        s_fine_ms = now_ms() - t_draw;
+        s_draw_sum += s_draw_ms;
+        s_fine_sum += s_fine_ms;
+        s_nrend++;
         if (sync_open) term_write("\x1b[?2026l", 8);
         if (f->cap > (64u << 10)) buf_free(f);
     }
+    gb_scroll_cancel();                              /* кадр кончился: невыполненный план не тащим дальше */
+    gb_scroll_arm(false);
+    if (!snap_out) {                                 /* состояние для следующего кадра: с него и листаем */
+        if (!was_full && s_scr.ok && s_scr_n == 1) s_scr_pv = s_scr;
+        else s_scr_pv.ok = false;
+    }
     for (int i = 0; i < novl; i++) { free(ovl[i].url); ovl[i].url = NULL; }
     novl = 0;
+    i64 t_end = now_ms();
+    ui_last_render_ms = t_end - t_render;           /* диагностика главного цикла */
+    if (s_perf) {                                   /* ASTRA_PERF=1: куда уходит кадр (среднее за 2 с) */
+        static i64 pd, pb, pt, pw, pf, pmax, plog; static int pn;
+        pd += t_draw - t_render;
+        pb += t_build - t_draw;
+        if (t_term) { pt += t_term - t_build; pf += t_fine - t_term; }
+        pw += t_end - (t_fine ? t_fine : t_build);
+        if (t_end - t_render > pmax) pmax = t_end - t_render;
+        pn++;
+        if (!plog) plog = t_end;
+        else if (t_end - plog >= 2000) {
+            win_log("perf: n=%d draw=%lld build=%lld term=%lld fine=%lld tail=%lld total=%lld max=%lld ms",
+                    pn, pd / pn, pb / pn, pt / pn, pf / pn, pw / pn, (pd + pb + pt + pf + pw) / pn, pmax);
+            pd = pb = pt = pf = pw = pmax = 0; pn = 0; plog = t_end;
+        }
+    }
 }
 
 void ui_snapshot(int w, int h, Buf *out) {
@@ -10078,10 +11632,51 @@ bool g_headless;                                 /* проверки без те
 
 void ui_render_if_dirty(void) {
     if (O.cli) return;
-    if (!U.dirty || g_headless) return;
+    if (g_headless) return;
+#ifndef ASTRA_DIAG_PREFIX
+    if (gb_hidden()) { s_anim_only = false; return; }   /* окно скрыто/свёрнуто: не рисуем вхолостую */
+#endif
+    if (s_anim_only && !U.dirty) {
+        s_anim_only = false;
+#ifdef ASTRA_VIDEO
+        if (ui_anim_refresh()) return;            /* обновили только растровые слоты */
+#ifdef ASTRA_DIAG
+        {   /* диагностика: почему лёгкое обновление не сработало */
+            static i64 ft; static int fn;
+            i64 nw = now_ms();
+            fn++;
+            if (nw - ft >= 1000) { win_log("anim refresh fail: nas=%d n=%d why=%d", s_nas, fn, s_afr); ft = nw; fn = 0; }
+        }
+#endif
+#endif
+        U.dirty = true;                          /* не вышло — честный полный кадр */
+    }
+    s_anim_only = false;
+    if (!U.dirty) return;
     U.dirty = false;
+#ifdef ASTRA_VIDEO
+    s_nas = 0;                                   /* реестр слотов пересобирается этим кадром */
+#endif
+#ifdef ASTRA_DIAG
+    i64 t0 = now_ms();
+#endif
     rebuild_rows();                              /* дёшево: каналы одного сервера */
     render();
+#ifdef ASTRA_DIAG
+    {   /* диагностика: сколько и почём стоят перерисовки (видно, что жжёт процесс) */
+        static i64 win_t, win_sum;
+        static int win_n;
+        win_n++;
+        win_sum += now_ms() - t0;
+        i64 now = now_ms();
+        if (now - win_t >= 1000) {
+            win_log("render rate: n=%d avg=%lldms busy=%lldms/s", win_n, win_n ? win_sum / win_n : 0, win_sum);
+            win_t = now;
+            win_n = 0;
+            win_sum = 0;
+        }
+    }
+#endif
 }
 
 /* ======================= ввод ======================= */
@@ -10132,7 +11727,6 @@ static void select_guild(int idx) {
     if (idx > S.nguilds) idx = S.nguilds;
     if (idx != U.sel_guild) { search_off(); U.pick = false; }   /* результаты поиска — по прошлому серверу */
     U.sel_guild = idx;
-    rail_fcur = 0;                               /* курсор клавиатуры — на выбранном сервере */
     U.sel_row = -1;
     U.row_scroll = 0;
     U.row_free = U.guild_free = false;
@@ -10237,23 +11831,29 @@ static void call_dm(void) {
     if (!c || c->guild_id) { ui_notice(TR("звонок - из личной переписки")); return; }
     call_start(c->id);                          /* op 4, звонок собеседнику — после CALL_CREATE (store.c) */
 }
+/* Голосовые клавиши: прежние F2..F10 без модификаторов и любые назначенные сочетания
+ * (VKEYS) — больше тоже приходят сюда (ворота vk_gate). */
+static const int VKEYS[] = { HK_MIC, HK_SND, HK_LEAVE, HK_CALL, HK_ANSWER, HK_DECLINE, HK_PTT, HK_VADDN, HK_VADUP };
+static bool vk_gate(const Key *k) {
+    /* печатная клавиша без сочетаний, назначенная голосовому действию (например, микрофон = M):
+     * в поле ввода она идёт в текст; глобально её тоггл ловит voice_mic_poll (вне окна) */
+    bool bare = k->code == K_CHAR && !k->ctrl && !k->alt;
+    if (bare && (U.focus == F_INPUT || U.mode == M_VLINK || U.mode == M_FILE)) return false;
+    if (k->code >= K_F2 && k->code <= K_F10 && !k->ctrl && !k->alt) return true;
+    for (size_t i = 0; i < sizeof VKEYS / sizeof *VKEYS; i++) if (hk_match(VKEYS[i], k)) return true;
+    return false;
+}
 static void voice_keys(const Key *k) {
-    switch (k->code) {
-    case K_F5: voice_toggle_mute(); break;
-    case K_F6: voice_toggle_deaf(); break;
-    case K_F7: voice_leave(); break;
-    case K_F8: if (O.ptt) { static bool on; on = !on; voice_ptt(on); ui_notice(on ? TR("рация: передача") : TR("рация: молчание")); } else ui_notice(TR("рация включается флагом --ptt")); break;
-    case K_F9: voice_vad_adjust(-3); ui_notice(TR("порог голоса: %d дБ"), voice_vad_db()); break;
-    case K_F10: voice_vad_adjust(3); ui_notice(TR("порог голоса: %d дБ"), voice_vad_db()); break;
-    case K_F2:
-        if (S.call.ringing) { voice_join(0, S.call.channel_id); S.call.ringing = false; }
-        break;
-    case K_F3:
-        if (S.call.ringing) { call_decline(S.call.channel_id); S.call.ringing = false; }
-        break;
-    case K_F4: call_dm(); break;
-    default: return;
-    }
+    if (hk_match(HK_MIC, k)) voice_toggle_mute();   /* вне окна клавишу микрофона ловит voice_mic_poll (таймер gui_win.c) */
+    else if (hk_match(HK_SND, k)) voice_toggle_deaf();
+    else if (hk_match(HK_LEAVE, k)) voice_leave();
+    else if (hk_match(HK_PTT, k)) { if (O.ptt) { static bool on; on = !on; voice_ptt(on); ui_notice(on ? TR("рация: передача") : TR("рация: молчание")); } else ui_notice(TR("рация включается флагом --ptt")); }
+    else if (hk_match(HK_VADDN, k)) { voice_vad_adjust(-3); ui_notice(TR("порог голоса: %d дБ"), voice_vad_db()); }
+    else if (hk_match(HK_VADUP, k)) { voice_vad_adjust(3); ui_notice(TR("порог голоса: %d дБ"), voice_vad_db()); }
+    else if (hk_match(HK_ANSWER, k)) { if (S.call.ringing) { sound_stop(); voice_join(0, S.call.channel_id); S.call.ringing = false; } }   /* рингтон замолчать */
+    else if (hk_match(HK_DECLINE, k)) { if (S.call.ringing) { sound_stop(); call_decline(S.call.channel_id); S.call.ringing = false; } }
+    else if (hk_match(HK_CALL, k)) call_dm();
+    else return;
     U.dirty = true;
 }
 /* Смена голоса по кругу: F11, Alt+V, кнопка «голос: ...». */
@@ -10352,13 +11952,50 @@ static bool vl_card_key(const Key *k) {
 }
 
 /* ---- фаза 4: файл, друзья, новая ЛС, поиск ---- */
-/* «+» в поле ввода или Ctrl+O: строка ввода — путь к файлу, недописанный текст отложен и уйдёт подписью. */
-static void file_enter(void) {
+/* «+» в поле ввода или Ctrl+O: строка ввода — путь к файлу, недописанный текст отложен и уйдёт подписью.
+ * dialog=true — сначала системный выбор файла: выбранное вставляется в поле, отмена — поле пустое,
+ * путь можно вписать руками. drag&drop идёт с dialog=false (путь уже есть). */
+static void file_enter(bool dialog) {
     Channel *c = chan_find(S.open_ch);
     if (!c) { ui_notice(TR("сначала откройте канал")); return; }
     if (c->guild_id && !c->can_send) { ui_notice(TR("нет права писать в этот канал")); return; }
     U.file_err[0] = 0;
     vl_enter(M_FILE);
+    if (!dialog) return;
+    if (O.selftest) return;                      /* автотест: системное окно ему не нажать, поле ввода остаётся */
+    /* фильтр: пары «описание\0шаблон\0», итоговый \0 — собрать вручную (внутри есть NUL).
+     * «все файлы» первым и по умолчанию: ничего не прячется; расширения — в описании,
+     * их видно в списке «Тип файлов». */
+    static const char *const pats[] = {
+        "*.*",
+        "*.png;*.jpg;*.jpeg;*.gif;*.webp",
+        "*.mp4;*.webm;*.mkv;*.mov;*.avi;*.mp3;*.ogg;*.wav;*.flac",
+    };
+    static const char *const descs[] = {
+        "все файлы (*.*)",
+        "картинки (*.png *.jpg *.jpeg *.gif *.webp)",
+        "видео и звук (*.mp4 *.webm *.mkv *.mov *.avi *.mp3 *.ogg *.wav *.flac)",
+    };
+    char filter[512], path[1024];
+    size_t o = 0;
+    for (int i = 0; i < 3; i++) {
+        const char *s = TR(descs[i]);
+        size_t ln = strlen(s) + 1;
+        if (o + ln >= sizeof filter - 1) break;
+        memcpy(filter + o, s, ln); o += ln;
+        s = pats[i];
+        ln = strlen(s) + 1;
+        memcpy(filter + o, s, ln); o += ln;
+    }
+    filter[o++] = 0;
+    if (plat_file_open(path, sizeof path, TR("выберите файл"), filter, o)) {
+        if (path[0]) {                           /* отмена внутри диалога / пустой результат — ничего не вставлять */
+            in_clear();
+            for (const char *q = path; *q; ) { u32 cc; q += utf8_dec(q, &cc); in_insert(cc); }
+            U.focus = F_INPUT;
+        }
+    }
+    U.dirty = true;
 }
 static void file_submit(void) {
     size_t a = 0, b = U.in.len;
@@ -10663,11 +12300,22 @@ static void fm_submit(int bid) {
         invite_join();                           /* явное подтверждение пользователя: кнопка «Вступить» */
         return;                                  /* окно остаётся: итог (вступили / ошибка / браузер) — в карточке */
     }
-    case FM_INVITE:
+    case FM_INVITE: {
         if (bid == FB_X1) { const char *l = invite_created(); if (l) copy_text(l); else ui_notice(TR("сначала создайте ссылку")); return; }
-        invite_create(FM.cid, AGE_S[FM.f[0].ch], USES_V[FM.f[1].ch]);
+        if (invite_busy()) { snprintf(FM.err, sizeof FM.err, TR("ссылка ещё создаётся, подождите")); return; }
+        int age = AGE_S[FM.f[0].ch], uses = USES_V[FM.f[1].ch];
+        const char *l = invite_created();
+        if (l && age == inv_age && uses == inv_uses) {   /* то же нажатие: новую ссылку не плодим */
+            utf8_cpy(FM.f[2].val, FM.f[2].cap, l);
+            snprintf(FM.err, sizeof FM.err, TR("ссылка уже создана - 'Копировать'; новая - измените срок или лимит"));
+            return;
+        }
+        if (!can_create_invite(FM.cid)) { snprintf(FM.err, sizeof FM.err, TR("нет прав создавать приглашения в этом канале")); return; }
+        invite_create(FM.cid, age, uses);
+        inv_age = age; inv_uses = uses;
         snprintf(FM.f[2].val, FM.f[2].cap, TR("создаётся..."));
         return;
+    }
     case FM_GSET:
         if (bid == FB_X1) { u64 g = FM.gid; fm_open(FM_GDELETE, g, 0); return; }
         ok = guild_edit(FM.gid, fm_changed(&FM.f[0]) ? FM.f[0].val : NULL, fm_changed(&FM.f[1]) ? FM.f[1].val : NULL,
@@ -10689,11 +12337,6 @@ static void fm_submit(int bid) {
     case FM_SHARE: {
         int src = FM.f[0].ch;
         uintptr_t id = src < sh_n ? sh_ids[src] : 0;
-        if (!share_quality_allowed(FM.f[1].ch, S.me_premium)) {   /* 1080p без Nitro: пункт виден, но не запускается */
-            ok = false;
-            snprintf(err, sizeof err, "%s", TR("1080p - только с Nitro: выберите 720p"));
-            break;
-        }
         VoiceStatus v5;
         voice_status(&v5);
         share_audio_enable(FM.f[2].ch != 0);
@@ -10757,19 +12400,6 @@ static void fm_submit(int bid) {
     }
     case FM_TRENAME: ok = thread_edit(FM.cid, FM.f[0].val, -1, -1, err, sizeof err); break;
     case FM_GRENAME: ok = gdm_rename(FM.cid, FM.f[0].val, err, sizeof err); break;
-    case FM_FRENAME:                             /* без изменений (false без причины) — просто закрыть */
-        ok = !fm_changed(&FM.f[0]) || guild_folder_edit(FM.gid, FM.f[0].val, FOLDER_COLOR_KEEP, err, sizeof err) || !err[0];
-        break;
-    case FM_FNEW: {
-        ok = guild_folder_create(fm_nf_src, FM.gid, FM.f[0].val, err, sizeof err);
-        if (!ok) break;
-        char nm[FOLDER_NAME_MAX * 4 + 1];
-        guild_folder_name(FM.gid, nm, sizeof nm);
-        if (nm[0]) ui_notice(TR("Папка \"%s\" создана"), nm);
-        else ui_notice(TR("Папка создана"));
-        if (FM.f[1].ch) guild_folder_mute(FM.gid, true);   /* «Не беспокоить»: заглушить каждый сервер папки (отказ - своим уведомлением) */
-        break;
-    }
     case FM_FPOST: ok = forum_post_create(FM.cid, FM.f[0].val, FM.f[1].val, err, sizeof err); if (ok) ui_notice(TR("пост опубликован")); break;
     case FM_MEPROF: ok = profile_me_set(FM.f[0].val[0] ? FM.f[0].val : NULL, FM.f[1].val[0] ? FM.f[1].val : NULL, err, sizeof err); if (ok) ui_notice(TR("профиль сохранён")); break;
     case FM_VSTATUS: ok = voice_channel_status_set(FM.cid, FM.f[0].val, err, sizeof err); break;
@@ -10813,35 +12443,6 @@ static void fm_submit(int bid) {
     if (!ok) { char *e = san(err[0] ? err : TR("не получилось"), false); snprintf(FM.err, sizeof FM.err, "%s", e); free(e); return; }
     fm_close();
 }
-#ifdef ASTRA_VIDEO
-/* Проверка окна запуска трансляции (selftest): пункт 1080p есть всегда; без Nitro (0, 3) - серый с подсказкой и
- * «Начать» отказывает, не трогая захват; с Nitro (1, 2) - обычный. Захват здесь не запускается. */
-int ui_share_selftest(void (*check)(bool ok, const char *what)) {
-    u8 pm = S.me_premium;
-    bool run = sh_running;
-    bool ok_nn = true, ok_n = true;
-    for (int p = 0; p <= 3; p++) {
-        S.me_premium = (u8)p;
-        fm_open(FM_SHARE, 0, 0);
-        FField *qf = &FM.f[1];
-        bool nitro = p == 1 || p == 2;
-        bool shown = FM.id == FM_SHARE && qf->kind == FF_CHOICE && qf->nch == SHARE_Q_N && qf->ch == SHARE_Q_720
-                     && strstr(qf->chs[SHARE_Q_1080], "1080p") != NULL;
-        bool off = (qf->dis >> SHARE_Q_1080 & 1) != 0, hint = strstr(qf->chs[SHARE_Q_1080], "нужен Nitro") != NULL;
-        if (nitro) ok_n = ok_n && shown && !off && !hint && !qf->dis;
-        else {
-            qf->ch = SHARE_Q_1080;
-            fm_submit(FB_OK);                    /* должен отказать до share_start */
-            ok_nn = ok_nn && shown && off && hint && FM.id == FM_SHARE && strstr(FM.err, "Nitro") && sh_running == run;
-        }
-        fm_close();
-    }
-    S.me_premium = pm;
-    check(ok_nn, "трансляция: без Nitro (premium_type 0 и 3) пункт 1080p виден серым с подсказкой «нужен Nitro», «Начать» отказывает");
-    check(ok_n, "трансляция: с Nitro (premium_type 1 и 2) пункт 1080p обычный, по умолчанию 720p");
-    return 0;
-}
-#endif
 /* Клавиатура окна-формы (модально). */
 static void fm_key(const Key *k) {
     int nfoc = FM.nf + FM.nb;
@@ -10952,24 +12553,80 @@ static void vmem_action(int what) {
     }
     U.menu = true;                               /* громкость: меню остаётся открытым, можно жать ещё */
 }
+/* Экспорт загруженных сообщений канала в txt (папка Загрузки): даты, авторы, текст,
+ * вложения ссылками, реакции. Файл в UTF-8 с BOM и строками CRLF — открывается Блокнотом. */
+static void export_channel(void) {
+    Channel *c = chan_find(S.open_ch);
+    if (!c) return;
+    if (!S.nmsgs) { ui_notice(TR("экспортировать нечего: в канале нет сообщений")); return; }
+    char dir[300];
+    if (!plat_downloads_dir(dir, sizeof dir)) { ui_notice(TR("папка «Загрузки» не найдена")); return; }
+    char lb[96];
+    chan_label(c, lb, sizeof lb);
+    char sn[96];                                 /* имя канала -> имя файла */
+    {   size_t k = 0;
+        for (const char *p = lb; *p && k + 1 < sizeof sn; p++) {
+            unsigned char ch = (unsigned char)*p;
+            bool ok = (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch >= 0x80 ||
+                      ch == '.' || ch == '_' || ch == '-' || ch == ' ' || ch == '(' || ch == ')';
+            sn[k++] = ok ? (char)ch : '_';
+        }
+        sn[k] = 0;
+        if (!k) snprintf(sn, sizeof sn, "канал");
+    }
+    struct tm td;
+    plat_localtime(wall_ms() / 1000, &td);
+    char base[220];
+    snprintf(base, sizeof base, "Astra DS - %s - %04d-%02d-%02d", sn, td.tm_year + 1900, td.tm_mon + 1, td.tm_mday);
+    char full[600];
+    for (int t = 0; ; t++) {
+        if (!t) snprintf(full, sizeof full, "%s/%s.txt", dir, base);
+        else snprintf(full, sizeof full, "%s/%s (%d).txt", dir, base, t);
+        if (!plat_file_exists(full) || t >= 99) break;
+    }
+    Buf b = {0};
+    buf_puts(&b, "\xEF\xBB\xBF# Astra DS - экспорт канала\r\n");
+    buf_printf(&b, "# Канал: %s\r\n# Сообщений: %d (новейшие загруженные; не более 400)\r\n\r\n", lb, S.nmsgs);
+    static const char pre[] = "[файл: ";         /* строка вложения в содержимом — как у image_line */
+    size_t pl = sizeof pre - 1;                  /* 11 байт: '[', «файл» (8), ':', ' ' */
+    for (int i = 0; i < S.nmsgs; i++) {
+        const Message *m = &S.msgs[i];
+        struct tm t;
+        plat_localtime(m->ts, &t);
+        buf_printf(&b, "[%02d.%02d.%04d %02d:%02d] %s%s:\r\n",
+                   t.tm_mday, t.tm_mon + 1, t.tm_year + 1900, t.tm_hour, t.tm_min,
+                   m->author && *m->author ? m->author : "?", m->bot ? " (бот)" : "");
+        for (const char *p = m->content ? m->content : ""; *p; ) {
+            const char *e2 = strchr(p, '\n');
+            size_t ll = e2 ? (size_t)(e2 - p) : strlen(p);
+            if (*p == ATT_MARK && ll > 1 + pl && !memcmp(p + 1, pre, pl)) {
+                const char *nm = p + 1 + pl;     /* имя файла — сразу после «[файл: » */
+                const char *br = memchr(nm, ']', (size_t)(p + ll - nm));
+                if (br) {
+                    buf_printf(&b, "    [вложение] %.*s", (int)(br - nm), nm);
+                    const char *u = br + 2;      /* после «] » */
+                    if (br + 1 < p + ll && br[1] == ' ' && u < p + ll) {
+                        const char *ue = memchr(u, ' ', (size_t)(p + ll - u));
+                        if (!ue) ue = p + ll;    /* размеры ШxВ после url — в экспорт не идут */
+                        buf_printf(&b, " - %.*s", (int)(ue - u), u);
+                    }
+                    buf_puts(&b, "\r\n");
+                } else buf_puts(&b, "    [вложение]\r\n");
+            } else buf_printf(&b, "%.*s\r\n", (int)ll, p);
+            p += ll + (e2 ? 1 : 0);
+        }
+        if (m->edited) buf_puts(&b, "    (изменено)\r\n");
+        for (int k = 0; k < m->nreacts; k++)
+            buf_printf(&b, "    (%s x%d)\r\n", m->reacts[k].emoji ? m->reacts[k].emoji : "?", m->reacts[k].count);
+        buf_puts(&b, "\r\n");
+    }
+    bool ok = plat_write_file(full, b.p ? b.p : "", b.len);
+    buf_free(&b);
+    if (ok) ui_notice(TR("экспортировано %d сообщений: %s"), S.nmsgs, full);
+    else ui_notice(TR("не удалось записать файл"));
+}
 static void msg_action(Message *m, int what) {
     if (what >= MI_V_VOL && what <= MI_V_DEAF) { vmem_action(what); return; }
-    if (what >= MI_F_RENAME && what < MI_FC_0 + NFPAL) {   /* №2 меню папки */
-        char err[160] = "";
-        U.menu = false;
-        if (!menu_folder()) return;
-        if (what == MI_F_RENAME) fm_open(FM_FRENAME, menu_fgid, 0);
-        else if (what == MI_F_COLOR) menu_open(MENU_FCOLOR, -1, U.menu_x, U.menu_y);
-        else if (what == MI_F_MUTE) {           /* все заглушены - включить всем, иначе заглушить всех */
-            bool on = !guild_folder_muted(menu_fgid);
-            guild_folder_mute(menu_fgid, on);
-            ui_notice(on ? TR("папка: не беспокоить") : TR("папка: уведомления включены"));
-        }
-        else if (what == MI_F_UNGROUP) { if (!guild_folder_ungroup(menu_fgid, err, sizeof err) && err[0]) ui_notice("%s", err); }
-        else if (!guild_folder_edit(menu_fgid, NULL, what == MI_FC_DEF ? FOLDER_COLOR_DEFAULT : (i64)FOLD_PAL[what - MI_FC_0].c, err, sizeof err) && err[0]) ui_notice("%s", err);
-        U.dirty = true;
-        return;
-    }
     switch (what) {
     case MI_FX: fx_cycle(); return;
     case MI_VADDN: voice_vad_adjust(-3); ui_notice(TR("порог голоса: %d дБ"), voice_vad_db()); return;
@@ -10998,12 +12655,6 @@ static void msg_action(Message *m, int what) {
         for (int i = 0; i < S.nchans && !ch; i++) if (S.chans[i].guild_id == g && chan_listed(&S.chans[i]) && !is_voice(&S.chans[i])) ch = S.chans[i].id;
         fm_open(what == MI_G_INV ? FM_INVITE : what == MI_G_SET ? FM_GSET : what == MI_G_CH ? FM_CHCREATE : what == MI_G_CAT ? FM_CATCREATE : FM_LEAVE,
                 g, what == MI_G_INV ? ch : 0);
-        return;
-    }
-    case MI_G_UNFOLD: {                          /* №2: сервер — отдельно, сразу после своей папки */
-        char err[160] = "";
-        if (!guild_unfold(cur_guild_id(), err, sizeof err) && err[0]) ui_notice("%s", err);
-        U.dirty = true;
         return;
     }
     case MI_G_MOVE: U.moving = !U.moving; U.focus = F_CHANNELS; ui_notice(U.moving ? TR("перестановка: Up/Down - канал, Alt+Up/Down - переставить, Esc - готово") : TR("перестановка закончена")); return;
@@ -11051,6 +12702,22 @@ static void msg_action(Message *m, int what) {
     case MI_C_NOTIFY: { Channel *c = chan_find(U.menu_cid); if (c) notify_level(c->guild_id, c->id, ((c->notify & 3) + 1) % 4); return; }
 #endif
     case MI_C_ID: { char t[32]; snprintf(t, sizeof t, "%llu", (unsigned long long)U.menu_cid); copy_text(t); return; }
+    case MI_C_EXPORT: {                          /* меню канала: m=NULL — обязан жить в этом свитче, до «if (!m)» */
+        Channel *c = chan_find(U.menu_cid);
+        if (!c) break;
+        if (c->id != S.open_ch) {                /* сообщений канала нет в памяти: открыть и догрузить */
+            export_pending = c->id;
+            exp_was = -1;
+            ui_notice(TR("экспорт: открываю канал, выгружаю последние сообщения (до 400)"));
+            open_channel(c->id);
+            if (O.demo || S.nmsgs) export_step(c->id);   /* демо кладёт сообщения сразу, без on_messages */
+            break;
+        }
+        export_pending = c->id;                  /* открыт: сначала догрузить историю, потом выгрузить */
+        exp_was = -1;
+        export_step(c->id);
+        break;
+    }
     case MI_FR_MSG: if (rel_find(U.menu_uid)) dm_open(U.menu_uid); return;
     case MI_FR_DEL: if (rel_find(U.menu_uid)) { U.mode = M_UNFRIEND; U.target = U.menu_uid; } return;
     case MI_FR_UNBLOCK: if (rel_find(U.menu_uid)) { rel_remove(U.menu_uid); ui_notice(TR("разблокирован: %s"), un(U.menu_uid)); } return;
@@ -11095,6 +12762,22 @@ static void msg_action(Message *m, int what) {
 #endif
     case MI_UNREAD: mark_unread(S.open_ch, m->id); ui_notice(TR("канал отмечен непрочитанным с этого сообщения")); break;
 #endif
+    case MI_R1H: case MI_R1D: {
+        if (!m) break;
+        i64 at = 0;
+        char err[160] = "";
+        if (rem_add(m->id, S.open_ch, m->content, what == MI_R1D, &at, err, sizeof err)) {
+            struct tm t;
+            plat_localtime(at, &t);
+            char when[48], txt[220];
+            snprintf(when, sizeof when, TR("%02d.%02d в %02d:%02d"), t.tm_mday, t.tm_mon + 1, t.tm_hour, t.tm_min);
+            const Rem *r = NULL;
+            for (int i = rem_count() - 1; i >= 0; i--) if (rem_get(i)->id == m->id) { r = rem_get(i); break; }
+            snprintf(txt, sizeof txt, TR("напомню %s: %s"), when, r ? r->text : "");
+            ui_notice("%s", txt);
+        } else if (err[0]) ui_notice("%s", err);
+        break;
+    }
     default: break;
     }
 }
@@ -11112,10 +12795,6 @@ static void menu_open(int kind, int mi, int x, int y) {
     U.menu_y = y;
     U.menu_sel = 0;
 }
-static void fold_menu(u64 gid, int x, int y) {
-    menu_fgid = gid;
-    menu_open(MENU_FOLDER, -1, x, y);
-}
 static void menu_do(int id) {
     U.menu = false;
     msg_action(U.menu_kind == MENU_MSG ? msg_find(U.menu_msg, NULL) : NULL, id);
@@ -11130,14 +12809,12 @@ static void cancel_mode(void) {
 /* ---- мышь ---- */
 static void wheel(int x, int y, bool up) {
     if (U.menu) { U.menu = false; return; }
+    img_scroll_hold(160);                        /* листаем: новые картинки — после остановки */
     switch (hit_area(x, y)) {
     case A_AR_HELP: U.help_scroll += up ? -3 : 3; if (U.help_scroll < 0) U.help_scroll = 0; break;
     case A_AR_RAIL: U.guild_free = true; U.guild_scroll += up ? -1 : 1; break;
     case A_AR_CHANS: U.row_free = true; U.row_scroll += up ? -3 : 3; break;
     case A_AR_MEMB: MB.top += up ? -3 : 3; if (MB.top < 0) MB.top = 0; break;   /* верх — draw_members */
-#ifdef ASTRA_VIDEO
-    case A_AR_WATCH: wv_svol(up ? 1 : -1); break;   /* колесо над видео трансляции — громкость её звука */
-#endif
     case A_AR_TXT: {
         /* колесо над развёрнутым текстом — прокрутка внутри блока */
         for (int i = U.nhit - 1; i >= 0; i--) if (U.hit[i].act == A_AR_TXT && hit_in(&U.hit[i], x, y)) {
@@ -11164,12 +12841,28 @@ static void wheel(int x, int y, bool up) {
     }
 }
 static void button(int id, int x, int y) {
+    if (id >= B_HK_BASE && id < B_HK_BASE + HK_N) {   /* «Горячие клавиши»: начать назначение */
+        fprintf(stderr, "DBG_BTN_HK id=%d capture=%d\n", id, id - B_HK_BASE);
+        hk_capture = id - B_HK_BASE;
+        U.dirty = true;
+        return;
+    }
+    if (id >= B_PHOTOM && id < B_PHOTOM + 3) {   /* картинки: мелкие / крупные / выкл */
+        fprintf(stderr, "DBG_BTN_PHOTO id=%d photo=%d\n", id, id - B_PHOTOM);
+        prefs()->photo = id - B_PHOTOM;
+        img_photo_apply();
+        prefs_save();
+        ui_notice("%s", TR(prefs()->photo == 2 ? "картинки выключены - ничего не качается с CDN" :
+                           prefs()->photo == 1 ? "картинки: крупные превью" : "картинки: мелкие превью"));
+        U.dirty = true;
+        return;
+    }
     switch (id) {
     case B_MIC: voice_toggle_mute(); break;
     case B_DEAF: voice_toggle_deaf(); break;
     case B_FX: fx_cycle(); break;
     case B_LEAVE: voice_leave(); break;
-    case B_ATTACH: file_enter(); break;
+    case B_ATTACH: file_enter(true); break;
     case B_SEARCH: search_begin(); break;
     case B_SRCH_CLR: search_off(); break;
     case B_SRCH_X: search_off(); break;
@@ -11191,6 +12884,24 @@ static void button(int id, int x, int y) {
     case B_ARCH_X: arch_view = 0; forum_close(); break;
     case B_FNEW: { const Channel *oc = chan_find(S.open_ch); if (oc) fm_open(FM_FPOST, oc->guild_id, oc->id); break; }
     case B_MEPROF: U.settings = false; U.full = true; fm_open(FM_MEPROF, 0, 0); break;
+    case B_AVSET: avatar_pick(); break;
+    case B_AVDEL: {
+        char aerr[200] = "";
+        if (!profile_avatar_set(NULL, aerr, sizeof aerr)) ui_notice("%s", aerr);
+        break;
+    }
+    case B_MEDIA: prefs()->media = !prefs()->media; prefs_save(); U.dirty = true; break;
+    case B_STICKOPT: prefs()->stickopt = !prefs()->stickopt; prefs_save(); U.dirty = true; break;
+    case B_STICKHEAVY: prefs()->stickheavy = !prefs()->stickheavy; prefs_save(); img_heavy_reset(); U.dirty = true; break;   /* переспросить отброшенные тяжёлые анимации */
+    case B_HWDEC: prefs()->hwdec = !prefs()->hwdec; prefs_save(); U.dirty = true; break;   /* сила с следующего открытия трансляции */
+    case B_CHATIMG:                                  /* «Загружать картинки в чате (бета)» */
+        prefs()->chatimg = !prefs()->chatimg;
+        if (prefs()->chatimg) img_click = false;     /* «только по щелчку» не должно мешать загрузке в чате */
+        prefs_save();
+        ui_notice("%s", prefs()->chatimg ? TR("картинки в чате включены (бета)") : TR("картинки в чате выключены"));
+        U.dirty = true;
+        break;
+    case B_SAVEPATH: if (s_save_path[0]) open_path_location(s_save_path); break;   /* папка сохранённого файла */
     case B_TM_X: tm_on = false; thread_members_close(); break;
     case B_RAMBAR: show_ram = !show_ram; break;
     case B_FSPOIL: file_spoil = !file_spoil; break;
@@ -11207,11 +12918,63 @@ static void button(int id, int x, int y) {
     }
     case B_RULES_X: rules_on = false; guild_rules_close(); break;
     case B_SOUNDS: sounds_enable(!sounds_enabled()); break;
+    case B_NSOUND: {                                 /* звук уведомлений (prefs, pref.c) */
+        prefs()->sound = !prefs()->sound;
+        prefs_save();
+        if (prefs()->sound) {                        /* сразу проверить: слышно - работает; не слышно - причина */
+            char snd_dev[96];
+            const char *why = sound_msg_diag(snd_dev, sizeof snd_dev);
+            if (why) ui_notice(TR("включено, но сигнала нет: %s"), why);
+            else ui_notice(TR("звук уведомлений включён: играет в «%s»"), snd_dev);
+        } else ui_notice("%s", TR("звук уведомлений выключен"));
+        U.dirty = true;
+        break;
+    }
+    case B_SNDTEST: {                                /* проверить звук: если молчит - объясняет почему */
+        char snd_dev[96];
+        const char *why = sound_msg_diag(snd_dev, sizeof snd_dev);
+        if (why) ui_notice("%s", why);
+        else ui_notice(TR("сигнал играет: устройство вывода «%s»"), snd_dev);
+        break;
+    }
+    case B_TRAY:                                     /* трей и автозапуск (prefs, pref.c + gui_win.c) */
+        prefs()->tray = !prefs()->tray;
+        O.tray = prefs()->tray && !O.no_tray;
+        prefs_save();
+        ui_notice("%s", TR(prefs()->tray ? "сворачивание в трей включено" : "сворачивание в трей выключено"));
+        U.dirty = true;
+        break;
+    case B_CLOSETRAY:
+        prefs()->close_tray = !prefs()->close_tray;
+        prefs_save();
+        ui_notice("%s", TR(prefs()->close_tray ? "крестик окна теперь прячет окно в трей" : "крестик окна снова завершает программу"));
+        U.dirty = true;
+        break;
+    case B_AUTOST:
+        prefs()->autostart = !prefs()->autostart;
+        prefs_save();
+        if (!O.demo && !O.no_save) plat_autostart_apply(prefs()->autostart);
+        ui_notice("%s", TR(prefs()->autostart ? "Astra DS будет запускаться вместе с Windows" : "автозапуск вместе с Windows выключен"));
+        U.dirty = true;
+        break;
+    case B_STARTHID:
+        prefs()->start_hidden = !prefs()->start_hidden;
+        prefs_save();
+        ui_notice("%s", TR(prefs()->start_hidden ? "при автозапуске окно сразу свёрнуто в трей" : "при автозапуске окно разворачивается"));
+        U.dirty = true;
+        break;
+    case B_HKRESET:
+        hk_reset();
+        hk_capture = -1;
+        prefs_save();
+        if (g_hk_change_hook) g_hk_change_hook();
+        ui_notice("%s", TR("горячие клавиши возвращены к прежним"));
+        U.dirty = true;
+        break;
     case B_LANG: lang_set(!g_lang_en); break;
     case B_UP_APPLY: update_apply(); if (O.demo) ui_notice("%s", TR("в демо-режиме обновления не скачиваются")); break;
     case B_UP_LATER: { const UpdateState *us = update_state(); if (us) snprintf(upd_later, sizeof upd_later, "%s", us->version); upd_on = false; break; }
     case B_UP_RESTART: if (!update_restart()) ui_notice("%s", TR("перезапуск не удался - запустите программу заново")); break;
-    case B_UP_AUTO: update_auto_set(!update_auto()); break;
     case B_UP_ANYWAY: update_apply_anyway(); break;
     case B_UP_CANCEL: update_apply_cancel(); break;
     case B_UP_CHECK: update_check(true); if (O.demo) ui_notice("%s", TR("в демо-режиме обновления не проверяются")); break;
@@ -11241,10 +13004,24 @@ static void button(int id, int x, int y) {
     case B_WATCH_FULL: WV.full = !WV.full; U.full = true; break;
     case B_WATCH_CHAT: WV.chat = true; U.full = true; break;
     case B_WATCH_SHOW: WV.chat = false; WV.ch = S.open_ch; WV.gd = U.sel_guild; U.full = true; break;
-    case B_WSV_DN: wv_svol(-1); break;
-    case B_WSV_UP: wv_svol(1); break;
-    case B_WSV_0: wv_svol(0); break;
-    case B_WSV_MUTE: wv_smute(); break;
+    case B_WATCH_VDN: case B_WATCH_VUP: {        /* громкость звука ТРАНСЛЯЦИИ: свой ключ, голос участника не трогает */
+        u64 uid = WV.cam ? WV.cam : WS.user;
+        if (!uid) break;
+        int pc = (int)(voice_stream_volume(uid) * 100 + 0.5f) + (id == B_WATCH_VUP ? 10 : -10);   /* шаг 10% без дрейфа float */
+        voice_set_stream_volume(uid, (pc < 0 ? 0 : pc > 200 ? 200 : pc) / 100.0f);
+        U.full = true;                           /* процент в заголовке обновить */
+        break;
+    }
+    case B_WATCH_VMUTE: {                        /* звук демки вкл/выкл одним щелчком (в Discord так же) */
+        u64 uid = WV.cam ? WV.cam : WS.user;
+        if (!uid || WV.cam) break;
+        static u64 mv_uid; static float mv_prev = 1.0f;   /* что играло до выключения — вернуть при включении */
+        float sv = voice_stream_volume(uid);
+        if (sv > 0.005f) { mv_uid = uid; mv_prev = sv; voice_set_stream_volume(uid, 0); }
+        else voice_set_stream_volume(uid, mv_uid == uid && mv_prev > 0.005f ? mv_prev : 1.0f);
+        U.full = true;
+        break;
+    }
     case B_CAM: cu_toggle(!cu_on()); break;
     case B_CAM_PV: cu_pv_hide = !cu_pv_hide; U.full = true; break;
     case B_ANON: cu_anon_toggle(); break;
@@ -11273,7 +13050,7 @@ static void button(int id, int x, int y) {
     }
     case B_FALT: fm_open(FM_FALT, 0, 0); break;
     case B_IMGCLICK: img_click = !img_click; ui_notice(img_click ? TR("картинки - по щелчку") : TR("картинки - сразу")); break;
-    case B_NOTIFY: { int nm = notify_mode(); nm = nm == NOTIFY_OFF ? NOTIFY_PLAIN : nm == NOTIFY_PLAIN ? NOTIFY_TEXT : NOTIFY_OFF; notify_set(nm); break; }
+    case B_NOTIFY: { int nm = notify_mode(); nm = nm == NOTIFY_OFF ? NOTIFY_PLAIN : nm == NOTIFY_PLAIN ? NOTIFY_TEXT : NOTIFY_OFF; notify_set(nm); prefs()->notify = nm; prefs_save(); break; }
     case B_FILTER: U.settings = false; U.full = true; fm_open(FM_FILTER, 0, 0); break;
     case B_FULL: full_toggle(); break;
 #ifdef ASTRA_VIDEO
@@ -11377,12 +13154,19 @@ static void button(int id, int x, int y) {
         break;
     }
     case B_SETTINGS: U.settings = true; U.full = true; (void)x; (void)y; break;
-    case B_SET_CLOSE: U.settings = false; U.full = true; break;
+    case B_SET_CLOSE: U.settings = false; U.full = true; hk_capture = -1; break;
     case B_VADDN: voice_vad_adjust(-3); ui_notice(TR("порог голоса: %d дБ"), voice_vad_db()); break;
     case B_VADUP: voice_vad_adjust(3); ui_notice(TR("порог голоса: %d дБ"), voice_vad_db()); break;
     case B_QUIT: g_quit = true; break;
     case B_MEMBERS: U.members_off = !U.members_off; break;
-    case B_CHATX: U.vchat_off = !U.vchat_off; break;
+    case B_CHATX: {
+        /* в просмотре трансляции крестик закрывает колонку чата рядом с видео, в голосовом канале — его чат */
+#ifdef ASTRA_VIDEO
+        if (wv_on()) { WV.chat = false; WV.ch = S.open_ch; WV.gd = U.sel_guild; U.full = U.dirty = true; break; }
+#endif
+        U.vchat_off = !U.vchat_off;
+        break;
+    }
     case B_REQS: RQ.on = true; RQ.tab = 0; search_off(); if (S.open_ch) { S.open_ch = 0; msgs_clear(); U.sel_msg = -1; U.msg_scroll = 0; U.mode = M_NORMAL; } break;
     case B_RQTAB: RQ.tab = U.btn_arg ? 1 : 0; break;
     case B_RQ_OK: rq_answer(U.btn_arg, true); break;
@@ -11412,12 +13196,17 @@ static void button(int id, int x, int y) {
 }
 static void mouse(const Key *k) {
     if (k->button == 0) {
-        /* наведение: перерисовка, только если под курсором другая область */
+        /* наведение: перерисовка, только если под курсором другая область, и не чаще 25 раз в
+         * секунду (быстрое движение по списку иначе жгло процессор полными кадрами) */
         U.hx = k->x;
         U.hy = k->y;
         const Hit *h = hit_item(k->x, k->y);
         bool on = h && h->act != A_INPUT;
-        if (on != U.hov_on || (on && !hit_same(h, &U.hov))) U.dirty = true;
+        if (on != U.hov_on || (on && !hit_same(h, &U.hov))) {
+            i64 now = now_ms();
+            if (now - s_hov_t >= 40) { s_hov_t = now; s_hov_pend = false; U.dirty = true; }
+            else s_hov_pend = true;               /* дорисуем конечную позицию позже */
+        }
         return;
     }
     U.dirty = true;
@@ -11435,11 +13224,35 @@ static void mouse(const Key *k) {
         return;
     }
     if (IV.on && !U.help && !U.settings) {       /* просмотр картинки модален */
+        if (k->button == 4 || k->button == 5) {  /* колесо — масштаб (растровое окно) */
+            if (fine_on && giv_ok()) iv_zoom_step(k->button == 4 ? 1 : -1);
+            return;
+        }
         const Hit *ih = hit_item(k->x, k->y);
         if (k->button != 1 || !ih || ih->act != A_BTN) return;
         if (ih->sub == B_IV_X) iv_close();
         else if (ih->sub == B_IV_PREV) iv_step(-1);
         else if (ih->sub == B_IV_NEXT) iv_step(1);
+        else if (ih->sub == B_IV_ZIN) iv_zoom_step(1);
+        else if (ih->sub == B_IV_ZOUT) iv_zoom_step(-1);
+        else if (ih->sub == B_IV_ZFIT) iv_zoom_fit();
+        return;
+    }
+    if (vplay_state()->on && !U.help && !U.settings) {   /* видео-плеер модален: x, кадр, полоса, громкость */
+        const Hit *vh = hit_item(k->x, k->y);
+        if (k->button == 4 || k->button == 5) { vplay_vol_step(k->button == 4 ? 10 : -10); U.dirty = true; return; }
+        if (k->button != 1 || !vh) return;
+        if (vh->act == A_BTN && vh->sub == B_VP_X) vplay_close();
+        else if (vh->act == A_BTN && vh->sub == B_VP_AREA) vplay_toggle();
+        else if (vh->act == A_BTN && vh->sub == B_VP_VDN) { vplay_vol_step(-10); U.dirty = true; }
+        else if (vh->act == A_BTN && vh->sub == B_VP_VUP) { vplay_vol_step(10); U.dirty = true; }
+        else if (vh->act == A_BTN && vh->sub == B_VP_VMUTE) { vplay_mute_toggle(); U.dirty = true; }
+        else if (vh->act == A_VPBAR && vp_bar_w > 1 && vp_bar_dur > 0) {
+            int off = k->x - vp_bar_x0;
+            if (off < 0) off = 0;
+            if (off > vp_bar_w - 1) off = vp_bar_w - 1;
+            vplay_seek_abs(vp_bar_dur * off / (vp_bar_w - 1));
+        }
         return;
     }
     if (k->button == 4 || k->button == 5) { wheel(k->x, k->y, k->button == 4); return; }
@@ -11520,7 +13333,7 @@ static void mouse(const Key *k) {
     if (U.help) { if (h && h->act == A_BTN && k->button == 1) button(h->sub, k->x, k->y); return; }
     if (U.settings) {                            /* настройки: разделы и кнопки */
         if (!h || k->button != 1) return;
-        if (h->act == A_SETSEC) { if (h->arg == SS_KEYS) { U.settings = false; U.help = true; U.help_scroll = 0; U.full = true; } else U.set_sec = h->arg; }
+        if (h->act == A_SETSEC) { hk_capture = -1; U.set_sec = h->arg; }   /* «Горячие клавиши» — настоящий раздел */
         else if (h->act == A_BTN) button(h->sub, h->x, h->y);
         else if (h->act == A_DEV) dev_step(h->sub, h->arg);
         return;
@@ -11537,13 +13350,6 @@ static void mouse(const Key *k) {
         else if (h->act == A_ROW && h->arg >= 0 && h->arg < U.nrows && (U.rows[h->arg].kind == R_CHAN || U.rows[h->arg].kind == R_HEADER)) {
             U.menu_cid = U.rows[h->arg].id;          /* правый щелчок по каналу/категории — меню канала */
             menu_open(MENU_CHAN, -1, k->x, k->y);
-        } else if (h->act == A_GUILD && h->arg >= 1 && h->arg <= S.nguilds) {
-            select_guild(h->arg);                /* меню сервера действует на выбранный: сначала выбрать его */
-            menu_open(MENU_GUILD, -1, k->x, k->y);
-        } else if (h->act == A_FOLDER) {          /* №2: правый щелчок по папке — её меню */
-            const GuildFolder *fd = NULL;
-            int n = guild_folders(&fd);
-            if (h->arg >= 0 && h->arg < n && fd[h->arg].n) fold_menu(fd[h->arg].gids[0], k->x, k->y);
         } else if (h->act == A_ROW && h->arg >= 0 && h->arg < U.nrows && U.rows[h->arg].kind == R_MEMBER) {
             U.menu_uid = U.rows[h->arg].user;    /* правый щелчок по участнику голоса — его меню */
             U.menu_vch = U.rows[h->arg].id;
@@ -11553,23 +13359,8 @@ static void mouse(const Key *k) {
         return;
     }
     switch (h->act) {
-    case A_GUILD:
-        select_guild(h->arg);
-        U.focus = F_CHANNELS;
-        if (k->button == 1 && h->arg >= 1 && h->arg <= S.nguilds) rail_arm(k, S.guilds[h->arg - 1].id, false, -1, false);
-        break;
-    case A_FOLDER: {
-        /* №2: щелчок по папке только раскрывает / сворачивает её список серверов; выбранный сервер тот же */
-        folder_toggle(h->arg);
-        {
-            const GuildFolder *fd = NULL;
-            if (h->arg >= 0 && h->arg < guild_folders(&fd)) { rail_fcur = fold_id(fd, h->arg); U.focus = F_GUILDS; }
-        }
-        u64 g0 = 0;
-        for (int i = 0; i < nrh && !g0; i++) if (RH[i].it.kind == 1 && RH[i].it.fk == h->arg) g0 = RH[i].it.gid;
-        if (k->button == 1) rail_arm(k, g0, true, h->arg, true);
-        break;
-    }
+    case A_GUILD: select_guild(h->arg); U.focus = F_CHANNELS; break;
+    case A_FOLDER: folder_toggle(h->arg); break;
     case A_SLASH:
         if (!h->sub) sl_pick(h->arg);
         else if (SL.cmd >= 0) { const char *nm, *val; SL.sel = h->arg; if (cmd_choice(cmds_state()->c[SL.cmd].opt0 + SL.opt, h->arg, &nm, &val)) sl_next(val); }
@@ -11594,6 +13385,8 @@ static void mouse(const Key *k) {
         if (h->arg >= 0 && h->arg < S.nmsgs) { U.sel_msg = h->arg; U.focus = F_MESSAGES; U.follow_sel = false; }
         break;
     case A_IMGV: iv_open(h->arg); break;
+    case A_VID: vid_open(h->arg); break;
+    case A_AUD: aud_open(h->arg); break;
     case A_LINK: link_click(h->arg); break;
     case A_POLL: poll_click(h->arg >> 4, h->arg & 15); break;
     case A_POLLB: poll_btn(h->arg, h->sub); break;
@@ -11631,6 +13424,7 @@ static void mouse(const Key *k) {
     case A_CHLINK: if (h->arg >= 0 && h->arg < S.nchans) ui_open_channel(S.chans[h->arg].id); break;
     case A_MENT: if (h->arg >= 0 && h->arg < S.nusers) user_card(S.users[h->arg].id, k->x, k->y); break;
     case A_MEMB: { const MemRow *r = ml_row(h->arg); if (r && r->kind == MLR_MEMBER) user_card(r->id, k->x, k->y); break; }
+    case A_GRPM: if (h->arg >= 0 && h->arg < GRP_NUID) user_card(GRP_UIDS[h->arg], k->x, k->y); break;
     default: break;
     }
 }
@@ -11647,9 +13441,21 @@ static void handle_key(const Key *k) {
             U.dirty = true;
             return;
         }
-        if (k->button == 1) memset(&GD, 0, sizeof GD);   /* новое нажатие: прежнее «взятие» без отпускания забыто */
-        if (k->button == 6 && GD.armed) { rail_drag(k); return; }   /* №2: перетаскивание сервера */
-        if (k->button == 7 && GD.armed) rail_release(k);
+        if (hk_capture >= 0 && (k->button == 8 || k->button == 9)) {   /* назначение: боковые кнопки мыши (микрофону) */
+            U.dirty = true;
+            if (hk_set(hk_capture, k)) {
+                hk_capture = -1;
+                prefs_save();
+                if (g_hk_change_hook) g_hk_change_hook();   /* переегистрировать RegisterHotKey */
+                ui_notice(TR("горячая клавиша назначена"));
+            } else ui_notice(TR("боковые кнопки мыши можно назначить только микрофону"));
+            return;
+        }
+        if (hk_match(HK_MIC, k)) {               /* микрофон на боковой кнопке мыши: в окне тоже тогглит */
+            voice_toggle_mute();
+            U.dirty = true;
+            return;
+        }
         if (k->button == 7) { PW.drag = 0; return; }   /* отпускание левой: конец протяжки границы панели */
         if (k->button == 6 && PW.drag) {         /* №11: протяжка границы панели */
             int W2 = U.gw;
@@ -11663,7 +13469,23 @@ static void handle_key(const Key *k) {
         mouse(k);
         return;
     }
-    if (k->code == K_CHAR && k->ctrl && k->ch == 'q') { g_quit = true; return; }
+    if (hk_capture >= 0) {                       /* назначение горячей клавиши (ui.c SS_KEYS): съесть нажатое */
+        U.dirty = true;
+        if (k->code == K_ESC) {
+            hk_capture = -1;
+            ui_notice(TR("назначение отменено"));
+        } else {
+            Key nk = *k;
+            if (hk_set(hk_capture, &nk)) {
+                hk_capture = -1;
+                prefs_save();
+                if (g_hk_change_hook) g_hk_change_hook();   /* глобальная: переегистрировать в окне */
+                ui_notice(TR("горячая клавиша назначена"));
+            } else ui_notice(TR("это сочетание нельзя назначить (Ctrl/Alt+клавиша, F1..F12, Insert, NumLock, CapsLock, ScrollLock, Pause или Alt+Enter; микрофону - любая клавиша)"));
+        }
+        return;
+    }
+    if (hk_match(HK_QUIT, k)) { g_quit = true; return; }
     if (ptt_capture && ((k->code != K_MOUSE && k->code != K_RESIZE) || (k->code == K_MOUSE && (k->button == 8 || k->button == 9)))) {   /* №141 */
         U.dirty = true;
         ptt_capture = false;
@@ -11673,10 +13495,10 @@ static void handle_key(const Key *k) {
         else ui_notice(TR("эту клавишу нельзя назначить рации"));
         return;
     }
-    if (k->code == K_ENTER && k->alt && !k->ctrl && full_toggle()) return;
+    if (hk_match(HK_FULL, k) && full_toggle()) return;
     if (!LG.on && k->code == K_CHAR && k->alt && !k->ctrl && k->ch >= '1' && k->ch <= '9' && (int)(k->ch - '1') < TB.n) { tab_go((int)(k->ch - '1')); return; }
 #ifdef ASTRA_VIDEO
-    if (!LG.on && !U.help && !U.settings && wv_on() && wv_key(k)) return;   /* просмотр трансляции: Alt+W, Alt+F, Alt+стрелки, Esc; звук трансляции: Alt+- Alt+= Alt+0 Alt+M */
+    if (!LG.on && !U.help && !U.settings && wv_on() && wv_key(k)) return;   /* просмотр трансляции: Alt+W, Alt+F, Alt+стрелки, Esc */
 #endif
     if (!LG.on && k->code == K_CHAR && k->ctrl && !k->alt && (k->ch == 'w' || k->ch == 'W' || k->ch == 0x446 || k->ch == 0x426) && TB.n && !(U.focus == F_INPUT && U.in.len)) { tab_close(tab_pos(S.open_ch)); return; }   /* в поле с текстом Ctrl+W стирает слово */   /* №16; в консоли Alt+Enter — перенос строки */
     if (k->code == K_CHAR && k->ctrl && !k->alt && (k->ch == '=' || k->ch == '+' || k->ch == '-' || k->ch == '_' || k->ch == '0')) {
@@ -11695,6 +13517,24 @@ static void handle_key(const Key *k) {
         return;
     }
     if (AVB.uid) { if (k->code == K_ESC || k->code == K_ENTER) avb_close(); U.dirty = true; return; }   /* №101 */
+    if (vplay_state()->on && !U.help && !U.settings) {   /* видео-плеер: Esc, Space/Enter, Left/Right, -/+, M, S */
+        U.dirty = true;
+        if (k->code == K_ESC) vplay_close();
+        else if (k->code == K_LEFT) vplay_seek(-10000);
+        else if (k->code == K_RIGHT) vplay_seek(10000);
+        else if (k->code == K_UP) vplay_vol_step(10);
+        else if (k->code == K_DOWN) vplay_vol_step(-10);
+        else if (k->code == K_ENTER || (k->code == K_CHAR && !k->ctrl && !k->alt && k->ch == ' ')) vplay_toggle();
+        else if (k->code == K_CHAR && !k->ctrl && !k->alt && (k->ch == '+' || k->ch == '=')) vplay_vol_step(10);
+        else if (k->code == K_CHAR && !k->ctrl && !k->alt && (k->ch == '-' || k->ch == '_')) vplay_vol_step(-10);
+        else if (k->code == K_CHAR && !k->ctrl && !k->alt && (k->ch == 'm' || k->ch == 'M' || k->ch == 0x44c || k->ch == 0x42c)) vplay_mute_toggle();
+        else if (k->code == K_CHAR && !k->ctrl && !k->alt && (k->ch == 's' || k->ch == 'S' || k->ch == 0x44b || k->ch == 0x42b)) {
+            char path[600], err[160];
+            if (vplay_save_current(path, sizeof path, err, sizeof err)) notice_saved(path);
+            else ui_notice(TR("не сохранено: %s"), err);
+        }
+        return;
+    }
     if (tm_on) { if (k->code == K_ESC) { tm_on = false; thread_members_close(); } U.dirty = true; return; }   /* №97 */
     if (rules_on) { if (k->code == K_ESC) { rules_on = false; guild_rules_close(); } U.dirty = true; return; }   /* №128 */
     if (upd_on) {                                /* обновление: Enter — главная кнопка, Esc — «Позже» */
@@ -11706,11 +13546,28 @@ static void handle_key(const Key *k) {
         return;
     }
     if (CSEL.on && !U.help && !U.settings) { comp_sel_key(k); return; }   /* окно списка бота */
-    if (IV.on && !U.help && !U.settings) {       /* просмотр картинки: Left/Right — соседние, Esc — закрыть */
+    if (IV.on && !U.help && !U.settings) {       /* просмотр картинки: Left/Right — соседние, S — сохранить, Esc — закрыть */
         U.dirty = true;
+        bool bgv = fine_on && giv_ok();          /* растровое окно: есть масштаб и панорама */
+        bool plus = k->code == K_CHAR && !k->ctrl && !k->alt && (k->ch == '+' || k->ch == '=');
+        bool minus = k->code == K_CHAR && !k->ctrl && !k->alt && (k->ch == '-' || k->ch == '_');
+        bool sav = k->code == K_CHAR && !k->ctrl && !k->alt && (k->ch == 's' || k->ch == 'S' || k->ch == 0x44b || k->ch == 0x42b);
         if (k->code == K_ESC) iv_close();
-        else if (k->code == K_LEFT) iv_step(-1);
-        else if (k->code == K_RIGHT) iv_step(1);
+        else if (bgv && IV.zoom) {               /* приближено: стрелки — панорама, +/- — масштаб */
+            if (k->code == K_LEFT) iv_pan(-1, 0);
+            else if (k->code == K_RIGHT) iv_pan(1, 0);
+            else if (k->code == K_UP) iv_pan(0, -1);
+            else if (k->code == K_DOWN) iv_pan(0, 1);
+            else if (plus) iv_zoom_step(1);
+            else if (minus) iv_zoom_step(-1);
+            else if (sav) iv_save();
+        } else {
+            if (k->code == K_LEFT) iv_step(-1);
+            else if (k->code == K_RIGHT) iv_step(1);
+            else if (bgv && plus) iv_zoom_step(1);
+            else if (bgv && minus) iv_zoom_step(-1);
+            else if (sav) iv_save();
+        }
         return;
     }
     {
@@ -11740,14 +13597,14 @@ static void handle_key(const Key *k) {
     }
     if (U.settings && !U.help) {
         U.dirty = true;
-        if (k->code == K_ESC) { U.settings = false; U.full = true; return; }
+        if (k->code == K_ESC) { fprintf(stderr, "DBG_ESC close capture=%d\n", hk_capture); U.settings = false; U.full = true; return; }
         if (k->code == K_UP && U.set_sec > 0) { U.set_sec--; return; }
         if (k->code == K_DOWN && U.set_sec < NSEC - 1) { U.set_sec++; return; }
     }
     /* №38: Ctrl+C — скопировать выделенный текст; Esc снимает выделение (и работает дальше как обычно) */
     if (SEL.on && k->code == K_CHAR && k->ctrl && !k->alt && (k->ch == 'c' || k->ch == 'C' || k->ch == 0x441 || k->ch == 0x421)) { sel_copy(); return; }
     if (k->code == K_ESC && (SEL.on || SEL.a_msg)) sel_clear();
-    if (k->code == K_CHAR && k->ctrl && !k->alt && (k->ch == 'k' || k->ch == 'K' || k->ch == 0x43B || k->ch == 0x41B) && !U.help && !U.settings) {
+    if (hk_match(HK_QS, k) && !U.help && !U.settings) {
         U.qs = !U.qs; U.qs_q[0] = 0; U.qs_sel = 0; U.menu = U.pick = U.ep = false; U.dirty = true;
         return;
     }
@@ -11797,11 +13654,10 @@ static void handle_key(const Key *k) {
      * Alt+Shift+Up/Down непрочитанный канал, Shift+Esc прочитать сервер (Esc в поле ввода — канал) */
     if (!U.help && !U.settings && U.mode == M_NORMAL) {
         u32 c = k->ch;
-        if (k->code == K_CHAR && k->ctrl && !k->alt && !k->shift && (c == 'i' || c == 'I' || c == 0x448 || c == 0x428)) { rpanel_open(RP_INBOX); U.dirty = true; return; }
+        if (hk_match(HK_INBOX, k)) { rpanel_open(RP_INBOX); U.dirty = true; return; }
         if (k->code == K_CHAR && k->ctrl && k->shift && (c == 'm' || c == 'M' || c == 0x44C || c == 0x42C)) { voice_toggle_mute(); U.dirty = true; return; }
         if (k->code == K_CHAR && k->ctrl && k->shift && (c == 'd' || c == 'D' || c == 0x432 || c == 0x412)) { voice_toggle_deaf(); U.dirty = true; return; }
         if (k->alt && (k->code == K_UP || k->code == K_DOWN) && U.moving) { move_step(k->code == K_UP ? -1 : 1); U.dirty = true; return; }
-        if (k->alt && !k->ctrl && !k->shift && (k->code == K_UP || k->code == K_DOWN) && U.focus == F_GUILDS) { rail_key_move(k->code == K_UP ? -1 : 1); return; }   /* №2 */
         if (k->alt && (k->code == K_UP || k->code == K_DOWN)) { chan_step(k->code == K_UP ? -1 : 1, k->shift); U.dirty = true; return; }
         if (k->code == K_ESC && U.moving) { U.moving = false; ui_notice(TR("перестановка закончена")); U.dirty = true; return; }
         if (k->code == K_ESC && k->shift) {
@@ -11812,11 +13668,11 @@ static void handle_key(const Key *k) {
             return;
         }
     }
-    /* Ctrl+F — поиск, Ctrl+O — отправить файл (кириллическая раскладка: а / щ) */
+    /* Ctrl+F — поиск (переназначается), Ctrl+O — отправить файл (кириллическая раскладка: щ) */
     if (k->code == K_CHAR && k->ctrl && !k->alt && !U.help && !U.settings && (U.mode == M_NORMAL || U.mode == M_REPLY)) {
         u32 c = k->ch;
-        if (c == 'f' || c == 'F' || c == 0x430 || c == 0x410) { search_begin(); U.dirty = true; return; }
-        if (c == 'o' || c == 'O' || c == 0x449 || c == 0x429) { file_enter(); U.dirty = true; return; }
+        if (hk_match(HK_FIND, k)) { search_begin(); U.dirty = true; return; }
+        if (c == 'o' || c == 'O' || c == 0x449 || c == 0x429) { file_enter(true); U.dirty = true; return; }
     }
     if ((U.sr_open || U.rp) && U.mode == M_NORMAL && !U.help && !U.settings && !U.menu) {
         if (k->code == K_ESC && (U.sr_focus || U.focus != F_INPUT || !U.in.len)) { search_off(); U.dirty = true; return; }
@@ -11851,9 +13707,9 @@ static void handle_key(const Key *k) {
             }
         }
     }
-    if (k->code == K_F1) { U.help = !U.help; U.help_scroll = 0; U.full = true; U.dirty = true; return; }
-    /* смена голоса: F11 (в Windows Terminal F11 — полный экран, поэтому ещё Alt+V / Alt+м) */
-    if (k->code == K_F11 || (k->code == K_CHAR && k->alt && !k->ctrl && (k->ch == 'v' || k->ch == 'V' || k->ch == 0x43C || k->ch == 0x41C))) {
+    if (hk_match(HK_HELP, k)) { U.help = !U.help; U.help_scroll = 0; U.full = true; U.dirty = true; return; }
+    /* смена голоса: F11 по назначению (в Windows Terminal F11 — полный экран, поэтому ещё Alt+V / Alt+м) */
+    if (hk_match(HK_VFX, k) || (k->code == K_CHAR && k->alt && !k->ctrl && (k->ch == 'v' || k->ch == 'V' || k->ch == 0x43C || k->ch == 0x41C))) {
         fx_cycle();
         return;
     }
@@ -11862,7 +13718,7 @@ static void handle_key(const Key *k) {
     if (k->code == K_F12 || (k->code == K_CHAR && k->alt && !k->ctrl && (k->ch == 'c' || k->ch == 'C' || k->ch == 0x441 || k->ch == 0x421))) { cu_toggle(false); return; }
     if (k->code == K_CHAR && k->alt && !k->ctrl && (k->ch == 'e' || k->ch == 'E' || k->ch == 0x443 || k->ch == 0x423)) { cu_anon_toggle(); return; }   /* Alt+E (Alt+у) */
 #endif
-    if (k->code >= K_F2 && k->code <= K_F10) { voice_keys(k); return; }
+    if (vk_gate(k)) { voice_keys(k); return; }
     if (U.help && k->code == K_ESC) { U.help = false; U.full = true; U.dirty = true; return; }
     /* открытая справка листается стрелками и PgUp/PgDn (верхняя граница - в render) */
     if (U.help && (k->code == K_UP || k->code == K_DOWN || k->code == K_PGUP || k->code == K_PGDN)) {
@@ -11928,6 +13784,7 @@ static void handle_key(const Key *k) {
     }
     if (k->code == K_PGUP || k->code == K_PGDN) {
         int step = U.H > 10 ? U.H - 8 : 4;
+        img_scroll_hold(160);                    /* листаем: новые картинки — после остановки */
         U.follow_sel = false;                    /* листаем свободно; Up/Down/End вернут привязку */
         if (k->code == K_PGUP) {
             U.msg_scroll += step;
@@ -11940,20 +13797,10 @@ static void handle_key(const Key *k) {
     }
     switch (U.focus) {
     case F_GUILDS:
-        if (k->code == K_UP) rail_step(-1);
-        else if (k->code == K_DOWN) rail_step(1);
-        else if (k->code == K_HOME) rail_step(-2);
-        else if (k->code == K_END) rail_step(2);
-        else if ((k->code == K_ENTER || k->code == K_RIGHT || k->code == K_LEFT) && rail_fold_key(k->code)) U.dirty = true;   /* №2 папка */
-        else if (k->code == K_CHAR && k->ch == ' ' && rail_fold_key(K_ENTER)) U.dirty = true;
-        else if (k->code == K_CHAR && (k->ch == 'm' || k->ch == 'M' || k->ch == 0x44C || k->ch == 0x42C) && fold_by_id(rail_fcur) >= 0) {
-            /* m (ь) — меню папки у её плитки */
-            const GuildFolder *fd = NULL;
-            int fk = fold_by_id(rail_fcur), y = 6;
-            guild_folders(&fd);
-            for (int i = 0; i < nrh; i++) if (RH[i].it.kind == 1 && RH[i].it.fk == fk) y = RH[i].y;
-            fold_menu(fd[fk].gids[0], RAIL_W, y);
-        }
+        if (k->code == K_UP) select_guild(U.sel_guild - 1);
+        else if (k->code == K_DOWN) select_guild(U.sel_guild + 1);
+        else if (k->code == K_HOME) select_guild(0);
+        else if (k->code == K_END) select_guild(S.nguilds);
         else if (k->code == K_ENTER || k->code == K_RIGHT) {
             /* Enter на «домой» при открытой беседе — экран «Друзья», как щелчок по «Друзья» */
             if (k->code == K_ENTER && U.sel_guild == 0 && S.open_ch) { button(B_FRIENDS, 0, 0); U.focus = F_MESSAGES; }
@@ -12063,12 +13910,13 @@ static void editor_key(const Key *k) {
     }
 }
 
-/* Паник-кей. Каждое нажатие сначала отдаётся panic_key(); на третьем нажатии подряд он не возвращается.
- * true от panic_key() значит «это паник-клавиша, нажатие засчитано»: её обычное действие придерживается
- * (до 2 нажатий, 1,5 с после последнего), чтобы тройное нажатие не успело, например, отправить сообщение
- * Enter'ом или переключить колонку Tab'ом. Не было третьего — придержанные нажатия выполняются как обычно
- * (с задержкой), другая клавиша выпускает их сразу и по порядку. Движение мыши — не нажатие: оно
- * в паник-модуль не идёт и серию не сбрасывает; щелчок и колесо — идут (это другая «клавиша»). */
+/* Паник-кей. Каждое нажатие сначала отдаётся panic_key(): 1 — нажатие засчитано, обычное действие
+ * придерживается (до 2 нажатий, 1,5 с после последнего), чтобы тройное нажатие не успело, например,
+ * отправить сообщение Enter'ом или переключить колонку Tab'ом. Не было третьего — придержанные
+ * нажатия выполняются как обычно (с задержкой), другая клавиша выпускает их сразу и по порядку.
+ * 2 — паника сработала: третье нажатие и всё придержанное выбрасываем, иначе Enter после паники
+ * отправил бы сообщение. Движение мыши — не нажатие: оно в паник-модуль не идёт и серию не
+ * сбрасывает; щелчок и колесо — идут (это другая «клавиша»). */
 #define PANIC_HOLD_MS 1500
 static void pk_release(void) {
     int n = U.npk;
@@ -12081,7 +13929,12 @@ void ui_handle_input(void) {
     int n;
     while ((n = term_read(k, 64)) > 0) for (int i = 0; i < n && !g_quit; i++) {
         if (k[i].code == K_MOUSE && k[i].button == 0) { handle_key(&k[i]); continue; }
-        bool is_panic = panic_key(&k[i]);
+        int is_panic = panic_key(&k[i]);
+        if (is_panic == 2) {                     /* паника сработала: серию выбросить целиком */
+            U.npk = 0;
+            U.pk_until = 0;
+            continue;
+        }
         if (is_panic && k[i].code != K_RESIZE) {
             if (U.npk == 2) pk_release();        /* окно паник-модуля уже сброшено */
             U.pk[U.npk++] = k[i];
@@ -12093,8 +13946,172 @@ void ui_handle_input(void) {
     }
 }
 
+/* Управление памятью (ui_tick): тяжёлые буферы — вон. all (окно скрыто в трее / закрытие):
+ * ВСЁ — растры img.c (BGRA), пул превью, слоты слоя окна, просмотр и аватар крупно (их буферы
+ * освобождают iv_close/avb_close). По таймеру: растры, не показывавшиеся 2-3 мин (img.c сам
+ * выгружает по тому же окну каждый кадр), плюс trim кучи. Лёгкие ASCII-клетки (аватары, ~64 КБ)
+ * остаются в кэше. Безопасно: img.c сам держит учёт, ent_free затирает память и обнуляет записи;
+ * слоты gui_grid.c — под мьютексом. */
+static void ui_mem_shrink(bool all) {
+    if (all) {
+        if (IV.on) iv_close();
+        if (AVB.uid) avb_close();
+    }
+    img_mem_free(all);
+#ifdef ASTRA_VIDEO
+    picpool_drop();                              /* пул растровых превью — только оконная сборка */
+#endif
+    giv_pics_free_all();
+    fine_cache_drop();                           /* буферы слоёв окна: пересоберутся сами (в трее — безвредно, на экране — один тяжёлый кадр) */
+    if (!g_audio_busy) plat_trim();              /* вернуть системе освободившиеся страницы кучи; в звонке кучу не трогаем: пауза потока = треск (audio_wasapi.c) */
+}
 void ui_tick(void) {
     i64 now = now_ms();
+#ifdef ASTRA_DIAG
+    {   /* диагностика: перебрать каналы и найти сообщение со стикерами (проверка CPU на живых Lottie) */
+        static bool sk_done; static u64 sk_cand[400]; static int sk_n, sk_i; static i64 sk_t; static u64 sk_cur;
+        static int sk_best_lot, sk_best_n; static u64 sk_best_ch, sk_best_msg;
+        if (!sk_done && getenv("ASTRA_DIAG_SCAN_STICK") && S.nchans > 0) {
+            if (!sk_n) {
+                for (int i = 0; i < S.nchans && sk_n < 400; i++) {
+                    Channel *c = &S.chans[i];
+                    if (c->type == CH_CATEGORY || c->type == CH_VOICE || c->type == CH_STAGE || c->type == CH_FORUM) continue;
+                    sk_cand[sk_n++] = c->id;
+                }
+                for (int i = 1; i < sk_n; i++) {   /* по свежести последнего сообщения */
+                    u64 v = sk_cand[i]; Channel *cv = chan_find(v);
+                    int j = i - 1;
+                    while (j >= 0) {
+                        Channel *cj = chan_find(sk_cand[j]);
+                        if ((cj ? cj->last_msg : 0) >= (cv ? cv->last_msg : 0)) break;
+                        sk_cand[j + 1] = sk_cand[j]; j--;
+                    }
+                    sk_cand[j + 1] = v;
+                }
+                win_log("diag scan: channels=%d", sk_n);
+            }
+            if (now >= sk_t) {
+                if (sk_cur && S.open_ch == sk_cur) {
+                    for (int i = 0; i < S.nmsgs; i++) {
+                        Message *m = &S.msgs[i];
+                        int lot = 0;
+                        for (int j = 0; j < m->nstick; j++) if (m->stick[j].fmt == 3) lot++;
+                        if (m->nstick && (lot || m->nstick >= 3))
+                            win_log("diag scan hit ch=%llu msg=%llu nstick=%d lot=%d",
+                                    (unsigned long long)sk_cur, (unsigned long long)m->id, m->nstick, lot);
+                        if (lot > sk_best_lot || (lot == sk_best_lot && m->nstick > sk_best_n)) {
+                            sk_best_lot = lot; sk_best_n = m->nstick;
+                            sk_best_ch = sk_cur; sk_best_msg = m->id;
+                        }
+                    }
+                }
+                if (sk_i < sk_n) {
+                    sk_cur = sk_cand[sk_i++];
+                    if (sk_i <= 3 || sk_i % 20 == 0)
+                        win_log("diag scan: %d/%d ch=%llu", sk_i, sk_n, (unsigned long long)sk_cur);
+                    ui_open_channel(sk_cur);
+                    sk_t = now + 1200;
+                } else {
+                    sk_done = true;
+                    if (sk_best_msg) {
+                        win_log("diag scan best ch=%llu msg=%llu nstick=%d lot=%d",
+                                (unsigned long long)sk_best_ch, (unsigned long long)sk_best_msg,
+                                sk_best_n, sk_best_lot);
+                        msgs_jump(sk_best_ch, sk_best_msg);
+                    } else win_log("diag scan: стикеров не найдено");
+                }
+            }
+        }
+    }
+    {   /* диагностика: открыть канал и прыгнуть к сообщению со стикерами (проверка CPU на живых Lottie) */
+        static bool dj_done; static i64 dj_t;
+        const char *jch = getenv("ASTRA_DIAG_CH");
+        if (!dj_done && getenv("ASTRA_DIAG_JUMP_STICK")) {
+            if (!S.open_ch && jch && jch[0]) {
+                if (now - dj_t >= 3000) {
+                    dj_t = now;
+                    u64 ch = strtoull(jch, NULL, 10);
+                    Channel *c = chan_find(ch);
+                    win_log("diag: ch want=%llu found=%d chans=%d nguilds=%d", (unsigned long long)ch,
+                            c ? 1 : 0, S.nchans, S.nguilds);
+                    if (c) ui_open_channel(ch);
+                }
+            } else if (S.open_ch && S.nmsgs > 0) {
+                static int dj_pages;
+                const char *jmsg = getenv("ASTRA_DIAG_JUMP_MSG");
+                if (jmsg && jmsg[0]) {
+                    dj_done = true;
+                    u64 mid = strtoull(jmsg, NULL, 10);
+                    win_log("diag: jump msg ch=%llu msg=%llu", (unsigned long long)S.open_ch, (unsigned long long)mid);
+                    msgs_jump(S.open_ch, mid);
+                } else {
+                    bool hit = false;
+                    for (int i = S.nmsgs - 1; i >= 0; i--)
+                        if (S.msgs[i].nstick) {
+                            dj_done = true; hit = true;
+                            win_log("diag: jump sticker ch=%llu msg=%llu nstick=%d",
+                                    (unsigned long long)S.open_ch, (unsigned long long)S.msgs[i].id, S.msgs[i].nstick);
+                            msgs_jump(S.open_ch, S.msgs[i].id);
+                            break;
+                        }
+                    if (!hit && !U.loading && !S.history_end && dj_pages < 200 && now - dj_t >= 500) {
+                        dj_t = now; dj_pages++;
+                        win_log("diag: older page %d nmsgs=%d", dj_pages, S.nmsgs);
+                        fetch_messages(true);
+                    }
+                }
+            }
+        }
+    }
+    {   /* диагностика: начать полную клеточную раскадровку Lottie (LR.run) без открытия канала.
+         * Запрос повторяем: одиночный Ent может вытесниться полным кадром до начала загрузки. */
+        static int sp_n; static i64 sp_t;
+        const char *sp = getenv("ASTRA_DIAG_SPIN");
+        if (sp && sp[0] && sp_n < 60 && now - sp_t >= 300) {
+            sp_t = now;
+            if (sp_n == 0) win_log("diag spin: start id=%s hidden=%d", sp, gb_hidden() ? 1 : 0);
+            img_diag_spin(strtoull(sp, NULL, 10));
+            sp_n++;
+        }
+    }
+#endif
+    if (s_hov_pend && now - s_hov_t >= 40) { s_hov_t = now; s_hov_pend = false; U.dirty = true; }   /* конечная позиция наведения */
+    {   /* мини-анимация «печатает»: точки меняются ~3 раза в секунду */
+        static i64 dot_was = -1;
+        bool vis = S.ntyping > 0 && S.typing[0].until > now && S.typing[0].name[0];
+        i64 dot = (now / 1200) % 4;
+        if (vis && dot != dot_was) U.dirty = true;
+        dot_was = vis ? dot : -1;
+    }
+    {   /* память: в трее — всё лишнее сразу; на экране — невидимые растры раз в 10 минут */
+        static i64 mem_next;
+        static bool hid_was;
+        bool hid = gb_hidden();
+        if (hid && !hid_was) ui_mem_shrink(true);
+        else if (!hid && now >= mem_next) { ui_mem_shrink(false); mem_next = now + 10 * 60 * 1000; }
+        if (hid) mem_next = now + 10 * 60 * 1000;
+        if (!hid) img_expire();                  /* растры старше 2-3 мин — вон; кадры могли не идти (окно простаивает) */
+        hid_was = hid;
+    }
+    {   /* заголовок окна: сколько всего непрочитанных упоминаний (ЛС и @) — видно на панели задач */
+        static int was = -1;
+        int t = store_mentions_total();
+        if (t != was) {
+            was = t;
+            char b[48];
+            snprintf(b, sizeof b, t > 0 ? "Astra DS (%d)" : "Astra DS", t);
+            plat_set_title(b);
+        }
+    }
+    {   /* «сколько играет» — смена минуты: перерисовать список участников, друзей и карточку */
+        static i64 act_min;
+        i64 wm = wall_ms() / 60000;
+        if (act_min != wm) {
+            act_min = wm;
+            if (ml_act_deadline() || rel_act_deadline()) U.dirty = true;
+        }
+    }
+    rem_tick();                                  /* подошедшие напоминания: уведомление у значка в трее */
     {
         static bool ep_was;
         if (ep_was && !U.ep) emoji_close();      /* №32: эмодзи сервера живут, пока открыт пикер */
@@ -12189,15 +14206,7 @@ void ui_tick(void) {
                 if (us->phase == UP_DOWNLOADING || us->phase == UP_READY || (us->phase == UP_FAILED && upd_on)) upd_on = !LG.on;
             }
             if (us && us->phase == UP_DOWNLOADING) U.dirty = true;   /* полоса загрузки */
-            static bool told;                    /* один раз за всё время: о проверке обновлений */
-            if (!told && S.ready && !LG.on) {
-                told = true;
-                char b2[4] = "";
-                if (!O.demo && !O.no_save && keyring_load("upd_told", b2, sizeof b2) <= 0 && update_auto()) {
-                    ui_notice("%s", TR("Astra DS раз в сутки проверяет обновления на GitHub. Отключить - Настройки > Обновления или --no-update"));
-                    keyring_save("upd_told", "1", 1);
-                }
-            }
+            /* автообновление отключено: уведомление «раз в сутки проверяет обновления» больше не нужно */
         }
         /* №57: индекс команд — пока в поле «/...» или вводятся опции; иначе освобождён */
         bool slw = SL.cmd >= 0 || sl_typing();
@@ -12213,6 +14222,21 @@ void ui_tick(void) {
             vm_pos = vm->pos_ms / 250; vm_mid = vm->mid; vm_act = vm->active; vm_load = vm->loading;
             U.dirty = true;
         }
+    }
+    {
+        /* видео-плеер: смена состояния/кадра/положения — перерисовать; свип отложенных удалений */
+        static bool vp_on;
+        static u64 vp_seq;
+        static int vp_phase = -1, vp_pct = -2, vp_vol = -1;
+        static i64 vp_pos = -1000, vp_dur = -1;
+        const VPlayState *vps = vplay_state();
+        if (vps->on != vp_on || vps->phase != vp_phase || vps->frames != vp_seq ||
+            vps->pos_ms / 250 != vp_pos / 250 || vps->dur_ms != vp_dur || vps->dl_pct != vp_pct || vps->vol != vp_vol) {
+            vp_on = vps->on; vp_seq = vps->frames; vp_phase = vps->phase;
+            vp_pct = vps->dl_pct; vp_pos = vps->pos_ms; vp_dur = vps->dur_ms; vp_vol = vps->vol;
+            U.dirty = true;
+        }
+        vplay_service();
     }
     {
         static int lv_was = -2;
@@ -12267,7 +14291,7 @@ void ui_tick(void) {
         cap_was = pend;
     }
     static bool typing_was;
-    bool typing = S.typing_until > now;
+    bool typing = S.ntyping > 0 && S.typing[0].until > now;
     if (typing != typing_was) { typing_was = typing; U.dirty = true; }
     static bool notice_was;
     bool notice = U.notice_until > now;
@@ -12283,9 +14307,20 @@ void ui_tick(void) {
 i64 ui_next_wake(void) {
     i64 t = INT64_MAX, now = now_ms();
     if (U.ack_at) t = U.ack_at;
-    if (S.typing_until > now && S.typing_until < t) t = S.typing_until;
+    for (int i = 0; i < S.ntyping; i++)
+        if (S.typing[i].until > now) {            /* «печатает»: конец и смена точек */
+            if (S.typing[i].until < t) t = S.typing[i].until;
+            i64 d = now + (1200 - now % 1200);
+            if (d < t) t = d;
+        }
     if (U.notice_until > now && U.notice_until < t) t = U.notice_until;
     if (U.npk && U.pk_until < t) t = U.pk_until;
+    { i64 vt = vplay_next_wake(); if (vt < t) t = vt; }   /* удаление просмотренного видео по сроку */
+    { i64 it = img_expire_deadline(); if (it < t) t = it; }   /* выгрузка растров по сроку, пока кадры не идут */
+    { i64 ad = ml_act_deadline();               /* смена минуты «сколько играет» (wall -> monotonic) */
+      if (ad) { ad = now + (ad - wall_ms()); if (ad < t) t = ad; } }
+    { i64 rd = rel_act_deadline();
+      if (rd) { rd = now + (rd - wall_ms()); if (rd < t) t = rd; } }
     return t;
 }
 
@@ -12314,7 +14349,7 @@ void ui_on_message(u64 channel_id, bool mention) {
 static void ui_drop_file(const char *path) {
     if (!path || !*path || LG.on) return;
     if (!chan_find(S.open_ch)) { ui_notice(TR("перетащите файл в открытый канал или беседу")); return; }
-    if (U.mode != M_FILE) file_enter();
+    if (U.mode != M_FILE) file_enter(false);
     if (U.mode != M_FILE) return;
     in_clear();
     for (const char *q = path; *q; ) { u32 c; q += utf8_dec(q, &c); in_insert(c); }
@@ -12330,6 +14365,7 @@ void ui_init(void) {
         share_self_excluded(hc && ok);           /* не скрыто — свои окна считаются перекрытием */
     }
 #endif
+    rem_init();                                  /* напоминания прошлых запусков: из хранилища в память */
     if (!lang_inited) ui_lang_init(-1);
     U.focus = F_GUILDS;
     U.full = true;
@@ -12337,6 +14373,8 @@ void ui_init(void) {
     U.hx = U.hy = -1;
 }
 void ui_shutdown(void) {
+    vplay_shutdown();                            /* видео: остановить и стереть всё скачанное */
+    ui_mem_shrink(true);                         /* выход: тяжёлые буферы (растры, пул превью) — вон до финала */
     buf_wipe(&LG.user); buf_wipe(&LG.pass); buf_wipe(&LG.code); buf_wipe(&LG.link);
     wipe(qr_m, sizeof qr_m); wipe(qr_for, sizeof qr_for);
     buf_wipe(&U.in);
@@ -12353,6 +14391,9 @@ void ui_shutdown(void) {
     seg_hash = NULL;
     seg_n = 0;
     fine_cache_drop();
+#ifdef ASTRA_VIDEO
+    picpool_drop();                              /* буферы растровых превью ленты */
+#endif
     U.rows = NULL; U.hash = NULL; U.cell = NULL; U.ml = NULL;
     U.mlcap = U.caprows = U.nrows = 0;
     U.gw = U.gh = 0;

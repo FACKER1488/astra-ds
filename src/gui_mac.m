@@ -380,6 +380,10 @@ static void vid_draw(CGContextRef c, NSRect dirty) {
     for (int i = 0; i < k; i++)
         if (NSIntersectsRect(dirty, NSMakeRect(t[i].x, t[i].y, t[i].w, t[i].h))) vid_put(c, &t[i]);
     gcam_paint_unlock();
+    if (giv_paint_lock(&g)) {                   /* просмотр/аватар крупно — поверх всего */
+        if (NSIntersectsRect(dirty, NSMakeRect(g.x, g.y, g.w, g.h))) vid_put(c, &g);
+        giv_paint_unlock();
+    }
 }
 #endif
 

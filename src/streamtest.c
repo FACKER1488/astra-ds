@@ -57,6 +57,12 @@
 #pragma GCC diagnostic pop
 #endif
 
+/* Лестница давления канала (voice_stream.c: NACK+PLI зрителя -> шаг 0..5). Сильные версии — в voice_stream.c,
+ * здесь слабые заглушки: share-луп собирается и без голосового модуля (замер --streamtest без сети). */
+__attribute__((weak)) int vs_press_step(void) { return 0; }
+__attribute__((weak)) int voice_stream_queued(void) { return 0; }
+__attribute__((weak)) long long voice_stream_remb(void) { return 0; }
+
 /* Рабочая память кодера (scratch) — по требованию: адреса резервируются, страница выделяется при первом обращении
  * (обработчик исключений). Из ~2 МБ scratch большую часть занимает буфер выхода «на худший случай», а кадр при
  * 1-2 Мбит/с пишет в него десятки КБ — частная память меньше на ~1,5-1,8 МБ. Только свой диапазон адресов. */
@@ -133,7 +139,6 @@ static double thread_cpu_ms(void) {
 static double psnr_y(const uint8_t *a, const uint8_t *b, size_t n);
 typedef struct {
     int ow, oh, fps, scene, kbps;                /* scene: 0 desk, 1 scroll, 2 video */
-    int ah;                                      /* строк в буфере Y: oh до целых блоков 16 (1080 -> 1088, кодер пишет туда) */
     int sw, sh, sx, sy;                          /* источник: размер и левый верхний угол на экране */
     HDC src;                                     /* экран или синтетический «экран» в памяти */
     HDC vdc; HBITMAP vbm; uint32_t *vpix;        /* синтетика */
@@ -151,6 +156,7 @@ typedef struct {
     HDC pdc; HBITMAP pbm; HGDIOBJ pold; uint32_t *ppix;   /* PrintWindow: DIB размером с окно (GetWindowRect), 32 бит */
     int pdw, pdh, pcx, pcy;                      /* размер DIB и сдвиг видимой части окна (без невидимой рамки) в нём */
     bool from_dib;                               /* этот кадр — из DIB окна, а не из полосы экрана */
+    bool cursor;                                 /* дорисовывать курсор мыши (эфир; в замерах streamtest — нет) */
 } ST;
 
 /* Синтетические сцены: прокрутка текста (сдвиг на 3 строки пикселей + новая строка) и «видео» (движение и шум). */
@@ -299,6 +305,27 @@ static void st_xmap(ST *st, int n) {             /* тождественный �
     st->xident = true;
     for (int x = 0; x < n && st->xident; x++) st->xident = st->xmap[x] == x;
 }
+/* Курсор мыши: BitBlt(SRCCOPY) его не захватывает — зрителям указателя нет. Дорисовываем иконку в полосу
+ * сразу после снятия (попадает и в отпечатки блоков — движение курсора само ищет область захвата).
+ * ptScreenPos — точка экрана под хот-спотом; хот-спот GetIconInfo кэшируется по руке курсора. */
+static HCURSOR sh_hc;
+static int sh_hc_hx, sh_hc_hy;
+static HCURSOR sh_cursor_pos(int *x, int *y) {
+    CURSORINFO ci;
+    ci.cbSize = sizeof ci;
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return NULL;
+    if (ci.hCursor != sh_hc) {
+        ICONINFO ii;
+        sh_hc = ci.hCursor; sh_hc_hx = sh_hc_hy = 0;
+        if (GetIconInfo(ci.hCursor, &ii)) {
+            sh_hc_hx = ii.xHotspot; sh_hc_hy = ii.yHotspot;
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        }
+    }
+    *x = ci.ptScreenPos.x; *y = ci.ptScreenPos.y;
+    return ci.hCursor;
+}
 /* Захват (полосами с экрана или из готового DIB окна) + масштаб (ближайший) + YUV420 части кадра: блоки
  * [mx0,mx1) x [my0,my1) сетки кадра (весь кадр — 0,0,mbw,mbh); с экрана берётся только прямоугольник источника под
  * этими блоками. Отпечатки снятых блоков обновляются в том же проходе (пока строки в кэше); вернуть число изменившихся. */
@@ -313,6 +340,8 @@ static int grab_convert(ST *st, int mx0, int my0, int mx1, int my1, double *t_ca
     int j0 = ox0 - st->dx, j1 = ox1 - st->dx, i0 = oy0 - st->dy, i1 = oy1 - st->dy, hx0 = ox0 >> 4, hx1 = (ox1 + 15) >> 4;
     int changed = 0;
     double t0 = qpc_ms(), cap = 0;
+    int ccx = 0, ccy = 0;                        /* курсор: точка экрана под хот-спотом (если виден) */
+    HCURSOR hcc = st->cursor && !st->from_dib ? sh_cursor_pos(&ccx, &ccy) : NULL;
 #define ST_HASH(k) do { int oy_ = st->dy + (k); if ((oy_ & 15) == 15 || (k) == i1 - 1) \
         changed += shc_hash_row(&st->mb, st->y, st->u, st->v, st->ow, st->ow / 2, oy_ >> 4, hx0, hx1, ox0, ox1, oy0, oy1); } while (0)
     if (st->from_dib) {                          /* окно уже целиком в памяти (PrintWindow) */
@@ -330,12 +359,22 @@ static int grab_convert(ST *st, int mx0, int my0, int mx1, int my1, double *t_ca
                 int r1 = ie * st->sh / st->dh;
                 StretchBlt(st->bdc, 0, 0, st->dw, ie - i, st->src, st->sx, st->sy + r0, st->sw, r1 - r0, st->rop);
                 bh = ie - i;
+                if (hcc && st->sw > 0 && st->sh > 0 && r1 > r0) {   /* курсор: полоса в координатах кадра */
+                    int bxc = (ccx - st->sx) * st->dw / st->sw, byc = (ccy - st->sy - r0) * bh / (r1 - r0);
+                    if (bxc >= 0 && bxc < st->dw && byc >= 0 && byc < bh)
+                        DrawIconEx(st->bdc, bxc - sh_hc_hx, byc - sh_hc_hy, hcc, 0, 0, 0, NULL, DI_NORMAL);
+                }
             } else {
                 bh = (ie - 1) * st->sh / st->dh - r0 + 1;
                 if (r0 + bh > st->sh) bh = st->sh - r0;
                 if (bh > st->bandh) bh = st->bandh;
                 int xs0 = st->xmap[j0], xs1 = st->xmap[j1 - 1] + 1;   /* столбцы источника; в полосе — на своих местах */
                 BitBlt(st->bdc, xs0, 0, xs1 - xs0, bh, st->src, st->sx + xs0, st->sy + r0, st->rop);
+                if (hcc) {                       /* курсор в полосу: BitBlt(SRCCOPY) его не захватывает */
+                    int bxc = ccx - st->sx, byc = ccy - st->sy - r0;
+                    if (bxc >= xs0 && bxc < xs1 && byc >= 0 && byc < bh)
+                        DrawIconEx(st->bdc, bxc - sh_hc_hx, byc - sh_hc_hy, hcc, 0, 0, 0, NULL, DI_NORMAL);
+                }
             }
             cap += qpc_ms() - a;
             for (int k = i; k < ie; k++) {
@@ -356,7 +395,7 @@ static int grab_convert(ST *st, int mx0, int my0, int mx1, int my1, double *t_ca
 
 /* Кадр и полоса захвата — затереть до освобождения: на экране мог быть пароль. */
 static void st_wipe(ST *st) {
-    size_t n = (size_t)st->ow * (st->ah ? st->ah : st->oh);
+    size_t n = (size_t)st->ow * st->oh;
     if (st->y) SecureZeroMemory(st->y, n);
     if (st->u) SecureZeroMemory(st->u, n / 4);
     if (st->v) SecureZeroMemory(st->v, n / 4);
@@ -364,7 +403,7 @@ static void st_wipe(ST *st) {
 }
 static int share_loop(int n, int mode, int secs);
 int streamtest_run(int secs, int ow, int oh, int fps, int scene, int kbps) {
-    if (getenv("ST_SHARELOOP")) return share_loop(atoi(getenv("ST_SHARELOOP")), ow >= 1920 ? SHARE_Q_1080 : ow < 1280 ? SHARE_Q_720_ECO : SHARE_Q_720, secs);
+    if (getenv("ST_SHARELOOP")) return share_loop(atoi(getenv("ST_SHARELOOP")), ow < 1280 ? 1 : 0, secs);
     ST st;
     memset(&st, 0, sizeof st);
     st.ow = ow; st.oh = oh; st.fps = fps; st.scene = scene; st.kbps = kbps;
@@ -441,12 +480,11 @@ int streamtest_run(int secs, int ow, int oh, int fps, int scene, int kbps) {
     st.xmap = malloc(sizeof(int) * (size_t)ow);
     for (int x = 0; x < ow; x++) st.xmap[x] = st.stretch ? x : x * st.sw / ow;
     st_xmap(&st, ow);
-    st.ah = (oh + 15) & ~15;                     /* 1080 -> 1088: кодер пишет восстановленный кадр целыми блоками */
-    st.y = calloc((size_t)ow * st.ah, 1);
-    st.mb.mbw = (ow + 15) / 16; st.mb.mbh = st.ah / 16;   /* отпечаток 0 - «ещё не было»: первый кадр весь новый */
+    st.y = calloc((size_t)ow * oh, 1);
+    st.mb.mbw = ow / 16; st.mb.mbh = oh / 16;    /* отпечаток 0 — «ещё не было»: первый кадр весь новый */
     st.mb.sig = calloc((size_t)st.mb.mbw * st.mb.mbh, sizeof(uint32_t));
     st.mb.age = calloc((size_t)st.mb.mbw * st.mb.mbh, 1); st.mb.map = calloc((size_t)st.mb.mbw * st.mb.mbh, 1);
-    st.u = calloc((size_t)ow * st.ah / 4, 1); st.v = calloc((size_t)ow * st.ah / 4, 1);
+    st.u = calloc((size_t)ow * oh / 4, 1); st.v = calloc((size_t)ow * oh / 4, 1);
 
     H264E_create_param_t cp;
     memset(&cp, 0, sizeof cp);
@@ -455,7 +493,6 @@ int streamtest_run(int secs, int ow, int oh, int fps, int scene, int kbps) {
     if (getenv("ST_FAST")) { cp.gop = fps * 2; cp.vbv_size_bytes = (kbps * 35 / 18) * 1000 / 8; }
     cp.fine_rate_control_flag = 0;
     cp.const_input_flag = getenv("ST_CONSTIN") ? 1 : 0;   /* 0: кодер пишет во вход (экономит кадр); сравнение — по своей копии Y */
-    cp.padded_input_flag = !cp.const_input_flag; /* буфер - до целых блоков: 1080p без лишнего опорного кадра */
     int szp = 0, szs = 0;
     if (H264E_sizeof(&cp, &szp, &szs)) { printf("streamtest: кодер не принял параметры\n"); return 1; }
     H264E_persist_t *enc = malloc((size_t)szp);
@@ -509,8 +546,10 @@ int streamtest_run(int secs, int ow, int oh, int fps, int scene, int kbps) {
                 unsigned char *out; int n = 0;
                 rp.desired_frame_bytes = (int)(per_frame + bucket / 4);
                 if (fast) {                      /* как sh_main: постоянная цель, долг -> нижняя граница qp; IDR раз в 4 с */
-                    double debt = bucket < 0 ? -bucket / per_frame : 0;
-                    rp.qp_min = 18 + (debt > 33 ? 33 : (int)debt);
+                    double debt = bucket < 0 ? -bucket / (2 * cap) : 0;   /* доля долга от запаса ведра (как в эфире) */
+                    int add = (int)(33 * debt);
+                    if (add > 33) add = 33;
+                    rp.qp_min = 18 + add;
                     rp.desired_frame_bytes = (int)per_frame;
                     rp.frame_type = f % (fps * 4) == 0 ? H264E_FRAME_TYPE_KEY : H264E_FRAME_TYPE_DEFAULT;
                 }
@@ -595,7 +634,7 @@ int streamtest_run(int secs, int ow, int oh, int fps, int scene, int kbps) {
 }
 
 /* ======================= Демонстрация экрана (видео-версия): поток захвата и кодирования =======================
- * share_start - источник (окно или весь экран) и качество (SHARE_Q_*, share.h); всё - в своём потоке,
+ * share_start — источник (окно или весь экран) и режим (0 — 720p 24 к/с, 1 — 480p 15 к/с); всё — в своём потоке,
  * интерфейс только читает share_state. Кадры никуда не пишутся: отправка в Discord (Go Live) — позже, сейчас
  * считаются байты. Сам останавливается, если окно закрыли или экран заблокирован. */
 static CRITICAL_SECTION sh_cs;
@@ -612,6 +651,7 @@ typedef struct { char (*t)[80]; uintptr_t *id; int n, max; DWORD self; } EnumCtx
 static struct { HWND h; DWORD pid; wchar_t t[80]; } sh_known[24];   /* последний список окон: при старте — то же ли окно */
 static int sh_nknown;
 static volatile LONG sh_want_idr;               /* Go Live: следующий кадр — ключевой */
+void win_log(const char *fmt, ...);              /* plat_win.c: журнал окна (включается winlog.flag рядом с exe) */
 static BOOL CALLBACK sh_enum(HWND h, LPARAM lp) {
     EnumCtx *e = (EnumCtx *)lp;
     if (e->n >= e->max || !IsWindowVisible(h) || IsIconic(h) || GetWindow(h, GW_OWNER)) return TRUE;
@@ -651,7 +691,7 @@ static void sh_finish(const char *why) {
     sh_unlock();
 }
 static int sh_band_rows = 1088;                   /* полоса: строк источника на один BitBlt (ST_BANDROWS — замер) */
-static int sh_speed = 10, sh_gop_ms = 4000, sh_nodrop = 1, sh_hrt = 1;   /* замер: ST_SPEED, ST_GOP, ST_NODROP, ST_HRT */                        /* замер (share_loop, ST_NOPW=1): окно только BitBlt, как при чёрном PrintWindow */
+static int sh_speed = 9, sh_gop_ms = 2000, sh_nodrop = 1, sh_hrt = 1;   /* speed 9: деблокинг включён (10 его выключает — видны края блоков «пикселями»); замер: ST_SPEED, ST_GOP, ST_NODROP, ST_HRT; GOP 2 с: призрак потерянного кадра (зритель декодирует поверх старого) живёт до ближайшего IDR */                        /* замер (share_loop, ST_NOPW=1): окно только BitBlt, как при чёрном PrintWindow */
 /* ======================= Звук трансляции (как в Discord) =======================
  * Окно — звук процесса окна и всех его дочерних; весь экран — весь звук системы, кроме нашего процесса (голоса
  * звонка в эфир не попадают, эха нет). WASAPI process loopback (Windows 10 2004+, ActivateAudioInterfaceAsync);
@@ -810,14 +850,11 @@ static DWORD WINAPI sa_main(LPVOID arg) {
     if (com) CoUninitialize();
     return 0;
 }
-/* Выход - по качеству (share_quality: 1280x720 или, с Nitro, 1920x1080; 30 к/с), как у Discord: картинка вписана
- * с сохранением пропорций, без апскейла, поля чёрные. Кодер получает один и тот же размер весь эфир - смена размера
- * окна не трогает поток Go Live.
- * Замер 13.11.2026 (ST_SHARELOOP=1 ST_NOAUDIO=1, 10 с, Ryzen 7 5700G, экран 1920x1080, сцена на весь экран), поток
- * трансляции, % одного ядра 720p -> 1080p: static 7,0 -> 7,6; scroll 22,9 -> 30,8 (кодер 2,2 -> 5,0 мс/кадр, оба
- * 30 к/с); video (шум, упор в битрейт) 23,0 -> 26,6 (кодер 3,2 -> 6,6 мс). BitBlt - 12-16 мс/кадр в обоих (ожидание
- * DWM, не CPU). Пик памяти +7,1 -> +10,7 МБ. 60 к/с не включаем: кодер без ограничения битрейта на шуме - 6,9 мс
- * (720p) и 11,1 мс (1080p) на кадр, 1080p60 - ~0,7 ядра на один кодер, а такт захвата и темп (share_conv.h) - под 30. */
+/* Выход всегда 1280x720 @ 30 к/с, как у Discord: картинка вписана с сохранением пропорций, без апскейла, поля чёрные.
+ * Кодер получает один и тот же размер весь эфир — смена размера окна не трогает поток Go Live. */
+#define SH_OW 1280
+#define SH_OH 720
+#define SH_FPS 60
 /* PrintWindow пишет только в 32-битный DIB размером со всё окно: так снимаем окна до 1920x1080 (DIB <= 7,9 МБ) —
  * их видно и под другими окнами. Больше (2K/4K) — BitBlt видимой части полосами (~1-3 МБ), перекрыли — последний кадр. */
 #define SH_PW_MAXPIX (1920 * 1080)
@@ -916,6 +953,16 @@ static bool sh_printwin(ST *st, HDC screen, double *tcap) {
     GdiFlush();
     *tcap += qpc_ms() - a;
     if (!ok || dib_black(st)) return false;
+    /* курсор: PrintWindow его не рисует — дорисовываем в DIB (только после проверки на чёрное, иначе один
+     * значок сделал бы чёрное окно «живым»); точка экрана под хот-спотом должна попасть в прямоугольник окна */
+    if (st->cursor) {
+        int cx, cy;
+        HCURSOR hc = sh_cursor_pos(&cx, &cy);
+        if (hc && cx >= wr.left && cx < wr.right && cy >= wr.top && cy < wr.bottom) {
+            DrawIconEx(st->pdc, cx - wr.left - sh_hc_hx, cy - wr.top - sh_hc_hy, hc, 0, 0, 0, NULL, DI_NORMAL);
+            GdiFlush();                           /* grab_convert читает ppix напрямую: выгрузить кисть GDI */
+        }
+    }
     sh_fit(st);
     st->from_dib = true;
     return true;
@@ -926,7 +973,7 @@ static struct {                                  /* замер (share_loop): в�
     double pbytes;
     double thr_cpu, thr_cyc, thr_wall;           /* поток трансляции целиком: CPU (мс), циклы, стена (мс) */
     double psnr_sum, psnr_cyc; int psnr_n;                /* ST_PSNR: средний PSNR яркости закодированных кадров */
-    int nfull, nroi, nskipf, nskipenc;           /* такты: захват целиком / только область / без захвата; кадров из одних пропусков */
+    int nfull, nroi, nskipf, nskipenc, qskip;    /* такты: захват целиком / только область / без захвата; кадров из одних пропусков; срезано бэкпрешером пейсера */
     long long chsum;                             /* изменившихся блоков всего */
     int nhi, nlo, nstill;                        /* такты 30 / 20 к/с / 10 Гц */
 } sh_stat;
@@ -953,24 +1000,23 @@ static DWORD WINAPI sh_main(LPVOID arg) {
     st.pw = sh_hwnd;
     st.sw = GetSystemMetrics(SM_CXSCREEN); st.sh = GetSystemMetrics(SM_CYSCREEN);   /* весь экран (основной монитор) */
     if (st.sw < 16 || st.sh < 16 || st.sw > 16384 || st.sh > 16384) { ReleaseDC(NULL, screen); sh_finish("источник слишком мал"); return 0; }
-    ShareQuality q = share_quality(sh_mode);
-    int fps = q.fps, kbps = q.kbps;
-    int kbps_max = q.kbps_max;                   /* пик за любую секунду: цель + запас ведра */
-    st.ow = q.w; st.oh = q.h; st.ah = (q.h + 15) & ~15;   /* 1080 -> 1088 строк: кодер пишет восстановленный кадр целыми блоками */
+    int fps = SH_FPS, kbps = sh_mode ? 1000 : 5200;   /* 5200: у Discord Go Live та же демка идёт 4.7 Мбит/с плоско (замер каптуром), у кодера ~10% недобор цели */
+    int kbps_max = sh_mode ? 2000 : 7000;        /* пик за любую секунду: цель + запас ведра */
+    st.ow = SH_OW; st.oh = SH_OH;
     st.fps = fps; st.kbps = kbps; st.src = screen; st.bpp = 16; st.rop = SRCCOPY;
     st.stretch = 0;                              /* BitBlt: StretchBlt экономит полосу, но CPU 60-73 % и 14-17 к/с */
+    st.cursor = true;                            /* эфир: BitBlt(SRCCOPY) курсор не захватывает — дорисовываем в полосу */
     st.xmap = malloc(sizeof(int) * (size_t)st.ow);
-    size_t ysz = (size_t)st.ow * st.ah, csz = ysz / 4;
+    size_t ysz = (size_t)st.ow * st.oh, csz = ysz / 4;
     st.y = vm_alloc(ysz);
     st.u = vm_alloc(csz); st.v = vm_alloc(csz);
-    st.mb.mbw = (st.ow + 15) / 16; st.mb.mbh = st.ah / 16;   /* сетка кодера: карта mb_static - на все его блоки */
+    st.mb.mbw = st.ow / 16; st.mb.mbh = st.oh / 16;
     size_t nmb = (size_t)st.mb.mbw * st.mb.mbh;
     st.mb.sig = calloc(nmb, sizeof(uint32_t)); st.mb.age = calloc(nmb, 1); st.mb.map = calloc(nmb, 1);
     if (st.y && st.u && st.v) { memset(st.y, 16, ysz); memset(st.u, 128, csz); memset(st.v, 128, csz); }   /* чёрный, не зелёный */
     H264E_create_param_t cp;
     memset(&cp, 0, sizeof cp);
     cp.width = st.ow; cp.height = st.oh; cp.gop = fps * 8;   /* ключевые — только по таймеру sh_gop_ms и по PLI зрителя: два несогласованных источника давали IDR раз в ~2 с */ cp.vbv_size_bytes = kbps_max * 1000 / 8;
-    cp.padded_input_flag = 1;                    /* буфер до целых блоков: 1080p - обрезка в SPS, без лишнего опорного кадра */
     int szp = 0, szs = 0;
     H264E_persist_t *enc = NULL;
     H264E_scratch_t *scr = NULL;
@@ -985,7 +1031,7 @@ static DWORD WINAPI sh_main(LPVOID arg) {
     }
     HANDLE sa_thr = NULL;
     if (ok) {
-        sh_lock(); sh.w = st.ow; sh.h = st.oh; sh.fps = fps; sh.kbps_max = kbps_max; sh_unlock();
+        sh_lock(); sh.w = st.ow; sh.h = st.oh; sh.fps = fps; sh_unlock();
         InterlockedExchange(&sa_stop, 0);
         if (sa_want) sa_thr = CreateThread(NULL, 256 * 1024, sa_main, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         else sa_status(false, "без звука");
@@ -997,7 +1043,11 @@ static DWORD WINAPI sh_main(LPVOID arg) {
         H264E_io_yuv_t io;
         io.yuv[0] = st.y; io.yuv[1] = st.u; io.yuv[2] = st.v;
         io.stride[0] = st.ow; io.stride[1] = st.ow / 2; io.stride[2] = st.ow / 2;
-        double per = kbps * 1000.0 / 8 / fps, cap = (kbps_max - kbps) * 1000.0 / 8, bucket = 0, tcap = 0, tconv = 0;
+        const double press_f[6] = { 1.0, 0.8, 0.7, 0.6, 0.5, 0.4 };   /* лестница NACK: доля цели и запаса кодера */
+        int press = 0;                           /* шаг лестницы: voice_stream.c пересчитывает раз в секунду по NACK зрителя */
+        double per_base = kbps * 1000.0 / 8 / fps, cap_base = (kbps_max - kbps) * 1000.0 / 8;
+        double per = per_base * press_f[0], cap = cap_base * press_f[0], bucket = 0, tcap = 0, tconv = 0;
+        double pf_cur = press_f[0];              /* текущий множитель цели: лестница NACK и REMB */
         double t0 = qpc_ms(), next = t0, win0 = t0, pw_retry = 0, last_pw = 0, last_band = 0;
         long long bytes = 0, win_bytes = 0;
         int sent = 0, frames = 0, dropped = 0, win_sent = 0;
@@ -1099,16 +1149,49 @@ static DWORD WINAPI sh_main(LPVOID arg) {
             bucket += per * fr;
             if (bucket > cap) bucket = cap;
             double tn = qpc_ms();
-            bool want_key = InterlockedExchange(&sh_want_idr, 0) || tn - last_idr >= sh_gop_ms;
+            int pli = InterlockedExchange(&sh_want_idr, 0);
+            bool want_key = pli || tn - last_idr >= sh_gop_ms;
+            if (want_key && tn - last_idr < 500) {   /* остывание IDR: шторм PLI (зритель шлёт по одному на каждый
+                                                      * потерянный пакет) не делает ключом каждый кадр - вспышки IDR
+                                                      * съедали канал и размывали картинку; запрос не теряем - IDR
+                                                      * пройдёт по остывании */
+                want_key = false;
+                if (pli) InterlockedExchange(&sh_want_idr, 1);
+            }
             /* пауза: поток не прерывается — повтор последнего чистого кадра (P-skip) не реже 10 к/с и IDR по запросу;
              * если буфер испорчен перекрытием во время захвата — молчим до следующего чистого кадра */
             bool keepalive = !tainted && tn - last_out >= 100;
             if (tainted && want_key) InterlockedExchange(&sh_want_idr, 1);   /* ключевой — с первым чистым кадром */
-            if (ch || pending || (!tainted && want_key) || keepalive) {
+            /* пейсер захлёбнулся (вспышка IDR, слабый туннель): P-кадр не кодируем вовсе — некодированный кадр дыры
+             * не оставляет (ссылка кодера == последний отправленный кадр), а выброшенный закодированный делает в
+             * GOP дыру = каша у зрителя до IDR. IDR проходит всегда: он чинит картинку, дыра ДО него безвредна */
+            int wq = voice_stream_queued();      /* кадры в пейсере: собственное мнение провода о заторе */
+            bool qback = !want_key && wq >= 3;
+            bool want_enc = ch || pending || (!tainted && want_key) || keepalive;
+            if (qback && want_enc) {
+                sh_stat.qskip++;
+                if (ch || pending) { pending = true; bucket -= per * fr; }   /* бюджет честный: провод всё равно
+                                                  * отправит хвост из очереди - пока хвост есть, qp не падает,
+                                                  * иначе после среза кодер разражается полными кадрами заново */
+            }
+            if (want_enc && !qback) {
                 if (sh_nodrop) {                 /* долг ведра — хуже качество следующих кадров, а не выброс:
-                                                  * +1 к нижней границе qp за каждый кадр бюджета долга (плавно, без качелей) */
-                    double debt = bucket < 0 ? -bucket / per : 0;
-                    qpm = 18 + (debt > 33 ? 33 : (int)debt);
+                                                  * доля долга от запаса ведра: на пороге выброса (-2*cap) максимум
+                                                  * +33 к qp_min (плавно, без качелей; при низком per «кадры
+                                                  * бюджета» взлетали к максимуму от обычного кадра);
+                                                  * очередь пейсера — тот же долг (2 кадра +8, 4 - +25): кодер
+                                                  * видит провод сразу, а не через PLI зрителя раз в секунду */
+                    /* Долг ведра — хуже качество следующих кадров, а не выброс: доля долга
+                     * от запаса ведра: на пороге выброса (-2*cap) максимум +16 к qp_min
+                     * (плавно, без качелей; при низком per «кадры бюджета» взлетали к максимуму
+                     * от обычного кадра); очередь пейсера — тот же долг (4 кадра +3, 8 — +16):
+                     * кодер видит провод сразу, а не через PLI зрителя раз в секунду.
+                     * Было 33 и порог 3: qp_min уходил в 37-40 на ровном месте (2 Мбит/с при
+                     * цели 3.8) — картинка сыпалась блоками, хотя провод ещё не забит. */
+                    double debt = (bucket < 0 ? -bucket / (2 * cap) : 0) + (wq >= 4 ? (wq - 3) / 5.0 : 0);
+                    int add = (int)(16 * debt);
+                    if (add > 16) add = 16;
+                    qpm = 18 + add;
                     rp.qp_min = qpm;
                 }
                 if (bucket < (sh_nodrop ? -2 * cap : 0) && !want_key) { dropped++; pending = true; sh_stat.drop++; if (tn - last_idr < 500) sh_stat.drop_idr++; }
@@ -1122,6 +1205,10 @@ static DWORD WINAPI sh_main(LPVOID arg) {
                     rp.skip_frame = allst;
                     if (allst) sh_stat.nskipenc++;
                     rp.frame_type = want_key ? H264E_FRAME_TYPE_KEY : H264E_FRAME_TYPE_DEFAULT;
+                    /* IDR дешевле (qp >= 28): ключевой в 2-3 раза меньше - меньше пакетов, ниже шанс частично
+                     * дошедшего ключевого (толстые блоки каши у зрителя); заморозка зрителя (время доставки IDR
+                     * через пейсер и туннель) короче; P-кадры доводят резкость за 3-5 кадров */
+                    rp.qp_min = want_key && qpm < 28 ? 28 : qpm;
                     if (want_key) last_idr = tn;
                     last_out = tn;
                     double py0 = psnr_buf ? thr_cycles() : 0;
@@ -1135,7 +1222,11 @@ static DWORD WINAPI sh_main(LPVOID arg) {
                     if (e1 - e0 > sh_stat.enc_max) sh_stat.enc_max = e1 - e0;
                     if (last_sent > 0 && !blank) { double g = e1 - last_sent; if (g > sh_stat.gap_max) sh_stat.gap_max = g; if (g > 40) sh_stat.gaps40++; }
                     last_sent = e1;
-                    if (want_key) { sh_stat.keys++; sh_stat.key_bytes += n; }
+                    if (want_key) {
+                        sh_stat.keys++; sh_stat.key_bytes += n;
+                        static long long kidr;   /* диагностика: стример кодирует IDR — отвечает ли на PLI зрителя */
+                        win_log("sh idr bytes=%d pli=%d cnt=%lld", n, pli, ++kidr);
+                    }
                     else if (ch) { sh_stat.np++; sh_stat.pbytes += n; if (n > sh_stat.pmax) sh_stat.pmax = n; if (n < 300) sh_stat.frozen++; }
                     if (!er && n > 0) {
                         bytes += n; win_bytes += n; bucket -= n;
@@ -1161,6 +1252,25 @@ static DWORD WINAPI sh_main(LPVOID arg) {
                 sh.dib = st.pbm != NULL && st.from_dib;
                 sh_unlock();
                 win0 = now; win_sent = 0; win_bytes = 0;
+                int stp = vs_press_step();       /* зритель NACK-ает: канал не тянет - ниже цель и запас кодера */
+                double pf = press_f[stp];
+                long long rb = voice_stream_remb();   /* REMB от SFU — точная оценка канала получателем */
+                if (rb >= 300000) {
+                    double rf = (double)rb * 0.9 / (kbps * 1000.0);
+                    if (rf < pf) pf = rf;
+                    if (pf < 0.25) pf = 0.25;        /* ниже 1300 кбит/с не опускаемся: смотреть невозможно */
+                }
+                if (pf != pf_cur) {
+                    pf_cur = pf;
+                    press = stp;
+                    per = per_base * pf;
+                    cap = cap_base * pf;
+                    if (bucket > cap) bucket = cap;   /* запас сверх новой цели не копим */
+                }
+                /* диагностика эфира: очередь пейсера (q) и нижняя граница qp (qp) — главные улики затора */
+                win_log("sh stat: fps=%.1f mbps=%.2f q=%d qp=%d press=%d pf=%.2f remb=%lld drop=%d qskip=%d enc=%.2f max=%.1f bkt=%.0fK",
+                        sh.fps_out, sh.mbps, voice_stream_queued(), qpm, press, pf_cur, rb / 1000, dropped, sh_stat.qskip,
+                        sh_stat.coded ? sh_stat.enc / sh_stat.coded : 0.0, sh_stat.enc_max, bucket / 1024);
             }
             /* картинка стоит больше 1 с — захват 10 Гц (столько же, сколько повтор кадра для зрителей), первое
              * изменение — снова fps: экран без движения не стоит 30 захватов BitBlt в секунду */
@@ -1223,13 +1333,11 @@ bool share_start(int mode, uintptr_t hwnd, char *err, size_t n) {
         GetWindowTextW(h, w, 80);
         if (pid != sh_known[k].pid || wcscmp(w, sh_known[k].t)) { snprintf(err, n, "окно изменилось - выберите источник заново"); return false; }
     }
-    ShareQuality q = share_quality(mode);
     sh_lock();
     memset(&sh, 0, sizeof sh);
     sh.active = true;
-    sh.w = q.w; sh.h = q.h; sh.fps = q.fps; sh.kbps_max = q.kbps_max;   /* сразу: op 12 трансляции может уйти раньше первого кадра */
     sh_unlock();
-    sh_hwnd = (HWND)hwnd; sh_mode = mode >= 0 && mode < SHARE_Q_N ? mode : SHARE_Q_720;
+    sh_hwnd = (HWND)hwnd; sh_mode = mode ? 1 : 0;
     InterlockedExchange(&sh_stop, 0);
     sh_thr = CreateThread(NULL, 256 * 1024, sh_main, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!sh_thr) { sh_finish("поток не создан"); snprintf(err, n, "не удалось запустить захват"); return false; }
@@ -1435,9 +1543,9 @@ static int share_loop(int n, int mode, int secs) {
         printf("  %d: пик памяти %.2f МБ (%+.0f КБ к началу), CPU процесса %.1f%% ядра; доля времени: PrintWindow %d%%, пауза %d%%, свёрнуто %d%%\n", i,
                mpk / 1048576.0, ((double)mpk - (double)m0) / 1024.0, cpu * 100.0 / (qpc_ms() - w0), ndib * 100 / (nt ? nt : 1), npause * 100 / (nt ? nt : 1), nmini * 100 / (nt ? nt : 1));
         share_stop();
-        if (sh_stat.thr_wall > 0) printf("  %d: поток трансляции: CPU %.1f%% ядра (%.2f мс/кадр), циклов %.1f М/с (%.2f М/кадр); тактов %d: захват целиком %d, по области %d, без захвата %d; кадров из пропусков %d; изменений %.0f блоков/такт; PSNR Y %.2f дБ (%d кадров); в среднем %.1f к/с, %.2f Мбит/с; такты 30/20/10 Гц: %d/%d/%d\n", i,
+        if (sh_stat.thr_wall > 0) printf("  %d: поток трансляции: CPU %.1f%% ядра (%.2f мс/кадр), циклов %.1f М/с (%.2f М/кадр); тактов %d: захват целиком %d, по области %d, без захвата %d; кадров из пропусков %d; срезано бэкпрешером %d; изменений %.0f блоков/такт; PSNR Y %.2f дБ (%d кадров); в среднем %.1f к/с, %.2f Мбит/с; такты 30/20/10 Гц: %d/%d/%d\n", i,
                sh_stat.thr_cpu * 100.0 / sh_stat.thr_wall, sh_stat.thr_cpu / (sh_stat.n ? sh_stat.n : 1), sh_stat.thr_cyc / sh_stat.thr_wall / 1000.0,
-               sh_stat.thr_cyc / 1e6 / (sh_stat.n ? sh_stat.n : 1), sh_stat.n, sh_stat.nfull, sh_stat.nroi, sh_stat.nskipf, sh_stat.nskipenc,
+               sh_stat.thr_cyc / 1e6 / (sh_stat.n ? sh_stat.n : 1), sh_stat.n, sh_stat.nfull, sh_stat.nroi, sh_stat.nskipf, sh_stat.nskipenc, sh_stat.qskip,
                (double)sh_stat.chsum / (sh_stat.n ? sh_stat.n : 1), sh_stat.psnr_n ? sh_stat.psnr_sum / sh_stat.psnr_n : 0.0, sh_stat.psnr_n,
                ss.sent * 1000.0 / sh_stat.thr_wall, ss.bytes * 8.0 / sh_stat.thr_wall / 1000.0, sh_stat.nhi, sh_stat.nlo, sh_stat.nstill);
         if (sa_stat.wall_ms > 0) printf("  %d: звук [%s%s]: кадров Opus %lld (тишина %lld), пик %d, %.0f кбит/с, CPU потока звука %.1f%% ядра\n", i, ss.audio ? "идёт" : "нет", ss.audio_err,
@@ -1491,7 +1599,7 @@ int streamtest_run(int secs, int ow, int oh, int fps, int scene, int kbps) {
     for (int i = 1; i <= n; i++) {
         char err[160] = "";
         long a0 = st_status_kb("RssAnon");
-        if (!share_start(ow >= 1920 ? SHARE_Q_1080 : ow < 1280 ? SHARE_Q_720_ECO : SHARE_Q_720, 0, err, sizeof err)) { printf("  %d: старт не удался: %s\n", i, err); bad++; continue; }
+        if (!share_start(ow < 1280 ? 1 : 0, 0, err, sizeof err)) { printf("  %d: старт не удался: %s\n", i, err); bad++; continue; }
         ShareState q;
         double c0 = st_clock(CLOCK_MONOTONIC);
         /* ST_STOPCHOOSE=МС: share_stop, пока открыто системное окно выбора, — проверка, что ожидание прерывается */

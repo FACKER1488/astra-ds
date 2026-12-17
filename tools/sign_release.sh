@@ -3,16 +3,16 @@
 #   bash tools/sign_release.sh ФАЙЛ ПРОДУКТ ПЛАТФОРМА ВЕРСИЯ [КЛЮЧ]
 #   ПРОДУКТ: astra-ds | astra-ds-video;  ПЛАТФОРМА: win-x64 | linux-x64 | macos-arm64 | macos-x64;  ВЕРСИЯ: x.y.z
 #   (строго больше ASTRA_VERSION прошлой сборки этого продукта)
-#   КЛЮЧ по умолчанию: E:/projects/astra-ds-signing/astra-ds-ed25519.pem (ВНЕ репозитория; в git не класть)
+#   КЛЮЧ по умолчанию: $HOME/astra-ds-signing/astra-ds-ed25519.pem (ВНЕ репозитория; в git не класть)
 # Создаёт рядом с ФАЙЛОМ: manifest-ПРОДУКТ-ПЛАТФОРМА.json (<= 4 КБ) и .json.sig (ed25519, 64 Б).
-# В релиз GitHub выкладываются: сам ФАЙЛ (имя — как в манифесте), манифест и подпись — для каждого продукта
-# и каждой платформы (обычный и Video подписываются отдельно, каждый своим вызовом).
+# В релиз GitHub (FACKER1488/astra-ds) выкладываются: сам ФАЙЛ (имя — как в манифесте), манифест и подпись.
+# Для автообновления файлы кладутся в prerelease с тегом updates; описание обычного релиза vX.Y.Z показывается клиентом.
 # АО-6: ключ зашифрован (tools/protect_keys.sh) — пароль спрашивается с терминала при каждом вызове и уходит в
 # openssl через stdin (не в аргументах и не в окружении). Незашифрованный ключ — отказ (для проверочного
 # одноразового ключа: SIGN_PLAIN_OK=1).
 set -euo pipefail
 f=${1:?файл}; prod=${2:?продукт}; plat=${3:?платформа}; ver=${4:?версия}
-key=${5:-/e/projects/astra-ds-signing/astra-ds-ed25519.pem}
+key=${5:-$HOME/astra-ds-signing/astra-ds-ed25519.pem}
 case "$prod" in astra-ds|astra-ds-video) ;; *) echo "продукт: astra-ds или astra-ds-video" >&2; exit 1;; esac
 case "$plat" in win-x64|linux-x64|macos-arm64|macos-x64) ;; *) echo "платформа: win-x64, linux-x64, macos-arm64 или macos-x64" >&2; exit 1;; esac
 [[ "$ver" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$ ]] || { echo "версия: x.y.z" >&2; exit 1; }

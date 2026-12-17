@@ -220,6 +220,11 @@ void thread_audio_priority(void) {
         (void)r;
     }
 }
+void thread_prio(int above) {
+    if (!above) return;
+    int r = setpriority(PRIO_PROCESS, 0, above > 0 ? -5 : 5);
+    (void)r;
+}
 struct PlatMutex { pthread_mutex_t m; };
 PlatMutex *mutex_new(void) { PlatMutex *m = calloc(1, sizeof *m); if (m) pthread_mutex_init(&m->m, NULL); return m; }
 void mutex_lock(PlatMutex *m) { pthread_mutex_lock(&m->m); }
@@ -230,6 +235,8 @@ void mutex_free(PlatMutex *m) { if (m) { pthread_mutex_destroy(&m->m); free(m); 
 intptr_t udp_open(void) {
     int s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (s < 0) return -1;
+    int rb = 1 << 20;                            /* 1 МБ приёма: вспышка туннеля не теряется в сокете */
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rb, sizeof rb);
     struct sockaddr_in a = { .sin_family = AF_INET };
     if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) { close(s); return -1; }
     return s;
@@ -528,13 +535,33 @@ static bool spawn_sys(const char *const *cands, int nc, char *const argv[]) {
     }
     return ok;
 }
+/* ---------- папка «Загрузки» (сохранение вложений) и проверка файла ---------- */
+bool plat_downloads_dir(char *out, size_t n) {
+    const char *xdg = getenv("XDG_DOWNLOAD_DIR");
+    if (xdg && *xdg && strlen(xdg) < n) { snprintf(out, n, "%s", xdg); return true; }
+    const char *home = getenv("HOME");
+    if (!home || !*home) return false;
+    snprintf(out, n, "%s/Downloads", home);
+    return true;
+}
+bool plat_file_exists(const char *path) {
+    if (!path || !*path) return false;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+bool plat_write_file(const char *path, const char *data, size_t n) {
+    FILE *f = fopen(path ? path : "", "wb");
+    if (!f) return false;
+    bool ok = n == 0 || fwrite(data, 1, n, f) == n;
+    return ok && fclose(f) == 0;
+}
+void plat_set_title(const char *utf8) { (void)utf8; }   /* терминал: заголовок не трогаем */
 /* №123: уведомление через notify-send, только если он есть; не чаще раза в 2 с */
 void plat_notify(const char *title, const char *text) {
 #ifdef __APPLE__
     (void)title; (void)text; (void)spawn_sys;  /* macOS: уведомления — позже, через окно (UserNotifications) */
     return;
-#endif
-    static i64 last;
+#endif    static i64 last;
     i64 now = now_ms();
     if (now - last < 2000) return;
     last = now;
@@ -564,6 +591,7 @@ void plat_notify(const char *title, const char *text) {
     char *argv[] = { (char *)"notify-send", (char *)"-a", (char *)"Astra DS", (char *)"--", t1, t2, NULL };   /* «--»: не ключи */
     spawn_sys(cands, 2, argv);
 }
+void plat_flash(bool until_focus) { (void)until_focus; }   /* POSIX: мигание значка — позже (нет единого API) */
 bool open_url_browser(const char *url) {
     static const char *const PRE[] = { "https://discord.gg/", "https://discord.com/invite/" };
     const char *code = NULL;
@@ -614,6 +642,25 @@ bool open_url_browser(const char *url) {
         pthread_attr_destroy(&at);
     }
     return ok;
+}
+
+/* Показать сохранённый файл в файловом менеджере: папка с файлом (Linux), файл выбран (macOS). */
+bool open_path_location(const char *path) {
+    if (!path || !path[0] || strlen(path) > 900) return false;
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *sl = strrchr(dir, '/');
+    if (sl && sl != dir) *sl = 0;
+    else if (sl) snprintf(dir, sizeof dir, "/");
+    else snprintf(dir, sizeof dir, ".");
+#ifdef __APPLE__
+    static const char *const cands[] = { "/usr/bin/open" };
+    char *argv[] = { (char *)"open", (char *)"-R", (char *)path, NULL };
+#else
+    static const char *const cands[] = { "/usr/bin/xdg-open", "/bin/xdg-open", "/usr/local/bin/xdg-open" };
+    char *argv[] = { (char *)"xdg-open", dir, NULL };
+#endif
+    return spawn_sys(cands, (int)(sizeof cands / sizeof *cands), argv);
 }
 
 /* ---------- дочерняя программа ---------- */
@@ -770,6 +817,9 @@ static int winch_pipe[2] = { -1, -1 };
 
 static void on_winch(int s) { (void)s; char c = 1; ssize_t r = write(winch_pipe[1], &c, 1); (void)r; }
 
+void win_log_init(void) { }                     /* журнал окна — только Windows (plat_win.c) */
+void win_log(const char *fmt, ...) { (void)fmt; }
+
 /* Открыть окно; false — нет $DISPLAY / X-сервера, остаётся терминал. */
 bool term_open_window(bool hidden) {
     if (t_gui) return true;
@@ -788,6 +838,7 @@ int term_subcell_scale(void) { return t_gui ? gb_fine_scale() : 0; }
 int term_fullscreen(int mode) { return t_gui ? gb_fullscreen(mode) : -1; }
 /* №141: на Linux глобальный опрос клавиш не делаем (X11 из другого потока небезопасен) — рация по F8 */
 bool plat_key_down(int vk) { (void)vk; return false; }
+bool plat_combo_down(const Key *k) { (void)k; return false; }   /* фоновый микрофон — только Windows */
 
 void plat_key_name(int vk, char *out, size_t n) { (void)vk; if (n) out[0] = 0; }
 bool term_fine_images(void) { return term_subcell_scale() >= 4; }
@@ -1021,3 +1072,9 @@ int term_read(Key *out, int max) {
     return n;
 }
 #endif
+
+/* Автозапуск при включении ПК: только Windows (ветка HKCU реестра). */
+void plat_autostart_apply(bool on) { (void)on; }
+
+/* Диалог выбора файла: только Windows (путь вводят вручную). */
+bool plat_file_open(char *path, size_t n, const char *title, const char *filter, size_t filter_n) { (void)path; (void)n; (void)title; (void)filter; (void)filter_n; return false; }

@@ -981,7 +981,7 @@ u64 cam_full_user(void) { return atomic_load(&C.full); }
 void cam_want(u64 user, int mode) {
     if (!user) return;
     if (mode == CAM_FULL) {
-        if (atomic_load(&C.full) != user) { gvid_open(); atomic_store(&C.full, user); cam_request_idr(); }
+        if (atomic_load(&C.full) != user) { vidgpu_hide(); gvid_open(); atomic_store(&C.full, user); cam_request_idr(); }
     } else if (atomic_load(&C.full) == user) {
         atomic_store(&C.full, 0);
         gvid_close();                            /* растр крупного вида — затереть (трансляция, если смотрят, заполнит снова) */

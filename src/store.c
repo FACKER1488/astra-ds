@@ -4,7 +4,10 @@
 #include <string.h>
 #include <math.h>
 #include "mc.h"
+#include "emoji.h"
 #include "golive.h"                              /* только при ASTRA_VIDEO; иначе пусто */
+
+void win_log(const char *fmt, ...);              /* plat_win.c: журнал окна (winlog.flag рядом с exe) */
 
 Store S;
 static int notify_of(const Channel *c);
@@ -38,7 +41,7 @@ static void utf8_trunc(char *s, size_t max);
 #define P_HISTORY (1ULL << 16)
 #define P_CONNECT (1ULL << 20)
 #define P_SPEAK   (1ULL << 21)
-#define MAX_MSGS  100
+#define MAX_MSGS  400
 
 /* ---------- освобождение ---------- */
 static void chan_free(Channel *c) { free(c->name); free(c->topic); free(c->recipients); free(c->ow); }
@@ -79,6 +82,8 @@ static void msg_free(Message *m) {
     embeds_free(m);
     poll_free(m->poll);
     comps_free(m);
+    for (int i = 0; i < m->nstick; i++) free(m->stick[i].name);
+    free(m->stick);
     for (int i = 0; i < m->nreacts; i++) free(m->reacts[i].emoji);
     free(m->reacts);
     memset(m, 0, sizeof *m);
@@ -372,6 +377,18 @@ bool guild_unread(u64 gid, int *mentions) {
     if (mentions) *mentions = m;
     return any || m > 0;
 }
+/* Всего непрочитанных упоминаний (ЛС и @) по всем каналам — для счётчика в заголовке окна.
+ * Правила как у накопления счётчика (MESSAGE_CREATE): заглушённые и «ничего» не считаем —
+ * по событиям они всё равно не копят mentions, исключаем их от READY (там без фильтра). */
+int store_mentions_total(void) {
+    int n = 0;
+    for (int i = 0; i < S.nchans; i++) {
+        const Channel *c = &S.chans[i];
+        if (c->muted || (c->guild_id && notify_of(c) == NOTIFY_NONE)) continue;
+        n += c->mentions;
+    }
+    return n;
+}
 
 static int dm_cmp(const void *a, const void *b) {
     const Channel *x = a, *y = b;
@@ -450,7 +467,6 @@ static void guild_load(const cJSON *go, const cJSON *my_member) {
     if (jbool(go, "unavailable")) return;
     u64 gid = jid(go, "id");
     Guild *g = guild_find(gid);
-    i64 joined0 = g ? g->joined : 0;
     if (!g) {
         S.guilds = xrealloc(S.guilds, (size_t)(S.nguilds + 1) * sizeof(Guild));
         g = &S.guilds[S.nguilds++];
@@ -465,8 +481,6 @@ static void guild_load(const cJSON *go, const cJSON *my_member) {
         g->notify = nt;
     }
     g->id = gid;
-    g->joined = iso_to_unix(jstr(go, "joined_at"));   /* для порядка новых серверов на полосе */
-    if (!g->joined) g->joined = joined0;
     const cJSON *nm = gprop(go, "name");
     g->name = san(cJSON_IsString(nm) ? nm->valuestring : "?", false);
     g->owner_id = id_of(gprop(go, "owner_id"));
@@ -584,7 +598,11 @@ const char *presence_name(u8 st) {
     default: return ui_tr("не в сети");
     }
 }
-/* {user_id | user:{id}, status} — только для друзей; возврат: изменилось ли */
+static void utf8_cut(char *s, size_t max);       /* ниже по файлу */
+
+/* {user_id | user:{id}, status, activities[]} — только для друзей; возврат: изменилось ли.
+ * Активность — первая не-custom (игра/стрим/музыка/...) с временем начала; пустой массив
+ * (перестал играть) — сброс; поля activities нет вообще — прежнее в силе. */
 static bool presence_apply(const cJSON *p) {
     u64 id = jid(p, "user_id");
     if (!id) id = jid(jget(p, "user"), "id");
@@ -592,15 +610,61 @@ static bool presence_apply(const cJSON *p) {
     int i = rel_idx(id, &f);
     if (!f || S.rels[i].type != REL_FRIEND) return false;
     u8 st = presence_code(jstr(p, "status"));
-    if (S.rels[i].status == st) return false;
+    static const u8 KA[6] = { MLA_PLAY, MLA_STREAM, MLA_LISTEN, MLA_WATCH, 0, MLA_COMPETE };
+    u8 act = S.rels[i].act;
+    char actn[40];
+    i64 start = S.rels[i].act_start;
+    memcpy(actn, S.rels[i].actn, sizeof actn);
+    const cJSON *acts = jget(p, "activities");
+    if (acts) {                                  /* ключ есть: пересобрать (пусто — сброс) */
+        act = MLA_NONE;
+        actn[0] = 0;
+        start = 0;
+        const cJSON *a;
+        cJSON_ArrayForEach(a, acts) {
+            i64 ty = jint(a, "type", -1);
+            if (ty < 0 || ty > 5 || ty == 4) continue;    /* свой статус — не игра */
+            const char *nm = jstr(a, "name");
+            if (!nm || !*nm) continue;
+            char *cl = san(nm, false);
+            for (char *q = cl; *q; q++) if (*q == '\n' || *q == '\t') *q = ' ';
+            utf8_cut(cl, sizeof actn - 1);
+            snprintf(actn, sizeof actn, "%s", cl);
+            free(cl);
+            act = KA[ty];
+            start = jint(jget(a, "timestamps"), "start", 0);
+            break;
+        }
+    }
+    bool ch = S.rels[i].status != st || S.rels[i].act != act ||
+              (act != MLA_NONE && (strcmp(S.rels[i].actn, actn) != 0 || S.rels[i].act_start != start));
     S.rels[i].status = st;
-    return true;
+    S.rels[i].act = act;
+    memcpy(S.rels[i].actn, actn, sizeof actn);
+    S.rels[i].act_start = start;
+    return ch;
+}
+
+/* Ближайшая смена минуты «сколько играет» у друзей (wall ms; 0 — никто не играет). */
+i64 rel_act_deadline(void) {
+    i64 best = 0;
+    for (int i = 0; i < S.nrels; i++) {
+        const Relation *r = &S.rels[i];
+        if (r->type != REL_FRIEND || r->act == MLA_NONE || r->act == MLA_CUSTOM || !r->act_start) continue;
+        i64 el = (wall_ms() - r->act_start) / 60000 + 1;
+        if (el < 1) el = 1;
+        i64 d = r->act_start + el * 60000;
+        if (!best || d < best) best = d;
+    }
+    return best;
 }
 
 /* Действия (записи): в демо — только локально, без сети. */
 /* Ответ Discord на действие с друзьями: при ошибке — его текст и код (а не только «403»), управляющие
  * символы заменяются пробелом. ctx — что делали (строка интерфейса). */
-static void resp_fail(Resp *r, const char *what) {
+static void on_rel_done(Resp *r, void *ctx) {
+    if (r->status >= 200 && r->status < 300) return;
+    const char *what = ctx ? (const char *)ctx : ui_tr("друзья");
     char m[120] = "";
     long code = 0;
     if (r->body.p && r->body.len) {
@@ -617,10 +681,6 @@ static void resp_fail(Resp *r, const char *what) {
     else if (m[0] && code) ui_notice(ui_tr("%s: Discord ответил %ld: %s (код %ld)"), what, r->status, m, code);
     else if (m[0]) ui_notice(ui_tr("%s: Discord ответил %ld: %s"), what, r->status, m);
     else ui_notice(ui_tr("%s: Discord ответил %ld"), what, r->status);
-}
-static void on_rel_done(Resp *r, void *ctx) {
-    if (r->status >= 200 && r->status < 300) return;
-    resp_fail(r, ctx ? (const char *)ctx : ui_tr("друзья"));
 }
 /* PUT /users/@me/relationships/<id> как у официального клиента: с X-Context-Properties = base64({"location":..}),
  * без него Discord может отвечать 403 */
@@ -770,7 +830,17 @@ static void append_mention(Buf *b, const char *p, size_t n, const cJSON *mention
     } else if (inner[0] == ':' || (inner[0] == 'a' && inner[1] == ':')) {
         const char *s = inner[0] == 'a' ? inner + 1 : inner;
         const char *e = strchr(s + 1, ':');
-        if (e) { buf_put(b, s, (size_t)(e - s + 1)); } else { buf_put(b, "<", 1); buf_puts(b, inner); buf_put(b, ">", 1); }
+        if (e) {
+            /* заглушка серверной эмодзи: длинное имя укорачиваем, иначе токен в 20+ клеток
+             * ломает перенос строки и «разъезжается» на полэкрана */
+            size_t nl = (size_t)(e - s);          /* ":имя:" целиком */
+            if (nl > 18) {
+                size_t cut = 17;
+                while (cut > 1 && ((unsigned char)s[cut] & 0xC0) == 0x80) cut--;
+                buf_put(b, s, cut);
+                buf_puts(b, "…:");
+            } else buf_put(b, s, nl + 1);
+        } else { buf_put(b, "<", 1); buf_puts(b, inner); buf_put(b, ">", 1); }
     } else if (inner[0] == 't' && inner[1] == ':') {
         char tb[32];
         fmt_time(strtoll(inner + 2, NULL, 10), tb, sizeof tb);
@@ -788,6 +858,14 @@ static char *render_content(const char *raw, const cJSON *mentions) {
                 append_mention(&b, p + 1, (size_t)(e - p - 1), mentions);
                 p = e + 1;
                 continue;
+            }
+        }
+        if (*p == ':') {                         /* :gift: -> 🎁 (только известные имена CLDR) */
+            const char *e = p + 1;
+            while (*e && e - p <= 40 && ((*e >= 'a' && *e <= 'z') || (*e >= '0' && *e <= '9') || *e == '_' || *e == '+' || *e == '-')) e++;
+            if (*e == ':' && e > p + 1) {
+                const char *em = emoji_by_name(p + 1, (size_t)(e - p - 1));
+                if (em) { buf_puts(&b, em); p = e + 1; continue; }
             }
         }
         buf_put(&b, p, 1);
@@ -904,7 +982,16 @@ static void message_fill(Message *m, const cJSON *o) {
     free(clean);
     buf_puts(&b, rendered);
     free(rendered);
-    const char *sys = system_text((int)jint(o, "type", 0));
+    int mty = (int)jint(o, "type", 0);
+    if (b.len == 0 && (mty == 1 || mty == 2)) {   /* тип 1/2 - добавил/убрал участника группы: имя берём из mentions */
+        const cJSON *m0 = cJSON_GetArrayItem(jget(src, "mentions"), 0);
+        if (cJSON_IsObject(m0)) {
+            char *whom = san(display_name(m0), false);
+            buf_printf(&b, ui_tr(mty == 1 ? "добавил: %s" : "убрал: %s"), whom);
+            free(whom);
+        }
+    }
+    const char *sys = system_text(mty);
     if (sys && b.len == 0) buf_puts(&b, sys);
     const cJSON *x;
     cJSON_ArrayForEach(x, jget(src, "attachments")) {
@@ -914,13 +1001,20 @@ static void message_fill(Message *m, const cJSON *o) {
          * любого пользовательского текста, так что «[файл: x] url», набранное собеседником, вложением не станет */
         buf_printf(&b, "%s" ATT_MARK_S, b.len ? "\n" : "");
         buf_printf(&b, ui_tr("[файл: %s] %s"), fn, url);
+        int aw = jint(x, "width", 0), ah = jint(x, "height", 0);   /* натуральные размеры (API): превью ленты — в них */
+        if (aw > 0 && aw <= 65535 && ah > 0 && ah <= 65535) buf_printf(&b, " %dx%d", aw, ah);
         free(fn); free(url);
     }
     /* эмбеды — карточками в Message.emb (ревью 11 М2: без дубля «[встройка]» в content) */
     cJSON_ArrayForEach(x, jget(src, "sticker_items")) {
-        char *n = san(jstr(x, "name"), false);
-        buf_printf(&b, ui_tr("%s[стикер: %s]"), b.len ? "\n" : "", n);
-        free(n);
+        u64 sid = jid(x, "id");
+        if (!sid || m->nstick >= 8) continue;
+        if (!m->stick) m->stick = xcalloc(8, sizeof *m->stick);
+        Sticker *st = &m->stick[m->nstick++];
+        st->id = sid;
+        st->name = san(jstr(x, "name"), false);
+        st->fmt = (u8)jint(x, "format_type", 1);
+        if (st->fmt < 1 || st->fmt > 3) st->fmt = 1;
     }
     m->content = b.p ? b.p : xstrdup("");
     embeds_parse(m, jget(src, "embeds"));      /* №53: карточки */
@@ -962,9 +1056,12 @@ static Message *msg_insert(u64 id) {
     return &S.msgs[i];
 }
 static void msgs_trim(bool keep_old) {
-    /* Не больше MAX_MSGS: при новых сообщениях выкидываем старые, при подгрузке — новые */
+    /* Не больше MAX_MSGS: при новых сообщениях выкидываем старые, при подгрузке — новые.
+     * Выбросили самые новые (подгружали старые, лимит кончился) — хвост канала потерян:
+     * S.detached -> внизу ленты плашка «Вернуться к настоящему» вернёт последние (раньше
+     * хвост пропадал молча: листаешь быстро вверх — внизу ленты не хватает сообщений). */
     while (S.nmsgs > MAX_MSGS) {
-        if (keep_old) { msg_free(&S.msgs[S.nmsgs - 1]); S.nmsgs--; }
+        if (keep_old) { msg_free(&S.msgs[S.nmsgs - 1]); S.nmsgs--; S.detached = true; }
         else { msg_free(&S.msgs[0]); memmove(S.msgs, S.msgs + 1, (size_t)(--S.nmsgs) * sizeof(Message)); S.history_end = false; }
     }
 }
@@ -1945,6 +2042,8 @@ static void react_change(const cJSON *d, int delta) {
     free(k);
 }
 
+static void notify_ring(u64 caller);            /* ниже, в блоке уведомлений: рингтон + всплывашка */
+
 void store_event(const char *t, const cJSON *d) {
     if (!S.ready) return;
     if (!strcmp(t, "MESSAGE_CREATE")) {
@@ -1963,7 +2062,11 @@ void store_event(const char *t, const cJSON *d) {
             message_fill(msg_insert(id), d);
             msgs_trim(false);
             u64 uid = jid(jget(d, "author"), "id");
-            if (uid && S.typing_until && !strcmp(S.typing_name, user_name(uid))) S.typing_until = 0;
+            for (int i = 0; i < S.ntyping; i++) if (S.typing[i].id == uid) {   /* написал - перестал печатать */
+                memmove(&S.typing[i], &S.typing[i + 1], (size_t)(S.ntyping - i - 1) * sizeof(Typing));
+                S.ntyping--;
+                break;
+            }
         }
         if (c && !c->guild_id) store_sort_dms();
         ui_on_message(cid, mention);
@@ -2019,16 +2122,30 @@ void store_event(const char *t, const cJSON *d) {
         if (c) { u64 id = jid(d, "message_id"); if (id > c->last_read) c->last_read = id; c->mentions = (int)jint(d, "mention_count", 0); ui_dirty(); }
     } else if (!strcmp(t, "TYPING_START")) {
         u64 uid = jid(d, "user_id");
-        if (jid(d, "channel_id") != S.open_ch || uid == S.me_id) return;
+        u64 tch = jid(d, "channel_id");
+        Channel *tc = chan_find(tch);
+        win_log("typing: ch=%llu open=%llu uid=%llu dm=%d", (unsigned long long)tch,
+                (unsigned long long)S.open_ch, (unsigned long long)uid,
+                tc && !tc->guild_id);
+        if (tch != S.open_ch || uid == S.me_id) return;
+        i64 now = now_ms();
+        int n = 0;                                  /* сначала вон протухших */
+        for (int i = 0; i < S.ntyping; i++) if (S.typing[i].until > now) S.typing[n++] = S.typing[i];
+        S.ntyping = n;
         const cJSON *mu = jget(jget(d, "member"), "user");
         const char *nick = jstr(jget(d, "member"), "nick");
-        char *n = san(nick ? nick : mu ? display_name(mu) : user_name(uid), false);
-        size_t tl = strlen(n);
-        if (tl >= sizeof S.typing_name) { tl = sizeof S.typing_name - 1; while (tl && ((unsigned char)n[tl] & 0xC0) == 0x80) tl--; }
-        memcpy(S.typing_name, n, tl);
-        S.typing_name[tl] = 0;
-        free(n);
-        S.typing_until = now_ms() + 10000;
+        char *nm = san(nick ? nick : mu ? display_name(mu) : user_name(uid), false);
+        size_t tl = strlen(nm);
+        if (tl >= sizeof S.typing->name) { tl = sizeof S.typing->name - 1; while (tl && ((unsigned char)nm[tl] & 0xC0) == 0x80) tl--; }
+        int idx = -1;                               /* тот же — обновить, новый — добавить (нет места: самый старый) */
+        for (int i = 0; i < S.ntyping; i++) if (S.typing[i].id == uid) { idx = i; break; }
+        if (idx < 0) idx = S.ntyping < TYPING_N ? S.ntyping++ : TYPING_N - 1;
+        S.typing[idx].id = uid;
+        memcpy(S.typing[idx].name, nm, tl);
+        S.typing[idx].name[tl] = 0;
+        S.typing[idx].until = now + 6000;         /* 6 с: плашка гаснет быстрее после того, как человек перестал печатать */
+        free(nm);
+        while (idx > 0) { Typing t0 = S.typing[idx]; S.typing[idx] = S.typing[idx - 1]; S.typing[idx - 1] = t0; idx--; }   /* самый свежий первым */
         ui_dirty();
     } else if (!strcmp(t, "CHANNEL_CREATE") || !strcmp(t, "CHANNEL_UPDATE")) {
         chan_upsert(d, 0);
@@ -2167,13 +2284,16 @@ void store_event(const char *t, const cJSON *d) {
         const cJSON *v;
         cJSON_ArrayForEach(v, jget(d, "voice_states")) vs_from_json(v, 0);
         if (ringing) {
+            bool was = S.call.ringing;         /* CALL_UPDATE прилетает и при отказах участников — уведомить один раз */
             S.call.channel_id = cid;
             S.call.ringing = true;
             const cJSON *vs0 = cJSON_GetArrayItem(jget(d, "voice_states"), 0);
             S.call.caller = vs0 ? jid(vs0, "user_id") : 0;
             ui_notice(ui_tr("\a входящий звонок: F2 - принять, F3 - отклонить"));
+            if (!was) notify_ring(S.call.caller);   /* рингтон + всплывашка в трее, если окна перед глазами нет */
         } else if (S.call.channel_id == cid) {
             S.call.ringing = false;
+            sound_stop();                      /* звонок сняли/отменили — рингтон замолчать */
         }
         ui_dirty();
     } else if (!strcmp(t, "RELATIONSHIP_ADD") || !strcmp(t, "RELATIONSHIP_UPDATE")) {
@@ -2191,7 +2311,9 @@ void store_event(const char *t, const cJSON *d) {
         if (presence_apply(d)) ui_dirty();
     } else if (!strcmp(t, "CALL_DELETE")) {
         u64 cid = jid(d, "channel_id");
+        bool was = S.call.channel_id == cid && S.call.ringing;   /* звонящий отменил сразу после гудка */
         if (S.call.channel_id == cid) memset(&S.call, 0, sizeof S.call);
+        if (was) sound_stop();                 /* рингтон молчать: при отмене CALL_UPDATE с пустым ringing не прилетает */
         if (rg_ch == cid) rg_n = 0;
         for (int i = S.nvs - 1; i >= 0; i--) if (!S.vs[i].guild_id && S.vs[i].channel_id == cid) { free(S.vs[i].name); S.vs[i] = S.vs[--S.nvs]; }
         ui_dirty();
@@ -2754,6 +2876,8 @@ static i64 iv_last_join;
 static u64 iv_channel_id;                       /* канал приглашения — для X-Context-Properties */
 static int iv_channel_type;
 static char iv_gname[104], iv_cname[104], iv_inviter[72], iv_link[64];
+static bool iv_busy;                            /* POST /channels/{id}/invites в полёте */
+static char iv_err[160];                        /* ошибка последней попытки создания */
 static unsigned iv_gen;
 const InviteState *invite_state(void) { return &IV; }
 const char *invite_created(void) { return iv_link[0] ? iv_link : NULL; }
@@ -2919,17 +3043,26 @@ void invite_join(void) {
 }
 static void on_inv_create(Resp *r, void *ctx) {
     (void)ctx;
+    iv_busy = false;
+    iv_err[0] = 0;
     if (r->status == 200) {
         cJSON *j = json_parse(r->body.p ? r->body.p : "", r->body.len);
-        const char *c = jstr(j, "code");
+        const char *c = j ? jstr(j, "code") : NULL;
         if (c && invite_code_ok(c, strlen(c))) { snprintf(iv_link, sizeof iv_link, "https://discord.gg/%s", c); ui_notice(ui_tr("приглашение: %s"), iv_link); }
+        else snprintf(iv_err, sizeof iv_err, ui_tr("Discord не вернул код ссылки"));
         json_done();
-    } else { char e[160]; http_err(e, sizeof e, ui_tr("приглашение"), r->status); ui_notice("%s", e); }
+    } else { char e[160]; http_err(e, sizeof e, ui_tr("приглашение"), r->status); snprintf(iv_err, sizeof iv_err, "%s", e); ui_notice("%s", e); }
     ui_dirty();
 }
+/* Идёт создание ссылки / текст ошибки последней попытки: окно «Пригласить друзей» не спамит
+ * новыми запросами при повторных щелчках и показывает итог в поле «ССЫЛКА». */
+bool invite_busy(void) { return iv_busy; }
+const char *invite_error(void) { return iv_err; }
 void invite_create(u64 cid, int max_age_s, int max_uses) {
+    if (iv_busy) { snprintf(iv_err, sizeof iv_err, ui_tr("ссылка уже создаётся")); ui_notice("%s", iv_err); ui_dirty(); return; }
     iv_link[0] = 0;
-    if (!can_create_invite(cid)) { ui_notice(ui_tr("нет права создавать приглашения в этом канале")); return; }
+    iv_err[0] = 0;
+    if (!can_create_invite(cid)) { snprintf(iv_err, sizeof iv_err, ui_tr("нет права создавать приглашения в этом канале")); ui_notice("%s", iv_err); ui_dirty(); return; }
     if (max_age_s < 0) max_age_s = 0;
     if (max_age_s > 604800) max_age_s = 604800;
     if (max_uses < 0) max_uses = 0;
@@ -2938,6 +3071,7 @@ void invite_create(u64 cid, int max_age_s, int max_uses) {
     char path[64], body[96];
     snprintf(path, sizeof path, "/channels/%llu/invites", (unsigned long long)cid);
     snprintf(body, sizeof body, "{\"max_age\":%d,\"max_uses\":%d,\"temporary\":false}", max_age_s, max_uses);
+    iv_busy = true;                             /* повторные щелчки до ответа не создают новых */
     http_async("POST", path, body, on_inv_create, NULL);
 }
 
@@ -2946,7 +3080,7 @@ void invite_create(u64 cid, int max_age_s, int max_uses) {
 /* ---------- заглушить и уровень уведомлений (PATCH /users/@me/guilds/{g|@me}/settings) ---------- */
 /* Ревью 9 М5: модель меняется сразу; при ошибке ответа — откат к прежнему значению (кольцо записей). */
 enum { SR_GMUTE, SR_CMUTE, SR_GNOTIFY, SR_CNOTIFY };
-#define STR_MAX 256                             /* «Не беспокоить» папки - по записи на каждый её сервер (до 200) */
+#define STR_MAX 8
 static struct { u64 id; u8 kind, old; const char *what; unsigned gen; } STR[STR_MAX];
 static unsigned sr_gen;
 static void on_settings(Resp *r, void *ctx) {
@@ -3208,8 +3342,21 @@ u64 msg_send(u64 cid, const char *text, u64 reply_to, int opts) {
     ui_dirty();
     return nonce;
 }
-void msg_retry(u64 local_id) {
-    int i = pend_find(local_id);
+/* «Печатает»: сообщить серверу (не чаще раза в 8 с на канал). Ответ не нужен. */
+static void on_typing(Resp *r, void *ctx) { (void)r; (void)ctx; }
+void typing_send(u64 cid) {
+    if (!cid || O.demo) return;
+    static u64 lch;
+    static i64 lt;
+    i64 now = now_ms();
+    if (cid == lch && now - lt < 8000) return;
+    lch = cid;
+    lt = now;
+    char path[64];
+    snprintf(path, sizeof path, "/channels/%llu/typing", (unsigned long long)cid);
+    http_async("POST", path, NULL, on_typing, NULL);
+}
+void msg_retry(u64 local_id) {    int i = pend_find(local_id);
     if (i < 0) return;
     if (PD[i].fly || PD[i].sent) return;
     pend_mark(local_id, MS_PENDING);
@@ -3595,6 +3742,17 @@ static u16 emb_put(Buf *b, const char *s, bool multi, size_t cap) {
     return n ? off : 0xFFFF;
 }
 static bool emb_img_ok(const char *u) { return u && cdn_host_ok(u) && strlen(u) < 600; }
+/* gifv-эмбед (klipy, tenor): тип эмбеда в store не сохраняется, а прокси по пути отдаёт первый кадр
+ * (.webp у klipy) — статичную картинку. Помечаем адрес, чтобы img.c (mark_gifv) запросил format=gif
+ * и получил настоящую анимацию; не влезает в лимит — оставляем как есть (статичный кадр лучше нет картинки). */
+static const char *emb_gifv_mark(const char *u, char *tmp, size_t tn) {
+    if (!u) return NULL;
+    bool qm = strchr(u, '?') != NULL;
+    size_t add = qm ? 14u : 13u;                /* «&astra_gifv=1» / «?astra_gifv=1» */
+    if (strlen(u) + add >= 600) return u;
+    int n = snprintf(tmp, tn, "%s%castra_gifv=1", u, qm ? '&' : '?');
+    return n > 0 && (size_t)n < tn ? tmp : u;
+}
 /* ревью 11 М1: адрес — целиком или никак (обрезанная ссылка хуже отсутствующей) */
 static u16 emb_put_whole(Buf *b, const char *s) {
     if (!s || !*s) return 0xFFFF;
@@ -3622,10 +3780,26 @@ static void embeds_parse(Message *m, const cJSON *arr) {
         const cJSON *img = jget(x, "image"), *th = jget(x, "thumbnail");
         const char *iu = jstr(img, "proxy_url") ? jstr(img, "proxy_url") : jstr(img, "url");
         const char *tu = jstr(th, "proxy_url") ? jstr(th, "proxy_url") : jstr(th, "url");
+        const char *ty = jstr(x, "type");
+        char ium[640], tum[640];                 /* помеченные адреса gifv — живут до emb_put_whole ниже */
+        if (ty && !strcmp(ty, "gifv")) {
+            iu = emb_gifv_mark(iu, ium, sizeof ium);
+            tu = emb_gifv_mark(tu, tum, sizeof tum);
+        }
         /* сначала короткое и важное, описание и поля — в остаток бюджета */
         if (url && !strncmp(url, "https://", 8) && strlen(url) < 400) e->o[EM_URL] = emb_put_whole(&b, url);
-        if (emb_img_ok(iu)) e->o[EM_IMAGE] = emb_put_whole(&b, iu);
-        if (emb_img_ok(tu)) e->o[EM_THUMB] = emb_put_whole(&b, tu);
+        if (emb_img_ok(iu)) {
+            e->o[EM_IMAGE] = emb_put_whole(&b, iu);
+            int vw = jint(img, "width", 0), vh = jint(img, "height", 0);   /* натуральные размеры: превью — по ним */
+            if (e->o[EM_IMAGE] != 0xFFFF && vw > 0 && vh > 0 && vw <= 65535 && vh <= 65535) { e->iw = (u16)vw; e->ih = (u16)vh; }
+        }
+        if (emb_img_ok(tu)) {
+            e->o[EM_THUMB] = emb_put_whole(&b, tu);
+            if (e->o[EM_IMAGE] == 0xFFFF && e->o[EM_THUMB] != 0xFFFF) {
+                int vw = jint(th, "width", 0), vh = jint(th, "height", 0);
+                if (vw > 0 && vh > 0 && vw <= 65535 && vh <= 65535) { e->iw = (u16)vw; e->ih = (u16)vh; }
+            }
+        }
         e->o[EM_AUTHOR] = emb_put(&b, jstr(jget(x, "author"), "name"), false, (size_t)-1);
         e->o[EM_TITLE] = emb_put(&b, jstr(x, "title"), false, (size_t)-1);
         e->o[EM_PROVIDER] = emb_put(&b, jstr(jget(x, "provider"), "name"), false, (size_t)-1);
@@ -3903,35 +4077,20 @@ bool gdm_leave(u64 cid, char *err, size_t errn) {
     return true;
 }
 
-/* ---------- №2 папки серверов и порядок полосы ----------
- * Порядок задаёт Discord: user_settings_proto, поле 14 guild_folders -> поле 1 folders (одиночный сервер —
- * «папка» без id из одного сервера). Серверы без записи в guild_folders (новые) — сверху, как у официального
- * клиента. Порядок прихода серверов (READY, GUILD_CREATE) на полосу не влияет. */
+/* ---------- №2 папки серверов ---------- */
 static GuildFolder *FD;
 static int nfd;
-static bool fd_known;                           /* порядок от Discord получен (protobuf или старый user_settings) */
-static bool fd_lossy;                           /* разбор поля 14 оборван или упёрся в предел — записывать нельзя */
-static u8 *fd_extra;                            /* прочие подполя GuildFolders (guild_positions, неизвестные) — как пришли */
-static size_t fd_nextra;
 static void fgs_free(void);
-static void fd_free_arr(GuildFolder *a, int n) {
-    for (int i = 0; i < n; i++) { free(a[i].name); free(a[i].gids); free(a[i].meta); }
-    free(a);
-}
 static void folders_free(void) {
     fgs_free();
-    fd_free_arr(FD, nfd);
+    for (int i = 0; i < nfd; i++) { free(FD[i].name); free(FD[i].gids); }
+    free(FD);
     FD = NULL;
     nfd = 0;
-    free(fd_extra);
-    fd_extra = NULL;
-    fd_nextra = 0;
-    fd_known = fd_lossy = false;
 }
 int guild_folders(const GuildFolder **out) { *out = FD; return nfd; }
-#define FD_MAX 1024                             /* записей guild_folders и серверов в папке (у Discord до 200 серверов) */
 static GuildFolder *folder_new(void) {
-    if (nfd >= FD_MAX) { fd_lossy = true; return NULL; }
+    if (nfd >= 100) return NULL;
     FD = xrealloc(FD, (size_t)(nfd + 1) * sizeof *FD);
     memset(&FD[nfd], 0, sizeof *FD);
     return &FD[nfd++];
@@ -3940,65 +4099,37 @@ static GuildFolder *folder_new(void) {
 #define FGS_CAP 4096                            /* 32 КБ только на время разбора; до 2048 gid во всех папках */
 static u64 *fgs;
 static int fgs_n;
-static int fgs_add(u64 g) {                     /* 1 — новый, 0 — повтор, -1 — множество полно */
+static bool fgs_add(u64 g) {
     if (!fgs) fgs = xcalloc(FGS_CAP, sizeof(u64));
+    if (fgs_n >= FGS_CAP / 2) return false;
     u32 h = (u32)((g * 0x9E3779B97F4A7C15ULL) >> 49);
     for (;;) {
         u32 i = h & (FGS_CAP - 1);
-        if (!fgs[i]) { if (fgs_n >= FGS_CAP / 2) return -1; fgs[i] = g; fgs_n++; return 1; }
-        if (fgs[i] == g) return 0;
+        if (!fgs[i]) { fgs[i] = g; fgs_n++; return true; }
+        if (fgs[i] == g) return false;
         h++;
     }
 }
 static void fgs_free(void) { free(fgs); fgs = NULL; fgs_n = 0; }
 static void folder_add_gid(GuildFolder *f, u64 g) {
-    if (!g) return;
-    int a = fgs_add(g);
-    if (a < 0 || (a && f->n >= FD_MAX)) { fd_lossy = true; return; }
-    if (!a) return;                             /* повтор в этой же или другой папке — отбросить */
+    if (!g || f->n >= 200) return;
+    if (!fgs_add(g)) return;                    /* повтор в этой же или другой папке — отбросить */
     f->gids = xrealloc(f->gids, (size_t)(f->n + 1) * sizeof(u64));
     f->gids[f->n++] = g;
-}
-/* protobuf: запись */
-static void pbw_varint(Buf *b, u64 v) { do { u8 c = (u8)(v & 0x7F); v >>= 7; if (v) c |= 0x80; buf_put(b, &c, 1); } while (v); }
-static void pbw_len(Buf *b, int field, const void *p, size_t n) { pbw_varint(b, (u64)field << 3 | 2); pbw_varint(b, n); buf_put(b, p, n); }
-static void pbw_wrapped_u(Buf *b, int field, u64 v) {   /* google.protobuf.*Value {1: varint} */
-    Buf w = {0};
-    pbw_varint(&w, 1 << 3 | 0);
-    pbw_varint(&w, v);
-    pbw_len(b, field, w.p, w.len);
-    buf_free(&w);
-}
-static void meta_add(GuildFolder *f, const void *p, size_t n) {
-    if (!n) return;
-    f->meta = xrealloc(f->meta, (size_t)f->nmeta + n);
-    memcpy(f->meta + f->nmeta, p, n);
-    f->nmeta += (int)n;
 }
 static void folders_json(const cJSON *arr) {
     const cJSON *x, *g;
     cJSON_ArrayForEach(x, arr) {
         GuildFolder *f = folder_new();
         if (!f) break;
-        Buf m = {0};
         f->id = jint(x, "id", 0);
-        if (f->id) pbw_wrapped_u(&m, 2, (u64)f->id);
         const char *nm = jstr(x, "name");
-        if (nm && *nm) {
-            Buf w = {0};
-            pbw_len(&w, 1, nm, strlen(nm));
-            pbw_len(&m, 3, w.p, w.len);
-            buf_free(&w);
-            char *t = san(nm, false); if (strlen(t) > 64) { size_t k = 64; while (k && ((unsigned char)t[k] & 0xC0) == 0x80) k--; t[k] = 0; } f->name = t;
-        }
+        if (nm && *nm) { char *t = san(nm, false); if (strlen(t) > 64) { size_t k = 64; while (k && ((unsigned char)t[k] & 0xC0) == 0x80) k--; t[k] = 0; } f->name = t; }
         const cJSON *col = jget(x, "color");
-        if (cJSON_IsNumber(col) && col->valuedouble >= 0) { f->color = (u32)col->valuedouble & 0xFFFFFFu; f->has_color = true; pbw_wrapped_u(&m, 4, (u64)col->valuedouble); }
-        meta_add(f, m.p, m.len);
-        buf_free(&m);
+        if (cJSON_IsNumber(col)) { f->color = (u32)col->valuedouble & 0xFFFFFFu; f->has_color = true; }
         cJSON_ArrayForEach(g, jget(x, "guild_ids")) folder_add_gid(f, id_of(g));
     }
     fgs_free();
-    fd_known = true;
 }
 /* protobuf: varint / длина; false — испорчено */
 static bool pb_varint(const u8 *p, size_t n, size_t *i, u64 *v) {
@@ -4032,28 +4163,25 @@ static bool pb_wrapped(const u8 *p, size_t n, u64 *v, const u8 **s, size_t *sl) 
     }
     return false;
 }
-/* Одна папка. Всё, кроме guild_ids, сохраняется как пришло (meta): при записи id, имя, цвет и
- * неизвестные поля уходят обратно байт в байт. false — испорчено. */
-static bool pb_folder(const u8 *p, size_t n) {
+static void pb_folder(const u8 *p, size_t n) {
     GuildFolder *f = folder_new();
-    if (!f) return false;
+    if (!f) return;
     size_t i = 0;
     while (i < n) {
         u64 key, l;
-        size_t k0 = i;
-        if (!pb_varint(p, n, &i, &key)) return false;
+        if (!pb_varint(p, n, &i, &key)) return;
         int fn = (int)(key >> 3), wt = (int)(key & 7);
         if (fn == 1 && wt == 2) {               /* guild_ids: packed fixed64 */
-            if (!pb_varint(p, n, &i, &l) || l > n - i || l % 8) return false;
+            if (!pb_varint(p, n, &i, &l) || l > n - i) return;
             for (size_t k = 0; k + 8 <= l; k += 8) { u64 g = 0; for (int b = 7; b >= 0; b--) g = g << 8 | p[i + k + (size_t)b]; folder_add_gid(f, g); }
             i += (size_t)l;
         } else if (fn == 1 && wt == 1) {        /* не упакованный fixed64 */
-            if (n - i < 8) return false;
+            if (n - i < 8) return;
             u64 g = 0; for (int b = 7; b >= 0; b--) g = g << 8 | p[i + (size_t)b];
             folder_add_gid(f, g);
             i += 8;
         } else if ((fn == 2 || fn == 3 || fn == 4) && wt == 2) {
-            if (!pb_varint(p, n, &i, &l) || l > n - i) return false;
+            if (!pb_varint(p, n, &i, &l) || l > n - i) return;
             u64 v = 0; const u8 *s = NULL; size_t sl = 0;
             if (fn == 2 && pb_wrapped(p + i, (size_t)l, &v, NULL, NULL)) f->id = (i64)v;
             if (fn == 3 && pb_wrapped(p + i, (size_t)l, NULL, &s, &sl) && sl && sl < 200) {
@@ -4064,13 +4192,8 @@ static bool pb_folder(const u8 *p, size_t n) {
             }
             if (fn == 4 && pb_wrapped(p + i, (size_t)l, &v, NULL, NULL)) { f->color = (u32)v & 0xFFFFFFu; f->has_color = true; }
             i += (size_t)l;
-            meta_add(f, p + k0, i - k0);
-        } else {
-            if (!pb_skip(p, n, &i, wt)) return false;
-            meta_add(f, p + k0, i - k0);
-        }
+        } else if (!pb_skip(p, n, &i, wt)) return;
     }
-    return true;
 }
 static int b64v(char c) {
     if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -4080,12 +4203,9 @@ static int b64v(char c) {
     if (c == '/' || c == '_') return 63;
     return -1;
 }
-static bool gf_pending(void);
-/* user_settings_proto (base64 PreloadedUserSettings): поле 14 guild_folders -> поле 1 folders.
- * partial: пришла только часть настроек (USER_SETTINGS_PROTO_UPDATE partial) — без поля 14 папки не трогать.
- * Пока своя запись порядка не подтверждена, поле 14 с шлюза не применяется (иначе мигнёт старый порядок). */
-static void folders_proto(const char *b64, size_t L, bool partial) {
-    if (!b64 || !L || L > (512u << 10)) return;
+/* user_settings_proto (base64 PreloadedUserSettings): поле 14 guild_folders -> поле 1 folders */
+static void folders_proto(const char *b64, size_t L) {
+    if (!L || L > (512u << 10)) return;
     u8 *p = xmalloc(L * 3 / 4 + 4);
     size_t n = 0;
     u32 acc = 0; int bits = 0;
@@ -4096,45 +4216,31 @@ static void folders_proto(const char *b64, size_t L, bool partial) {
         if (bits >= 8) { bits -= 8; p[n++] = (u8)(acc >> bits); }
     }
     size_t i = 0;
-    bool has14 = false, bad = false, keep = gf_pending();
     while (i < n) {
         u64 key, l;
-        if (!pb_varint(p, n, &i, &key)) { bad = true; break; }
+        if (!pb_varint(p, n, &i, &key)) break;
         if ((key >> 3) == 14 && (key & 7) == 2) {
-            if (!pb_varint(p, n, &i, &l) || l > n - i) { bad = true; break; }
+            if (!pb_varint(p, n, &i, &l) || l > n - i) break;
             size_t j = i, e = i + (size_t)l;
-            has14 = true;
-            if (keep) { i = e; continue; }
-            folders_free();
-            Buf ex = {0};
             while (j < e) {
                 u64 k2, l2;
-                size_t j0 = j;
-                if (!pb_varint(p, e, &j, &k2)) { fd_lossy = true; break; }
+                if (!pb_varint(p, e, &j, &k2)) break;
                 if ((k2 >> 3) == 1 && (k2 & 7) == 2) {
-                    if (!pb_varint(p, e, &j, &l2) || l2 > e - j) { fd_lossy = true; break; }
-                    if (!pb_folder(p + j, (size_t)l2)) fd_lossy = true;
+                    if (!pb_varint(p, e, &j, &l2) || l2 > e - j) break;
+                    pb_folder(p + j, (size_t)l2);
                     j += (size_t)l2;
-                } else if (!pb_skip(p, e, &j, (int)(k2 & 7))) { fd_lossy = true; break; }
-                else buf_put(&ex, p + j0, j - j0);
+                } else if (!pb_skip(p, e, &j, (int)(k2 & 7))) break;
             }
-            if (ex.len) { fd_extra = xmalloc(ex.len); memcpy(fd_extra, ex.p, ex.len); fd_nextra = ex.len; }
-            buf_free(&ex);
-            fd_known = true;
             i = e;
             continue;
         }
         if ((key >> 3) == 11 && (key & 7) == 2) {     /* №104: status -> custom_status */
-            if (!pb_varint(p, n, &i, &l) || l > n - i) { bad = true; break; }
+            if (!pb_varint(p, n, &i, &l) || l > n - i) break;
             cst_from_proto(p + i, (size_t)l);
             i += (size_t)l;
             continue;
         }
-        if (!pb_skip(p, n, &i, (int)(key & 7))) { bad = true; break; }
-    }
-    if (!has14 && !partial && !keep) {         /* полные настройки без поля 14: папок нет; испорченные — порядок неизвестен */
-        folders_free();
-        fd_known = !bad;
+        if (!pb_skip(p, n, &i, (int)(key & 7))) break;
     }
     free(p);
     fgs_free();                                 /* множество — только на время разбора */
@@ -4143,480 +4249,20 @@ static void folders_ready(const cJSON *d) {
     /* обычно папки уже разобраны в ready_slim (folders_slim: protobuf не доходит до cJSON) */
     const char *pr = jstr(d, "user_settings_proto");
     const cJSON *uf = jget(jget(d, "user_settings"), "guild_folders");
-    if (pr) folders_proto(pr, strlen(pr), false);   /* сам заменяет папки (кроме времени своей записи порядка) */
-    if (!nfd && uf && !gf_pending()) { folders_free(); folders_json(uf); }
+    if (pr) { folders_free(); folders_proto(pr, strlen(pr)); }
+    if (!nfd && uf) { folders_free(); folders_json(uf); }
 }
 /* ready_slim: строка user_settings_proto [a, b) — разобрать папки и выбросить */
-static void folders_slim(const char *a, size_t n) { folders_proto(a, n, false); }
-static void folders_event(const cJSON *d) {   /* USER_SETTINGS_PROTO_UPDATE: settings {type 1, proto}, partial */
+static void folders_slim(const char *a, size_t n) { folders_free(); folders_proto(a, n); }
+static void folders_event(const cJSON *d) {   /* USER_SETTINGS_PROTO_UPDATE: settings {type 1, proto} */
     const cJSON *s = jget(d, "settings");
     if (jint(s, "type", 0) != 1 || !jstr(s, "proto")) return;
-    folders_proto(jstr(s, "proto"), strlen(jstr(s, "proto")), jbool(d, "partial"));
+    folders_free();
+    folders_proto(jstr(s, "proto"), strlen(jstr(s, "proto")));
     ui_dirty();
 }
 void folders_test_proto(const char *b64);
-void folders_test_proto(const char *b64) { folders_free(); folders_proto(b64, strlen(b64), false); }
-
-/* Полоса серверов: сначала серверы без записи в guild_folders (новые: позже вступили — выше, затем по id),
- * дальше записи guild_folders по порядку. Каждый сервер S.guilds — ровно один раз. */
-static bool fd_real(const GuildFolder *f) { return f->id || f->n > 1; }   /* папка, а не одиночный сервер */
-static int u64_cmp(const void *a, const void *b) { u64 x = *(const u64 *)a, y = *(const u64 *)b; return x < y ? -1 : x > y; }
-static int fresh_cmp(const void *a, const void *b) {
-    const Guild *x = guild_find(*(const u64 *)a), *y = guild_find(*(const u64 *)b);
-    if (x->joined != y->joined) return x->joined > y->joined ? -1 : 1;
-    return x->id > y->id ? -1 : x->id < y->id;
-}
-int guild_rail(RailEnt **out) {
-    RailEnt *r = xmalloc((size_t)(S.nguilds + 1) * sizeof *r);
-    int n = 0, tot = 0;
-    for (int k = 0; k < nfd; k++) tot += FD[k].n;
-    u64 *all = xmalloc((size_t)(tot + 1) * sizeof(u64)), *fresh = xmalloc((size_t)(S.nguilds + 1) * sizeof(u64));
-    int na = 0, nf = 0;
-    for (int k = 0; k < nfd; k++) for (int q = 0; q < FD[k].n; q++) all[na++] = FD[k].gids[q];
-    qsort(all, (size_t)na, sizeof(u64), u64_cmp);
-    for (int i = 0; i < S.nguilds; i++) if (!bsearch(&S.guilds[i].id, all, (size_t)na, sizeof(u64), u64_cmp)) fresh[nf++] = S.guilds[i].id;
-    qsort(fresh, (size_t)nf, sizeof(u64), fresh_cmp);   /* ключ (joined, id) уникален — порядок однозначен */
-    for (int i = 0; i < nf; i++) r[n++] = (RailEnt){ fresh[i], RAIL_NEW };
-    for (int k = 0; k < nfd && n < S.nguilds; k++)
-        for (int q = 0; q < FD[k].n && n < S.nguilds; q++)
-            if (guild_find(FD[k].gids[q])) r[n++] = (RailEnt){ FD[k].gids[q], fd_real(&FD[k]) ? k : RAIL_SINGLE };
-    free(all);
-    free(fresh);
-    *out = r;
-    return n;
-}
-
-/* ---- перестановка: сразу в интерфейсе, затем PATCH /users/@me/settings-proto/1 только с полем 14.
- * Discord сливает частичный protobuf с текущими настройками: прочие поля не трогаются, поле 14
- * заменяется целиком. Отказ — вернуть последний подтверждённый порядок и показать причину. */
-static GuildFolder *FDC;                        /* подтверждённый Discord порядок (есть, пока запись не завершена) */
-static int nfdc;
-static bool fdc_on, gf_fly, gf_again, gf_hold;  /* gf_hold — selftest: «отправлено», ответ подаёт проверка */
-static bool gf_edit;                            /* в записи есть правка папки (название, цвет, роспуск): своё сообщение об отказе */
-static GuildFolder *FDS;                        /* отправленный порядок (ждёт ответа) */
-static int nfds;
-static GuildFolder *fd_dup(const GuildFolder *a, int n) {
-    GuildFolder *r = xcalloc((size_t)(n > 0 ? n : 1), sizeof *r);
-    for (int i = 0; i < n; i++) {
-        r[i] = a[i];
-        r[i].name = a[i].name ? xstrdup(a[i].name) : NULL;
-        r[i].gids = a[i].n ? xmalloc((size_t)a[i].n * sizeof(u64)) : NULL;
-        if (a[i].n) memcpy(r[i].gids, a[i].gids, (size_t)a[i].n * sizeof(u64));
-        r[i].meta = a[i].nmeta ? xmalloc((size_t)a[i].nmeta) : NULL;
-        if (a[i].nmeta) memcpy(r[i].meta, a[i].meta, (size_t)a[i].nmeta);
-    }
-    return r;
-}
-static bool gf_pending(void) { return fdc_on || gf_fly; }
-bool guild_order_busy(void) { return gf_pending(); }
-static void fdc_restore(void) {                 /* вернуть подтверждённый порядок */
-    if (!fdc_on) return;
-    fd_free_arr(FD, nfd);
-    FD = FDC; nfd = nfdc;
-    FDC = NULL; nfdc = 0; fdc_on = false;
-}
-static void fdc_drop(void) { fd_free_arr(FDC, nfdc); FDC = NULL; nfdc = 0; fdc_on = false; }
-/* содержимое поля 14 (сообщение GuildFolders) */
-static void fd_encode(Buf *out) {
-    for (int k = 0; k < nfd; k++) {
-        if (!FD[k].n) continue;
-        Buf f = {0};
-        pbw_varint(&f, 1 << 3 | 2);
-        pbw_varint(&f, (u64)FD[k].n * 8);
-        for (int q = 0; q < FD[k].n; q++) { u8 le[8]; for (int b = 0; b < 8; b++) le[b] = (u8)(FD[k].gids[q] >> (8 * b)); buf_put(&f, le, 8); }
-        if (FD[k].nmeta) buf_put(&f, FD[k].meta, (size_t)FD[k].nmeta);
-        pbw_len(out, 1, f.p, f.len);
-        buf_free(&f);
-    }
-    if (fd_nextra) buf_put(out, fd_extra, fd_nextra);
-}
-void guild_folders_pb(Buf *out) {               /* PreloadedUserSettings только с полем 14 */
-    Buf in = {0};
-    fd_encode(&in);
-    pbw_len(out, 14, in.p ? in.p : "", in.len);
-    buf_free(&in);
-}
-static void gf_send(void);
-static void on_gf_done(Resp *r, void *ctx) {
-    (void)ctx;
-    gf_fly = false;
-    if (r->status >= 200 && r->status < 300) {
-        if (gf_again) {                         /* пока шёл запрос, порядок меняли ещё: подтверждено отправленное */
-            fdc_drop();
-            FDC = FDS; nfdc = nfds; fdc_on = true;
-            FDS = NULL; nfds = 0;
-            gf_again = false;
-            gf_send();
-            return;
-        }
-        fdc_drop();
-        fd_free_arr(FDS, nfds); FDS = NULL; nfds = 0;
-        if (r->body.p && r->body.len) {         /* ответ — настройки целиком: порядок, как его сохранил Discord */
-            cJSON *j = json_parse(r->body.p, r->body.len);
-            const char *s = jstr(j, "settings");
-            if (s) folders_proto(s, strlen(s), true);
-            json_done();
-        }
-        gf_edit = false;
-        ui_dirty();
-        return;
-    }
-    gf_again = false;
-    fd_free_arr(FDS, nfds); FDS = NULL; nfds = 0;
-    fdc_restore();
-    resp_fail(r, gf_edit ? ui_tr("изменения папок серверов не сохранены") : ui_tr("порядок серверов не сохранён"));
-    gf_edit = false;
-    ui_dirty();
-}
-static void gf_send(void) {
-    if (gf_fly) { gf_again = true; return; }
-    fd_free_arr(FDS, nfds);
-    FDS = fd_dup(FD, nfd); nfds = nfd;
-    if (gf_hold) { gf_fly = true; return; }
-    if (O.demo) { fdc_drop(); return; }        /* демо: только локально */
-    Buf pb = {0}, body = {0};
-    guild_folders_pb(&pb);
-    buf_puts(&body, "{\"settings\":\"");
-    base64_enc(pb.p, pb.len, &body);
-    buf_puts(&body, "\"}");
-    gf_fly = true;
-    http_async("PATCH", "/users/@me/settings-proto/1", body.p, on_gf_done, NULL);
-    buf_free(&pb);
-    buf_free(&body);
-}
-static int fd_find(u64 g, int *q) {
-    for (int k = 0; k < nfd; k++) for (int j = 0; j < FD[k].n; j++) if (FD[k].gids[j] == g) { if (q) *q = j; return k; }
-    return -1;
-}
-static void fd_insert(int at, GuildFolder e) {
-    FD = xrealloc(FD, (size_t)(nfd + 1) * sizeof *FD);
-    memmove(&FD[at + 1], &FD[at], (size_t)(nfd - at) * sizeof *FD);
-    FD[at] = e;
-    nfd++;
-}
-static GuildFolder fd_take(int k) {
-    GuildFolder e = FD[k];
-    memmove(&FD[k], &FD[k + 1], (size_t)(nfd - k - 1) * sizeof *FD);
-    nfd--;
-    return e;
-}
-static void gids_insert(GuildFolder *f, int at, u64 g) {
-    f->gids = xrealloc(f->gids, (size_t)(f->n + 1) * sizeof(u64));
-    memmove(&f->gids[at + 1], &f->gids[at], (size_t)(f->n - at) * sizeof(u64));
-    f->gids[at] = g;
-    f->n++;
-}
-static GuildFolder fd_single(u64 g) {
-    GuildFolder e = {0};
-    e.gids = xmalloc(sizeof(u64));
-    e.gids[0] = g;
-    e.n = 1;
-    return e;
-}
-static void fd_entry_free(GuildFolder *e) { free(e->name); free(e->gids); free(e->meta); memset(e, 0, sizeof *e); }
-/* новые серверы (без записи) — одиночными записями сверху, как их и показывает полоса */
-static void fd_materialize(void) {
-    RailEnt *r;
-    int n = guild_rail(&r), m = 0;
-    for (int i = 0; i < n; i++) if (r[i].fk == RAIL_NEW) fd_insert(m++, fd_single(r[i].gid));
-    free(r);
-}
-static i64 fd_new_id(void) {
-    u64 x = (u64)wall_ms() * 0x9E3779B97F4A7C15ULL;
-    for (;;) {
-        i64 id = (i64)(x >> 33) + 1;            /* как у официального клиента: случайное до 2^32 */
-        bool used = false;
-        for (int k = 0; k < nfd; k++) if (FD[k].id == id) used = true;
-        if (!used) return id;
-        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
-    }
-}
-static void meta_put(GuildFolder *f, int field, const Buf *val);
-static void fd_set_name(GuildFolder *f, const char *nm);
-static const char *gm_new_name;                 /* название новой папки (GM_NEWFOLDER), уже очищенное; NULL - без */
-bool guild_move(u64 src, bool whole, int how, u64 ref, bool ref_top, char *err, size_t errn) {
-    if (err && errn) *err = 0;
-    if (!fd_known || fd_lossy) { if (err) snprintf(err, errn, "%s", ui_tr("порядок серверов ещё не получен от Discord")); return false; }
-    if (!guild_find(src) || !guild_find(ref) || (src == ref && (whole || (how != GM_INTO && !ref_top)))) return false;
-    RailEnt *r;
-    int n = guild_rail(&r), si = -1, ri = -1;
-    for (int i = 0; i < n; i++) { if (r[i].gid == src) si = i; if (r[i].gid == ref) ri = i; }
-    int sfk = si >= 0 ? r[si].fk : -1, rfk = ri >= 0 ? r[ri].fk : -1;
-    free(r);
-    if (si < 0 || ri < 0) return false;
-    if (whole && sfk < 0) whole = false;
-    if (whole && sfk == rfk) return false;      /* папку — относительно самой себя */
-    if (how == GM_INTO && (whole || rfk < 0)) return false;
-    if (how == GM_NEWFOLDER && (whole || rfk >= 0)) return false;   /* только сервер на сервер вне папок */
-    if (src == ref) {
-        /* ref == src: сервер брошен на плитку своей же папки (у плитки ref — первый сервер папки, а это часто он
-         * сам) — в неё (GM_INTO) или перед / после неё (ref_top). ref здесь означает только папку: ориентир —
-         * другой сервер этой папки. Иначе после изъятия src ориентир не находился: fd_find -> -1, запись в
-         * FD[-1] (порча кучи, падение). Папки нет (одиночный) или в ней больше никого — менять нечего. */
-        u64 other = 0;
-        int k = sfk >= 0 ? fd_find(src, NULL) : -1;
-        for (int q = 0; k >= 0 && q < FD[k].n && !other; q++) if (FD[k].gids[q] != src && guild_find(FD[k].gids[q])) other = FD[k].gids[q];
-        if (!other) return false;
-        ref = other;
-    }
-    bool first = !fdc_on;
-    if (first) { FDC = fd_dup(FD, nfd); nfdc = nfd; fdc_on = true; }
-    Buf before = {0}, after = {0};
-    fd_materialize();
-    fd_encode(&before);
-    int sq = 0, sk = fd_find(src, &sq), rq = 0, rk;
-    GuildFolder moved;
-    if (whole) moved = fd_take(sk);
-    else {
-        memmove(&FD[sk].gids[sq], &FD[sk].gids[sq + 1], (size_t)(FD[sk].n - sq - 1) * sizeof(u64));
-        if (!--FD[sk].n) { GuildFolder e = fd_take(sk); fd_entry_free(&e); }   /* опустевшая запись исчезает */
-        moved = fd_single(src);
-    }
-    rk = fd_find(ref, &rq);
-    bool in = !whole && !ref_top && fd_real(&FD[rk]);
-    if (how == GM_BEFORE || how == GM_AFTER) {
-        if (in) gids_insert(&FD[rk], rq + (how == GM_AFTER), src);
-        else { fd_insert(rk + (how == GM_AFTER), moved); memset(&moved, 0, sizeof moved); }
-    } else if (how == GM_INTO) gids_insert(&FD[rk], FD[rk].n, src);
-    else {                                      /* GM_NEWFOLDER: ref и src - новая папка на месте ref */
-        FD[rk].id = fd_new_id();
-        Buf m = {0};
-        pbw_wrapped_u(&m, 2, (u64)FD[rk].id);
-        meta_put(&FD[rk], 2, &m);
-        buf_free(&m);
-        if (gm_new_name && *gm_new_name) fd_set_name(&FD[rk], gm_new_name);
-        gids_insert(&FD[rk], FD[rk].n, src);
-    }
-    fd_entry_free(&moved);
-    fd_encode(&after);
-    bool same = before.len == after.len && (!before.len || !memcmp(before.p, after.p, before.len));
-    buf_free(&before);
-    buf_free(&after);
-    if (same) {                                 /* ничего не изменилось — не отправлять */
-        if (first) fdc_restore();
-        return false;
-    }
-    ui_dirty();
-    gf_send();
-    return true;
-}
-
-/* ---- №2 настройки папки: название и цвет, роспуск ----
- * Название — поле 3 (google.protobuf.StringValue), цвет — поле 4 (google.protobuf.UInt64Value) сообщения папки.
- * Меняется только своё поле в meta, остальные (id, неизвестные) остаются байт в байт и на своих местах.
- * Запись — та же, что у перестановки (PATCH settings-proto/1 только с полем 14), откат при отказе — тот же. */
-static void meta_put(GuildFolder *f, int field, const Buf *val) {   /* val — готовое поле целиком; NULL — убрать */
-    Buf m = {0};
-    bool put = false;
-    size_t i = 0, n = (size_t)f->nmeta;
-    while (i < n) {
-        u64 key;
-        size_t k0 = i;
-        if (!pb_varint(f->meta, n, &i, &key) || !pb_skip(f->meta, n, &i, (int)(key & 7))) { buf_put(&m, f->meta + k0, n - k0); break; }
-        int fn = (int)(key >> 3);
-        if (fn == field) {                      /* прежнее значение: новое — на его место */
-            if (val && !put) buf_put(&m, val->p, val->len);
-            put = true;
-            continue;
-        }
-        if (!put && val && fn > field && fn <= 4) { buf_put(&m, val->p, val->len); put = true; }   /* порядок полей, как у Discord */
-        buf_put(&m, f->meta + k0, i - k0);
-    }
-    if (!put && val) buf_put(&m, val->p, val->len);
-    free(f->meta);
-    f->meta = m.len ? xmalloc(m.len) : NULL;
-    if (m.len) memcpy(f->meta, m.p, m.len);
-    f->nmeta = (int)m.len;
-    buf_free(&m);
-}
-/* Название из ввода: края без пробелов, управляющие символы — пробел. false — длиннее предела или не UTF-8. */
-static bool folder_name_clean(const char *s, char *out, size_t on, char *err, size_t errn) {
-    size_t o = 0;
-    int cps = 0;
-    while (*s == ' ' || *s == '\t') s++;
-    for (const unsigned char *p = (const unsigned char *)s; *p; ) {
-        int k = *p < 0x80 ? 1 : (*p & 0xE0) == 0xC0 ? 2 : (*p & 0xF0) == 0xE0 ? 3 : (*p & 0xF8) == 0xF0 ? 4 : 0;
-        for (int j = 1; j < k; j++) if ((p[j] & 0xC0) != 0x80) k = 0;
-        if (!k) { if (err) snprintf(err, errn, "%s", ui_tr("название папки: неверный текст")); return false; }
-        if (++cps > FOLDER_NAME_MAX || o + (size_t)k >= on) { if (err) snprintf(err, errn, ui_tr("название папки длиннее %d символов"), FOLDER_NAME_MAX); return false; }
-        if (k == 1 && (*p < 0x20 || *p == 0x7F)) out[o++] = ' ';
-        else { memcpy(out + o, p, (size_t)k); o += (size_t)k; }
-        p += k;
-    }
-    while (o && out[o - 1] == ' ') o--;
-    out[o] = 0;
-    return true;
-}
-/* Общее для правок папки: проверка, снимок подтверждённого порядка, правка, сравнение, отправка. */
-static int fd_edit_k;
-static bool fd_edit_run(u64 gid, void (*fn)(void *), void *arg, char *err, size_t errn) {
-    if (err && errn) *err = 0;
-    if (!fd_known || fd_lossy) { if (err) snprintf(err, errn, "%s", ui_tr("порядок серверов ещё не получен от Discord")); return false; }
-    int k = fd_find(gid, NULL);
-    if (k < 0 || !fd_real(&FD[k])) return false;
-    bool first = !fdc_on;
-    if (first) { FDC = fd_dup(FD, nfd); nfdc = nfd; fdc_on = true; }
-    Buf before = {0}, after = {0};
-    fd_encode(&before);
-    fd_edit_k = k;
-    fn(arg);
-    fd_encode(&after);
-    bool same = before.len == after.len && (!before.len || !memcmp(before.p, after.p, before.len));
-    buf_free(&before);
-    buf_free(&after);
-    if (same) { if (first) fdc_restore(); return false; }
-    gf_edit = true;
-    ui_dirty();
-    gf_send();
-    return true;
-}
-/* Название папки (поле 3, StringValue) и его показ; nm уже очищено folder_name_clean, "" - убрать. */
-static void fd_set_name(GuildFolder *f, const char *nm) {
-    Buf w = {0}, v = {0};
-    if (*nm) { pbw_len(&w, 1, nm, strlen(nm)); pbw_len(&v, 3, w.p, w.len); }
-    meta_put(f, 3, *nm ? &v : NULL);
-    buf_free(&w); buf_free(&v);
-    free(f->name);
-    f->name = NULL;
-    if (*nm) { char *t = san(nm, false); if (strlen(t) > 64) { size_t q = 64; while (q && ((unsigned char)t[q] & 0xC0) == 0x80) q--; t[q] = 0; } f->name = t; }
-}
-typedef struct { const char *name; i64 color; } FolderEdit;
-static void fe_apply(void *a) {
-    const FolderEdit *e = a;
-    GuildFolder *f = &FD[fd_edit_k];
-    if (e->name) fd_set_name(f, e->name);
-    if (e->color == FOLDER_COLOR_DEFAULT) { meta_put(f, 4, NULL); f->color = 0; f->has_color = false; }
-    else if (e->color >= 0) {
-        Buf v = {0};
-        pbw_wrapped_u(&v, 4, (u64)e->color & 0xFFFFFFu);
-        meta_put(f, 4, &v);
-        buf_free(&v);
-        f->color = (u32)e->color & 0xFFFFFFu; f->has_color = true;
-    }
-}
-bool guild_folder_edit(u64 gid, const char *name, i64 color, char *err, size_t errn) {
-    char nm[FOLDER_NAME_MAX * 4 + 1];
-    if (err && errn) *err = 0;
-    if (name && !folder_name_clean(name, nm, sizeof nm, err, errn)) return false;
-    if (color < FOLDER_COLOR_DEFAULT || color > 0xFFFFFF) return false;
-    FolderEdit e = { name ? nm : NULL, color };
-    return fd_edit_run(gid, fe_apply, &e, err, errn);
-}
-static void fu_apply(void *a) {                  /* папка -> её серверы одиночными записями на том же месте, по порядку */
-    (void)a;
-    GuildFolder e = fd_take(fd_edit_k);
-    for (int q = 0; q < e.n; q++) fd_insert(fd_edit_k + q, fd_single(e.gids[q]));
-    fd_entry_free(&e);
-}
-bool guild_folder_ungroup(u64 gid, char *err, size_t errn) { return fd_edit_run(gid, fu_apply, NULL, err, errn); }
-/* «Убрать из папки»: сервер встаёт отдельным сразу после своей папки. Единственный сервер папки — папка
- * распускается (сервер остаётся на её месте). */
-bool guild_unfold(u64 gid, char *err, size_t errn) {
-    if (err && errn) *err = 0;
-    int k = fd_find(gid, NULL);
-    if (k < 0 || !fd_real(&FD[k]) || !guild_find(gid)) return false;
-    u64 anchor = 0;
-    for (int q = 0; q < FD[k].n && !anchor; q++) if (FD[k].gids[q] != gid && guild_find(FD[k].gids[q])) anchor = FD[k].gids[q];
-    if (!anchor) return guild_folder_ungroup(gid, err, errn);
-    return guild_move(gid, false, GM_AFTER, anchor, true, err, errn);
-}
-bool guild_in_folder(u64 gid) { int k = fd_find(gid, NULL); return k >= 0 && fd_real(&FD[k]); }
-/* Новая папка из двух серверов вне папок: на месте ref, в ней ref и src, с названием (можно пустое).
- * Одна запись поля 14, как у перестановки; отказ Discord - откат, причина на экране. */
-bool guild_folder_create(u64 src, u64 ref, const char *name, char *err, size_t errn) {
-    char nm[FOLDER_NAME_MAX * 4 + 1] = "";
-    if (err && errn) *err = 0;
-    if (name && !folder_name_clean(name, nm, sizeof nm, err, errn)) return false;
-    gm_new_name = nm;
-    bool ok = guild_move(src, false, GM_NEWFOLDER, ref, false, err, errn);
-    gm_new_name = NULL;
-    if (ok) gf_edit = true;                     /* отказ - «изменения папок серверов не сохранены» */
-    return ok;
-}
-/* «Не беспокоить» папки: все её серверы заглушены (из пришедших; хотя бы один есть). */
-bool guild_folder_muted(u64 gid) {
-    int k = fd_find(gid, NULL), got = 0;
-    if (k < 0) return false;
-    for (int q = 0; q < FD[k].n; q++) {
-        Guild *g = guild_find(FD[k].gids[q]);
-        if (!g) continue;
-        if (!g->muted) return false;
-        got++;
-    }
-    return got > 0;
-}
-/* Заглушить или включить все серверы папки, где gid (тем же PATCH .../settings, что меню сервера); только те,
- * у кого состояние другое. Вернуть число запросов. */
-int guild_folder_mute(u64 gid, bool mute) {
-    int k = fd_find(gid, NULL), n = 0;
-    if (k < 0) { Guild *g = guild_find(gid); if (!g || (bool)g->muted == mute) return 0; mute_guild(gid, mute); return 1; }
-    int cnt = FD[k].n;
-    u64 *ids = xmalloc((size_t)(cnt > 0 ? cnt : 1) * sizeof(u64));   /* копия: ответ может поменять FD */
-    memcpy(ids, FD[k].gids, (size_t)cnt * sizeof(u64));
-    for (int q = 0; q < cnt; q++) {
-        Guild *g = guild_find(ids[q]);
-        if (g && (bool)g->muted != mute) { mute_guild(ids[q], mute); n++; }
-    }
-    free(ids);
-    return n;
-}
-void guild_folder_name(u64 gid, char *out, size_t n) {   /* название целиком (для правки), без управляющих символов */
-    if (!n) return;
-    out[0] = 0;
-    int k = fd_find(gid, NULL);
-    if (k < 0) return;
-    const GuildFolder *f = &FD[k];
-    size_t i = 0, m = (size_t)f->nmeta;
-    while (i < m) {
-        u64 key, l;
-        if (!pb_varint(f->meta, m, &i, &key)) return;
-        if ((key >> 3) == 3 && (key & 7) == 2) {
-            const u8 *s = NULL;
-            size_t sl = 0;
-            if (!pb_varint(f->meta, m, &i, &l) || l > m - i) return;
-            if (pb_wrapped(f->meta + i, (size_t)l, NULL, &s, &sl) && sl && sl < 1024) {
-                char *t = xmalloc(sl + 1);
-                memcpy(t, s, sl); t[sl] = 0;
-                char *c = san(t, false);
-                size_t cl = strlen(c);
-                if (cl >= n) { cl = n - 1; while (cl && ((unsigned char)c[cl] & 0xC0) == 0x80) cl--; }
-                memcpy(out, c, cl); out[cl] = 0;
-                free(c); free(t);
-            }
-            return;
-        }
-        if (!pb_skip(f->meta, m, &i, (int)(key & 7))) return;
-    }
-}
-/* selftest: сохранить порядок и вернуть его после проверки (проверки не сбивают демо-полосу) */
-static struct { GuildFolder *fd; int n; u8 *ex; size_t nex; bool known, lossy, on; } FDT;
-void folders_test_push(void);
-void folders_test_push(void) {
-    FDT.fd = fd_dup(FD, nfd); FDT.n = nfd;
-    FDT.ex = fd_nextra ? xmalloc(fd_nextra) : NULL; FDT.nex = fd_nextra;
-    if (fd_nextra) memcpy(FDT.ex, fd_extra, fd_nextra);
-    FDT.known = fd_known; FDT.lossy = fd_lossy; FDT.on = true;
-}
-void folders_test_pop(void);
-void folders_test_pop(void) {
-    if (!FDT.on) return;
-    fdc_drop();
-    fd_free_arr(FDS, nfds); FDS = NULL; nfds = 0;
-    gf_fly = gf_again = gf_hold = gf_edit = false;
-    folders_free();
-    FD = FDT.fd; nfd = FDT.n; fd_extra = FDT.ex; fd_nextra = FDT.nex; fd_known = FDT.known; fd_lossy = FDT.lossy;
-    memset(&FDT, 0, sizeof FDT);
-}
-/* selftest: запись «уходит», но без сети — ответ Discord подаёт guild_order_test_reply */
-void guild_order_test_hold(bool on);
-void guild_order_test_hold(bool on) { gf_hold = on; }
-void guild_order_test_reply(long status, const char *body);
-void guild_order_test_reply(long status, const char *body) {
-    Resp r = { status, {0} };
-    if (body) buf_puts(&r.body, body);
-    on_gf_done(&r, NULL);
-    buf_free(&r.body);
-}
+void folders_test_proto(const char *b64) { folders_free(); folders_proto(b64, strlen(b64)); }
 
 /* ---------- №119 слова-тревоги ---------- */
 static char aw_raw[16 * 33 + 16];               /* как ввели (для настроек) */
@@ -5309,8 +4955,27 @@ static int ntf_mode = NOTIFY_PLAIN;
 void notify_set(int mode) { ntf_mode = mode < NOTIFY_OFF || mode > NOTIFY_TEXT ? NOTIFY_PLAIN : mode; }
 int notify_mode(void) { return ntf_mode; }
 __attribute__((weak)) void plat_notify(const char *title, const char *text) { (void)title; (void)text; }
+__attribute__((weak)) void plat_flash(bool until_focus) { (void)until_focus; }
 void (*g_ui_drop)(const char *path);           /* ui.c ставит при старте: перетащили файл в окно */
 void (*g_notify_hook)(const char *title, const char *text);   /* selftest: перехват уведомлений */
+/* Входящий звонок: рингтон (звонит, пока не примут/не отклонят; глушится только F6 — SN.off) и
+ * всплывашка у значка, если окна перед глазами нет (свёрнуто в трей / не в фокусе). Имя звонящего
+ * видно только в режиме NOTIFY_TEXT. */
+static void notify_ring(u64 caller) {
+    if (O.demo && !g_notify_hook) return;      /* демо/самотест — без звуков и всплывашек */
+    sound_play(SOUND_RING);                    /* сам уважает F6 (SN.off); короткий сигнал уведомлений не рвёт */
+    if (ntf_mode == NOTIFY_OFF || win_focused()) return;   /* окно на переднем плане: полоса «ЗВОНОК: ...» и так перед глазами */
+    void (*show)(const char *, const char *) = g_notify_hook ? g_notify_hook : plat_notify;
+    char body[220];
+    if (ntf_mode == NOTIFY_TEXT) {
+        char *an = san(user_name(caller), false);
+        utf8_trunc(an, 60);
+        snprintf(body, sizeof body, "%s. F2 - принять, F3 - отклонить", an);
+        free(an);
+    } else snprintf(body, sizeof body, "%s", ui_tr("F2 - принять, F3 - отклонить"));
+    show(ui_tr("Входящий звонок"), body);
+    plat_flash(true);                          /* мигать значком, пока звонок не разобран */
+}
 static void notify_msg(const cJSON *d, const Channel *c) {
     if (ntf_mode == NOTIFY_OFF || (O.demo && !g_notify_hook) || !c || c->muted) return;
     void (*show)(const char *, const char *) = g_notify_hook ? g_notify_hook : plat_notify;
@@ -5476,6 +5141,30 @@ bool gdm_rename(u64 cid, const char *name, char *err, size_t errn) {
     buf_free(&b);
     return true;
 }
+/* PATCH /users/@me: в ответе обновлённый пользователь. USER_UPDATE в шлюзе не разбираем, поэтому
+ * имя и хэш аватара обновляем сразу из ответа — карточка и лента видят новый аватар без перезапуска. */
+static void on_me_op(Resp *r, void *ctx) {
+    const char *what = ctx ? (const char *)ctx : ui_tr("запрос");
+    if (r->status >= 200 && r->status < 300) {
+        cJSON *j = json_parse(r->body.p ? r->body.p : "", r->body.len);
+        if (j) {
+            if (jid(j, "id") == S.me_id) {
+                user_put_obj(j);
+                free(S.me_name);
+                S.me_name = san(display_name(j), false);
+            }
+            json_done();
+        }
+        ui_notice(ui_tr("%s: готово"), what);
+        ui_dirty();
+        return;
+    }
+    char e[160];
+    if (r->status == 403) snprintf(e, sizeof e, ui_tr("%s: нет прав (403)"), what);
+    else if (r->status == 400) snprintf(e, sizeof e, ui_tr("%s: Discord не принял данные (400)"), what);
+    else http_err(e, sizeof e, what, r->status);
+    ui_notice("%s", e);
+}
 bool profile_me_set(const char *dn, const char *bio, char *err, size_t errn) {
     if (dn && (u8len(dn) < 1 || u8len(dn) > 32)) { snprintf(err, errn, ui_tr("отображаемое имя: от 1 до 32 символов")); return false; }
     if (dn) { char *t = san(dn, false); bool ok = !strcmp(t, dn); free(t); if (!ok) { snprintf(err, errn, ui_tr("в имени недопустимые символы")); return false; } }
@@ -5492,7 +5181,7 @@ bool profile_me_set(const char *dn, const char *bio, char *err, size_t errn) {
         buf_puts(&b, "{\"global_name\":");
         buf_json_str(&b, dn);
         buf_puts(&b, "}");
-        http_async("PATCH", "/users/@me", b.p, on_op, (void *)ui_tr("отображаемое имя"));   /* USER_UPDATE обновит */
+        http_async("PATCH", "/users/@me", b.p, on_me_op, (void *)ui_tr("отображаемое имя"));   /* ответ обновит кэш */
         buf_free(&b);
     }
     if (bio) {
@@ -5503,6 +5192,19 @@ bool profile_me_set(const char *dn, const char *bio, char *err, size_t errn) {
         http_async("PATCH", "/users/@me/profile", b.p, on_op, (void *)ui_tr("«о себе»"));
         buf_free(&b);
     }
+    return true;
+}
+/* Смена аватара: файл (PNG/JPEG/GIF <= 256 КБ) в data:image/...;base64. NULL/"" — убрать. */
+bool profile_avatar_set(const char *path, char *err, size_t errn) {
+    Buf b = {0};
+    buf_puts(&b, "{\"avatar\":");
+    if (path && *path) {
+        if (!image_json(path, &b, err, errn)) { buf_free(&b); return false; }
+    } else buf_puts(&b, "null");
+    buf_puts(&b, "}");
+    if (O.demo) { buf_free(&b); ui_notice(ui_tr("аватар обновлён (демо)")); ui_dirty(); return true; }
+    http_async("PATCH", "/users/@me", b.p, on_me_op, (void *)ui_tr("аватар"));
+    buf_free(&b);
     return true;
 }
 
@@ -5606,8 +5308,18 @@ bool cdn_expired(const char *url) {
     u64 ex = strtoull(p + 3, NULL, 16);
     return ex && (i64)ex < wall_ms() / 1000;
 }
+/* Только хосты Discord: запрос уходит к Discord, а не к серверу, выбранному отправителем (Б-2).
+ * images-ext-N.discordapp.net — прокси Discord для картинок со сторонних хостов (GIF с Tenor/Giphy). */
+static bool ext_host(const char *u) {
+    static const char X[] = "https://images-ext-";
+    if (strncmp(u, X, sizeof X - 1)) return false;
+    size_t i = sizeof X - 1;
+    int d = 0;
+    while (u[i] >= '0' && u[i] <= '9' && d < 2) { i++; d++; }   /* 1..5, цифры один-две */
+    return d > 0 && !strncmp(u + i, ".discordapp.net/", 16);
+}
 bool cdn_host_ok(const char *u) {
-    return !strncmp(u, "https://cdn.discordapp.com/", 27) || !strncmp(u, "https://media.discordapp.net/", 29);
+    return u && (!strncmp(u, "https://cdn.discordapp.com/", 27) || !strncmp(u, "https://media.discordapp.net/", 29) || ext_host(u));
 }
 static void cdn_reset(void) {
     for (int i = 0; i < CDN_MAX; i++) { free(CDN[i].orig); free(CDN[i].fresh); }
@@ -5726,7 +5438,7 @@ static const Sch S_VS[] = { {"user_id", NULL}, {"channel_id", NULL}, {"self_mute
     {"mute", NULL}, {"deaf", NULL}, {"member", S_MEMBER}, END };
 static const Sch S_GPROP[] = { {"name", NULL}, {"owner_id", NULL}, {"icon", NULL}, {"banner", NULL}, END };
 static const Sch S_GUILD[] = { {"id", NULL}, {"unavailable", NULL}, {"properties", S_GPROP}, {"name", NULL},
-    {"owner_id", NULL}, {"icon", NULL}, {"banner", NULL}, {"joined_at", NULL}, {"roles", S_ROLE}, {"channels", S_CHAN}, {"voice_states", S_VS}, {"threads", S_THR}, END };
+    {"owner_id", NULL}, {"icon", NULL}, {"banner", NULL}, {"roles", S_ROLE}, {"channels", S_CHAN}, {"voice_states", S_VS}, {"threads", S_THR}, END };
 static const Sch S_RSE[] = { {"id", NULL}, {"last_message_id", NULL}, {"mention_count", NULL}, {"read_state_type", NULL}, END };
 static const Sch S_RS[] = { {"entries", S_RSE}, {"id", NULL}, {"last_message_id", NULL}, {"mention_count", NULL},
     {"read_state_type", NULL}, END };   /* read_state: объект {entries} или сразу массив записей */
@@ -5734,7 +5446,11 @@ static const Sch S_CO[] = { {"channel_id", NULL}, {"muted", NULL}, {"message_not
 static const Sch S_UGSE[] = { {"guild_id", NULL}, {"muted", NULL}, {"message_notifications", NULL}, {"channel_overrides", S_CO}, END };
 static const Sch S_UGS[] = { {"entries", S_UGSE}, {"guild_id", NULL}, {"muted", NULL}, {"channel_overrides", S_CO}, END };
 static const Sch S_REL[] = { {"id", NULL}, {"type", NULL}, {"user_id", NULL}, {"user", S_USER}, END };
-static const Sch S_PRES[] = { {"user_id", NULL}, {"status", NULL}, {"user", S_USER}, END };
+static const Sch S_ACTTS[] = { {"start", NULL}, END };
+static const Sch S_ACT[] = { {"type", NULL}, {"name", NULL}, {"timestamps", S_ACTTS}, END };
+/* activities: игра друга из READY/READY_SUPPLEMENTAL — иначе кто уже играл на момент входа, не виден,
+ * пока статус не изменится (PRESENCE_UPDATE); остальное в активности (assets, details...) не нужно */
+static const Sch S_PRES[] = { {"user_id", NULL}, {"status", NULL}, {"user", S_USER}, {"activities", S_ACT}, END };
 static const Sch S_MPRES[] = { {"friends", S_PRES}, END };      /* guilds (присутствия серверов) — не нужны */
 static const Sch S_PROTO_HOOK[] = { END };   /* значение не копируется: папки разбираются сразу (folders_slim) */
 static const Sch S_USET[] = { {"guild_folders", NULL}, END };

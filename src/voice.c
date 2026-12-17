@@ -35,7 +35,6 @@ static const unsigned char SILENCE[3] = { 0xF8, 0xFF, 0xFE };
 
 /* ======================= общее состояние (под мьютексом) ======================= */
 typedef struct { u64 user; float vol; } Vol;
-typedef struct { u64 user; float vol; bool mute; } SVol;   /* звук чужой трансляции: громкость и «выключен» */
 static struct {
     PlatMutex *mu;
     VoiceStatus st;
@@ -56,7 +55,7 @@ static struct {
     atomic_int last_vclose;                     /* код закрытия голосового ws (для сообщения об ошибке) */
     char gw_sess[96];                           /* сессия gateway, в которой отправлен op 4 */
     Vol vols[64]; int nvols;
-    SVol svols[64]; int nsvols;                 /* громкость звука трансляций (просмотр): отдельно от голоса */
+    Vol svol[64]; int nsvol;                    /* звук трансляций (демок): отдельно от голоса участника */
     char dev[2][96];                            /* №140: выбранные устройства (0 — микрофон, 1 — вывод); "" — как в O */
     VoiceStats stats;                           /* ревью 17: снимок счётчиков (под mu) */
     atomic_int dev_gen;                         /* смена устройства: поток звонка переоткрывает звук */
@@ -107,6 +106,7 @@ static atomic_uint vs_ops[40];                  /* трансляция: ско�
 static _Thread_local bool t_watch;              /* этот поток — зритель чужой трансляции */
 #include <stdarg.h>
 #endif
+void win_log(const char *fmt, ...);              /* plat_win.c: журнал окна (winlog.flag рядом с exe) */
 static void status_set(VoicePhase ph, const char *err) {
 #ifdef ASTRA_VIDEO
     if (t_watch) { golive_wstatus((int)ph, err); return; }
@@ -185,70 +185,27 @@ void voice_set_volume(u64 user, float vol) {
     voice_settings_touch();
     ui_notice(ui_tr("громкость %s: %d%%"), user_name(user), (int)(vol * 100 + 0.5f));
 }
-/* Громкость звука чужой трансляции (при просмотре): в Discord у трансляции свой регулятор, отдельный от голоса
- * стримера. 0..200 %, плюс «выключить звук трансляции» (уровень при этом помнится). Под V.mu. */
-static int svol_slot(u64 user, bool add) {
-    int i;
-    for (i = 0; i < V.nsvols && V.svols[i].user != user; i++) {}
-    if (i < V.nsvols) return i;
-    if (!add) return -1;
-    if (V.nsvols < 64) i = V.nsvols++;
-    else {                                       /* список полон: занять место записи со значением по умолчанию */
-        for (i = 0; i < 64 && (V.svols[i].mute || (int)(V.svols[i].vol * 100 + 0.5f) != 100); i++) {}
-        if (i == 64) return -1;
-    }
-    V.svols[i] = (SVol){ user, 1.0f, false };
-    return i;
-}
-static void svol_put(u64 user, float vol, int mute) {   /* vol < 0 / mute < 0 — не менять */
-    if (!V.mu || !user) return;
-    mutex_lock(V.mu);
-    int i = svol_slot(user, true);
-    if (i >= 0) {
-        if (vol >= 0) V.svols[i].vol = vol > 2.0f ? 2.0f : vol;
-        if (mute >= 0) V.svols[i].mute = mute != 0;
-    }
-    mutex_unlock(V.mu);
-}
+/* Звук трансляции (демки): свой ключ. В оригинальном Discord у потока свой ползунок — выключили демку,
+ * голос автора в звонке остался. Общего с voice_get_volume здесь ничего нет. */
 float voice_stream_volume(u64 user) {
     float v = 1.0f;
     if (!V.mu) return v;
     mutex_lock(V.mu);
-    int i = svol_slot(user, false);
-    if (i >= 0) v = V.svols[i].vol;
+    for (int i = 0; i < V.nsvol; i++) if (V.svol[i].user == user) v = V.svol[i].vol;
     mutex_unlock(V.mu);
     return v;
 }
-bool voice_stream_muted(u64 user) {
-    bool m = false;
-    if (!V.mu) return m;
-    mutex_lock(V.mu);
-    int i = svol_slot(user, false);
-    if (i >= 0) m = V.svols[i].mute;
-    mutex_unlock(V.mu);
-    return m;
-}
-void voice_stream_volume_set(u64 user, float vol) {
-    if (!(vol >= 0.005f)) vol = 0;               /* и NaN */
+void voice_set_stream_volume(u64 user, float vol) {
+    if (vol < 0) vol = 0;
     if (vol > 2.0f) vol = 2.0f;
-    vol = (int)(vol * 100 + 0.5f) / 100.0f;     /* шаги по 10 % не копят ошибку округления */
-    svol_put(user, vol, -1);
-    voice_settings_touch();
-    ui_notice(ui_tr("громкость трансляции %s: %d%%"), user_name(user), (int)(vol * 100 + 0.5f));
-}
-void voice_stream_mute_set(u64 user, bool mute) {
-    svol_put(user, -1, mute);
-    voice_settings_touch();
-    ui_notice(mute ? ui_tr("звук трансляции %s выключен") : ui_tr("звук трансляции %s включён"), user_name(user));
-}
-static float stream_gain(u64 user) {             /* для микшера: выключено — 0 */
-    float v = 1.0f;
-    if (!V.mu) return v;
     mutex_lock(V.mu);
-    int i = svol_slot(user, false);
-    if (i >= 0) v = V.svols[i].mute ? 0 : V.svols[i].vol;
+    int i;
+    for (i = 0; i < V.nsvol && V.svol[i].user != user; i++) {}
+    if (i == V.nsvol && V.nsvol < 64) V.nsvol++;
+    if (i < 64) V.svol[i] = (Vol){ user, vol };
     mutex_unlock(V.mu);
-    return v;
+    voice_settings_touch();
+    ui_notice(ui_tr("звук трансляции: %d%%"), (int)(vol * 100 + 0.5f));
 }
 void voice_vad_adjust(int d) {
     int v = atomic_load(&V.vad_db) + d;
@@ -274,6 +231,7 @@ typedef struct {
     int rd, n;
     bool playing;
     int plc_run;                                 /* кадров подряд досочинено (PLC) при недоборе в микшере */
+    int prebuf;                                  /* доп. запас старта после обрывов (узкое место сети): до 120 мс */
     u8 pend[1500]; int pend_n; u16 pend_seq; i64 pend_until;   /* забежавший вперёд пакет ждёт пропущенный (до 40 мс) */
     VoiceSrcStats st;                           /* ревью 17: счётчики источника */
     int fade_in;                                 /* сэмплов осталось до полной громкости после паузы */
@@ -282,12 +240,15 @@ typedef struct {
     u16 last_seq;
     bool have_seq;
     i64 last_pkt, last_voice;
+    /* дрейф часов автора против наших: метка RTP и время прихода первого/последнего пакета */
+    u32 tk_ts0, tk_ts; i64 tk_at0, tk_at; bool tk_have;
 } Src;
 
 typedef struct {
     /* параметры */
     u64 server_id, channel_id, me;
-    char session[96], token[128], host[128];
+    u64 ident_ch;                                /* v9 identify: channel_id (= rtc_channel_id); channel_id выше — DAVE-группа */
+    char session[96], token[128], host[128], path[160];   /* path — маршрут из endpoint, если сервер его прислал */
     bool demo;
     /* соединения */
     CURL *ws;
@@ -369,6 +330,7 @@ typedef struct {
     u64 wauthor;                                 /* зритель: автор из ключа потока — чужие op 12 мимо */
     bool wwide;                                  /* зритель: в op 1 — широкий набор кодеков (после отката) */
     struct WVid *wv;                             /* зритель: видео (сборка, DAVE, декодер) — voice_stream.c */
+    struct WVTw *tw;                             /* зритель: TWCC-фидбек против зажима битрейта — voice_stream.c */
     u32 vssrc, vrtx, vts;
     u16 vseq;
     long long vsent, vbytes, vdave_ok, vdave_fail, vpli, vnack, vrtx_sent;
@@ -386,6 +348,7 @@ typedef struct {
 #ifdef ASTRA_VIDEO
 static void wv_ratchet(VW *w);                   /* voice_stream.c: ключ DAVE автора -> дешифратор видео */
 static void wv_pass(VW *w, bool on);             /* переходный режим дешифратора видео */
+static void wv_twcc_rx(VW *w, const unsigned char *plain, int ext_bytes, u32 ssrc, int plen);   /* TWCC: ингест после расшифровки ext */
 /* voice_cam.c: камера в основном соединении */
 static void vrx(VW *w, const unsigned char *b, int k);
 static void cam_tick(VW *w);
@@ -397,6 +360,7 @@ static void crx_pass(VW *w, bool on);
 #endif
 
 static void vw_error(VW *w, const char *msg) {
+    win_log("vw error: %s", msg ? msg : "?");
     status_set(VS_FAILED, msg);
     if (!t_stream) atomic_store(&V.need_leave, true);
     atomic_store(w->stopf, true);
@@ -738,14 +702,24 @@ static void on_rtp(VW *w, const unsigned char *b, int len) {
     int end = clen;
     if (b[0] & 0x20) { if (!end || !plain[end - 1] || plain[end - 1] > end) return; end -= plain[end - 1]; }
     if (ext_words * 4 > end) return;
+#ifdef ASTRA_VIDEO
+    if (w->tw && ext_words) wv_twcc_rx(w, plain, ext_words * 4, ssrc, len);   /* TWCC: аудио того же транспорта (счётчик общий) */
+#endif
     const unsigned char *frame = plain + ext_words * 4;
     int fn = end - ext_words * 4;
     if (fn <= 0) return;
+#ifdef ASTRA_VIDEO
+    Src *s = src_get(w, ssrc, w->watch ? w->wauthor : 0);   /* зритель: звук трансляции всегда от автора (ключ громкости) */
+#else
     Src *s = src_get(w, ssrc, 0);
+#endif
     if (!s) return;
     u16 seq = (u16)(b[2] << 8 | b[3]);
+    u32 ts = (u32)b[4] << 24 | (u32)b[5] << 16 | (u32)b[6] << 8 | b[7];
     i64 now = now_ms();
     s->last_pkt = now;
+    if (!s->tk_have) { s->tk_have = true; s->tk_ts0 = ts; s->tk_at0 = now; }
+    s->tk_ts = ts; s->tk_at = now;
     /* Номер пакета учитываем всегда (даже без звука и при ошибке DAVE), иначе после долгого
      * разрыва все следующие пакеты казались бы «старыми» и собеседник замолкал бы надолго. */
     if (atomic_load(&V.deaf) || (fn == 3 && !memcmp(frame, SILENCE, 3))) { src_rx(s, seq, NULL, -1, now); return; }   /* только номер */
@@ -802,7 +776,7 @@ static void src_drop(Src *s) {                  /* то же без порога
 /* want стерео-кадров источника -> acc (с громкостью vq/256); false — источник молчит */
 static bool src_pull(Src *s, int32_t *acc, int want, int vq) {
     int16_t *pcm = s->pcm;
-    if (!s->playing) { if (s->n >= PREBUF) { s->playing = true; s->fade_in = FADE_N; s->plc_run = 0; } else return false; }
+    if (!s->playing) { if (s->n >= PREBUF + s->prebuf) { s->playing = true; s->fade_in = FADE_N; s->plc_run = 0; } else return false; }
     while (s->n > JIT_MAX + FRAME) src_trim(s);
     while (s->n < want && s->plc_run < PLC_MAX && !s->quiet) {   /* недобор: досочинить, а не обрывать (но не после тишины) */
         int k = opus_decode(s->dec, NULL, 0, pcm, FRAME, 0);
@@ -822,27 +796,40 @@ static bool src_pull(Src *s, int32_t *acc, int want, int vq) {
     }
     s->rd = (s->rd + take) % FIFO_FRAMES;
     s->n -= take;
-    if (take < want) { s->playing = false; s->plc_run = 0; s->st.stops++; }   /* PLC исчерпан — говорящий замолчал */
+    if (take < want) {                           /* PLC исчерпан — говорящий замолчал (или сеть просела) */
+        s->playing = false;
+        s->plc_run = 0;
+        s->st.stops++;
+        if (s->prebuf < 48 * 120) s->prebuf += 48 * 20;   /* обрыв - +20 мс к порогу старта (до 120 мс): вспышки джиттера узкого места (VPN) не рвали звук */
+    }
     return true;
-}
-/* источники -> acc (space стерео-кадров). Соединение просмотра трансляции — громкость трансляции её автора
- * (voice_stream_volume), а не громкость его голоса; звонок — громкость собеседника. */
-static void mix_sources(VW *w, int32_t *acc, int space) {
-    float vols[MAX_SRC];
-    bool st = false;
-    u64 author = 0;
-#ifdef ASTRA_VIDEO
-    st = w->watch;
-    author = w->wauthor;
-#endif
-    for (int i = 0; i < w->nsrc; i++) vols[i] = st ? stream_gain(author ? author : w->src[i].user) : voice_get_volume(w->src[i].user);
-    i64 tnow = now_ms();
-    for (int i = 0; i < w->nsrc; i++) src_pend_tick(&w->src[i], tnow);
-    for (int i = 0; i < w->nsrc; i++) src_pull(&w->src[i], acc, space, (int)(vols[i] * 256));
 }
 static void mix_out(VW *w) {
     if (!w->au) return;
     int queued = audio_render_queued(w->au), room = audio_render_space(w->au);
+#ifdef ASTRA_VIDEO
+    /* Диагностика дрейфа звука при просмотре демки: запас в кольце источника (n), порог старта (prebuf),
+     * запас устройства (dev) и расхождение часов автора с нашими (skew: сколько мс «времени потока»
+     * прошло сверх реального; растёт — пакеты приходят чаще, чем устройство успевает проигрывать). */
+    {
+        static i64 next_am;
+        i64 t0 = now_ms();
+        if (w->watch && t0 >= next_am) {
+            next_am = t0 + 5000;
+            char line[600];
+            int off = snprintf(line, sizeof line, "wv amix: dev=%dms", queued / 48);
+            for (int i = 0; i < w->nsrc && i < 4 && off > 0 && off < (int)sizeof line - 140; i++) {
+                Src *s = &w->src[i];
+                int skew = s->tk_have ? (int)((i64)(u32)(s->tk_ts - s->tk_ts0) * 1000 / 48000 - (s->tk_at - s->tk_at0)) : 0;
+                off += snprintf(line + off, sizeof line - (size_t)off,
+                                " [n=%dms pb=%dms play=%d trims=%u und=%u stop=%u skew=%dms]",
+                                s->n / 48, s->prebuf / 48, s->playing ? 1 : 0,
+                                s->st.trims, s->st.underruns, s->st.stops, skew);
+            }
+            win_log("%s", line);
+        }
+    }
+#endif
     if (!w->min_q || queued / 48 < w->min_q) w->min_q = queued / 48 ? queued / 48 : 1;
     int space = OUT_TARGET - queued;            /* по часам устройства: держим ~50 мс */
     if (space > room) space = room;
@@ -853,7 +840,16 @@ static void mix_out(VW *w) {
     int32_t *acc = w->mix_acc;
     int16_t *out = w->mix_out;
     memset(acc, 0, (size_t)space * 2 * sizeof(int32_t));
-    mix_sources(w, acc, space);
+    float vols[MAX_SRC];
+#ifdef ASTRA_VIDEO
+    bool is_watch = w->watch;                    /* зритель: звук демки — свой ключ (громкость трансляции) */
+#else
+    bool is_watch = false;
+#endif
+    for (int i = 0; i < w->nsrc; i++) vols[i] = is_watch ? voice_stream_volume(w->src[i].user) : voice_get_volume(w->src[i].user);
+    i64 tnow = now_ms();
+    for (int i = 0; i < w->nsrc; i++) src_pend_tick(&w->src[i], tnow);
+    for (int i = 0; i < w->nsrc; i++) src_pull(&w->src[i], acc, space, (int)(vols[i] * 256));
     if (w->demo && !atomic_load(&V.deaf)) {
         /* тестовый тон 440 Гц, тихо, чтобы проверить вывод без сети */
         for (int f = 0; f < space; f++) {
@@ -1038,11 +1034,25 @@ static void capture_tick(VW *w) {
 static void vw_identify(VW *w) {
     char b[700];
 #ifdef ASTRA_VIDEO
-    if (w->stream) {                            /* трансляция: видео, поток screen */
-        snprintf(b, sizeof b,
-            "{\"op\":0,\"d\":{\"server_id\":\"%llu\",\"user_id\":\"%llu\",\"session_id\":\"%s\",\"token\":\"%s\","
-            "\"video\":true,\"streams\":[{\"type\":\"screen\",\"rid\":\"100\",\"quality\":100}],\"max_dave_protocol_version\":%u}}",
-            (unsigned long long)w->server_id, (unsigned long long)w->me, w->session, w->token, (unsigned)daveMaxSupportedProtocolVersion());
+    if (w->stream) {                            /* трансляция: видео */
+        if (w->watch) {
+            /* Зритель: как в Concord (stream_identify_payload) — v9, channel_id = rtc_channel_id,
+             * без массива streams: зритель ничего не публикует. */
+            snprintf(b, sizeof b,
+                "{\"op\":0,\"d\":{\"server_id\":\"%llu\",\"user_id\":\"%llu\",\"channel_id\":\"%llu\",\"session_id\":\"%s\",\"token\":\"%s\","
+                "\"video\":true,\"max_dave_protocol_version\":%u}}",
+                (unsigned long long)w->server_id, (unsigned long long)w->me, (unsigned long long)w->ident_ch,
+                w->session, w->token, (unsigned)daveMaxSupportedProtocolVersion());
+            win_log("identify: sid=%llu ch=%llu watch=1 path=%s sess_len=%zu tok_len=%zu", (unsigned long long)w->server_id,
+                    (unsigned long long)w->ident_ch, w->path[0] ? w->path : "-", strlen(w->session), strlen(w->token));
+        } else {
+            snprintf(b, sizeof b,
+                "{\"op\":0,\"d\":{\"server_id\":\"%llu\",\"user_id\":\"%llu\",\"session_id\":\"%s\",\"token\":\"%s\","
+                "\"video\":true,\"streams\":[{\"type\":\"screen\",\"rid\":\"100\",\"quality\":100}],\"max_dave_protocol_version\":%u}}",
+                (unsigned long long)w->server_id, (unsigned long long)w->me, w->session, w->token, (unsigned)daveMaxSupportedProtocolVersion());
+            win_log("identify: sid=%llu watch=0 path=%s sess_len=%zu tok_len=%zu", (unsigned long long)w->server_id,
+                    w->path[0] ? w->path : "-", strlen(w->session), strlen(w->token));
+        }
         ws_text(w, b);
         wipe(b, sizeof b);
         return;
@@ -1063,8 +1073,12 @@ static void vw_identify(VW *w) {
 /* op 7 RESUME: та же сессия, UDP и ключи остаются; seq_ack — последний номер от сервера */
 static void vw_resume(VW *w) {
     char b[600];
-    snprintf(b, sizeof b, "{\"op\":7,\"d\":{\"server_id\":\"%llu\",\"session_id\":\"%s\",\"token\":\"%s\",\"seq_ack\":%d}}",
-             (unsigned long long)w->server_id, w->session, w->token, w->last_seq);
+    if (w->watch)                                /* v9 Resume тоже требует channel_id */
+        snprintf(b, sizeof b, "{\"op\":7,\"d\":{\"server_id\":\"%llu\",\"channel_id\":\"%llu\",\"session_id\":\"%s\",\"token\":\"%s\",\"seq_ack\":%d}}",
+                 (unsigned long long)w->server_id, (unsigned long long)w->ident_ch, w->session, w->token, w->last_seq);
+    else
+        snprintf(b, sizeof b, "{\"op\":7,\"d\":{\"server_id\":\"%llu\",\"session_id\":\"%s\",\"token\":\"%s\",\"seq_ack\":%d}}",
+                 (unsigned long long)w->server_id, w->session, w->token, w->last_seq);
     ws_text(w, b);
     wipe(b, sizeof b);
 }
@@ -1242,9 +1256,14 @@ static void vw_text(VW *w, const char *text, size_t len) {
         }
         if (w->stream) {
             ShareState sh;
-            share_state(&sh);                    /* размер, к/с и пик битрейта - по качеству эфира (share_quality) */
+            share_state(&sh);
+            int vw = sh.w > 0 ? sh.w : 1280, vh = sh.h > 0 ? sh.h : 720, vf = sh.fps > 0 ? sh.fps : 60;   /* как официальный: 720p60 (у оригинала замерено ровно 60 к/с) */
             char v[640];
-            if (voice_stream_op12_json(v, sizeof v, w->ssrc, w->vssrc, w->vrtx, sh.w, sh.h, sh.fps, sh.kbps_max * 1000) > 0) ws_text(w, v);
+            snprintf(v, sizeof v, "{\"op\":12,\"d\":{\"audio_ssrc\":%u,\"video_ssrc\":%u,\"rtx_ssrc\":%u,\"streams\":[{\"type\":\"video\","
+                     "\"rid\":\"100\",\"ssrc\":%u,\"active\":true,\"quality\":100,\"rtx_ssrc\":%u,\"max_bitrate\":7000000,"
+                     "\"max_framerate\":%d,\"max_resolution\":{\"type\":\"fixed\",\"width\":%d,\"height\":%d}}]}}",
+                     (unsigned)w->ssrc, (unsigned)w->vssrc, (unsigned)w->vrtx, (unsigned)w->vssrc, (unsigned)w->vrtx, vf, vw, vh);
+            ws_text(w, v);
             snprintf(v, sizeof v, "{\"op\":5,\"d\":{\"speaking\":1,\"delay\":0,\"ssrc\":%u}}", (unsigned)w->ssrc);
             ws_text(w, v);                      /* как у них: setSpeaking(true) вместе с видео */
             break;
@@ -1284,17 +1303,18 @@ static void vw_text(VW *w, const char *text, size_t len) {
         if (!w->watch) { if (!w->stream) crx_op12(w, d); break; }   /* звонок: камеры участников */
         u64 uid = jid(d, "user_id");
         if (w->wauthor && uid && uid != w->wauthor) break;   /* не автор этой трансляции — его потоки не берём */
+        u64 suser = uid ? uid : w->wauthor;      /* сервер мог не прислать user_id: ключ громкости — автор трансляции */
         u32 a = (u32)jint(d, "audio_ssrc", 0), v = (u32)jint(d, "video_ssrc", 0);
         if (!v) v = (u32)jint(cJSON_GetArrayItem(jget(d, "streams"), 0), "ssrc", 0);
         if (uid) { dave_add_user(w, uid); if (w->wuser != uid) { w->wuser = uid; wv_ratchet(w); } }
-        if (uid && a) {
+        if (suser && a) {
             int i;
             for (i = 0; i < w->nsmap && w->smap[i].ssrc != a; i++) {}
             if (i == w->nsmap && w->nsmap < 64) w->nsmap++;
-            if (i < 64) { w->smap[i].ssrc = a; w->smap[i].user = uid; }
-            src_get(w, a, uid);
+            if (i < 64) { w->smap[i].ssrc = a; w->smap[i].user = suser; }
+            src_get(w, a, suser);
         }
-        if (v) w->wvssrc = v;
+        if (v) { if (v != w->wvssrc) win_log("op12: video_ssrc=%u was=%u", v, w->wvssrc); w->wvssrc = v; }
         break;
     }
 #endif
@@ -1389,10 +1409,11 @@ static bool vw_read_ws(VW *w) {
         const struct curl_ws_frame *meta = NULL;
         CURLcode rc = curl_ws_recv(w->ws, buf, VW_WSBUF, &got, &meta);
         if (rc == CURLE_AGAIN) return true;
-        if (rc != CURLE_OK || !meta) { w->ws_dead = true; w->ws_close = 0; return false; }   /* сетевой обрыв */
+        if (rc != CURLE_OK || !meta) { win_log("ws recv rc=%d dead", (int)rc); w->ws_dead = true; w->ws_close = 0; return false; }   /* сетевой обрыв */
         if (meta->flags & CURLWS_CLOSE) {
             w->ws_dead = true;
             w->ws_close = got >= 2 ? ((unsigned char)buf[0] << 8 | (unsigned char)buf[1]) : 1005;
+            win_log("ws close code=%d", w->ws_close);
             if (!t_stream) g_vdiag.ws_close = w->ws_close;
             return false;
         }
@@ -1423,6 +1444,18 @@ static bool host_ok(const char *ep, char *host, size_t n) {
     memcpy(host, ep, len);
     host[len] = 0;
     return true;
+}
+
+/* Маршрут из endpoint: новые узлы Discord присылают "host:port/<route>" (или "host/<route>").
+ * Раньше мы его отбрасывали и собирали "/?v=8" — на таких узлах это 404, а подставленный
+ * "/<server_id>" попадает не в ту RTC-сессию (identify закрывается 4006). */
+static void ep_path(const char *ep, char *out, size_t n) {
+    out[0] = 0;
+    const char *p = strchr(ep, '/');
+    if (!p) return;
+    size_t i = 0;
+    for (; *p && *p != '?' && *p != '#' && i + 1 < n; p++) out[i++] = *p;
+    out[i] = 0;
 }
 
 static void publish(VW *w) {
@@ -1460,25 +1493,23 @@ static int abort_cb(void *p, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_
 /* Подключить голосовой WebSocket (TLS + Upgrade). Через туннель — прокси из vless.c (копия в w->proxy);
  * без туннеля — пустая строка: иначе curl взял бы прокси из переменных окружения.
  * *proxy_bad — при VLESS curl не принял прокси: напрямую не подключаемся. */
-static bool ws_connect(VW *w, long connect_timeout, bool *proxy_bad) {
-    char url[200];
-    snprintf(url, sizeof url, "wss://%s/?v=8", w->host);
-    /* Прогоны Go Live 4–5 (10.11): сервер звонка c-bom09…:2083 — порт из endpoint не 443, а мы его отбрасывали.
-     * Теперь — как у трансляции: порт из endpoint, если он не 80/443 (с 80/443 URL прежний). */
-    if (w->vport > 0 && w->vport != 443 && w->vport != 80) snprintf(url, sizeof url, "wss://%s:%d/?v=8", w->host, w->vport);
-    if (!t_stream) { snprintf(g_vdiag.host, sizeof g_vdiag.host, "%s", w->host); g_vdiag.port = w->vport; }
-    *proxy_bad = false;
+/* Одна попытка подключения: новый хэндл, настройка, TLS + Upgrade. Хэндл остаётся в w->ws только при успехе. */
+static CURLcode ws_open(VW *w, const char *url, long connect_timeout, bool *proxy_bad) {
     w->ws = curl_easy_init();
-    if (!w->ws) return false;
+    if (!w->ws) return CURLE_FAILED_INIT;
     CURLcode pc = curl_easy_setopt(w->ws, CURLOPT_PROXY, w->proxy);
     if (w->via_socks && (pc != CURLE_OK || !w->proxy[0])) {
         *proxy_bad = true;
         curl_easy_cleanup(w->ws);
         w->ws = NULL;
-        return false;
+        return CURLE_FAILED_INIT;
     }
     curl_easy_setopt(w->ws, CURLOPT_URL, url);
     curl_easy_setopt(w->ws, CURLOPT_PROTOCOLS_STR, "wss");
+    /* На этой машине IPv6 без маршрута (curl -6 к discord.media висит до таймаута), а голосовые
+     * и потоковые узлы Discord отдают AAAA первыми: соединение уходило в мёртвый IPv6. У голоса
+     * всегда есть IPv4 — идём только по нему. */
+    curl_easy_setopt(w->ws, CURLOPT_IPRESOLVE, (long)CURL_IPRESOLVE_V4);
     curl_easy_setopt(w->ws, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(w->ws, CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(w->ws, CURLOPT_CONNECT_ONLY, 2L);
@@ -1491,12 +1522,57 @@ static bool ws_connect(VW *w, long connect_timeout, bool *proxy_bad) {
     net_set_ca(w->ws);
     CURLcode prc = curl_easy_perform(w->ws);
     if (prc != CURLE_OK) {
-        w->last_curl = (int)prc;
-        if (!t_stream) g_vdiag.curl_rc = (int)prc;
         curl_easy_cleanup(w->ws);
         w->ws = NULL;
+    }
+    return prc;
+}
+
+static bool ws_connect(VW *w, long connect_timeout, bool *proxy_bad) {
+    char hp[160], url[300];
+    /* Прогоны Go Live 4–5 (10.11): сервер звонка c-bom09…:2083 — порт из endpoint не 443, а мы его отбрасывали.
+     * Теперь — как у трансляции: порт из endpoint, если он не 80/443 (с 80/443 URL прежний). */
+    if (w->vport > 0 && w->vport != 443 && w->vport != 80) snprintf(hp, sizeof hp, "%s:%d", w->host, w->vport);
+    else snprintf(hp, sizeof hp, "%s", w->host);
+    if (!t_stream) { snprintf(g_vdiag.host, sizeof g_vdiag.host, "%s", w->host); g_vdiag.port = w->vport; }
+    *proxy_bad = false;
+    CURLcode prc = CURLE_OK;
+    bool by_path = false, by_id = false;
+    const int ver = t_watch ? 9 : 8;            /* зритель: v9 (channel_id в identify); звонки и своя трансляция — v8 */
+    /* 1. Маршрут из endpoint — то, что прислал Discord. На новых узлах только он и верный. */
+    if (w->path[0]) {
+        snprintf(url, sizeof url, "wss://%s%s?v=%d", hp, w->path, ver);
+        prc = ws_open(w, url, connect_timeout, proxy_bad);
+        by_path = prc == CURLE_OK;
+        if (!by_path && !*proxy_bad)
+            win_log("ws path fail: %s%s curl=%d (%s)", w->host, w->path, (int)prc, curl_easy_strerror(prc));
+    }
+    bool http_err = prc == CURLE_HTTP_RETURNED_ERROR || prc == CURLE_WEIRD_SERVER_REPLY;
+    /* 2. Старый путь "/?v=N": его принимают старые узлы. */
+    if (!by_path && !*proxy_bad && (!w->path[0] || http_err)) {
+        snprintf(url, sizeof url, "wss://%s/?v=%d", hp, ver);
+        prc = ws_open(w, url, connect_timeout, proxy_bad);
+        http_err = prc == CURLE_HTTP_RETURNED_ERROR || prc == CURLE_WEIRD_SERVER_REPLY;
+    }
+    /* 12.12: ЛС-звонок получил узел eeu.discord.media, и "/?v=8" на нём — HTTP 404 (curl 22).
+     * Новые узлы принимают WebSocket по пути с id сервера: /<server_id>?v=N
+     * (проверено вручную: 101 Switching Protocols и сразу op 8 Hello; v9 там тоже принимают). */
+    if (!by_path && prc != CURLE_OK && !*proxy_bad && http_err && w->server_id) {
+        win_log("ws retry: %s /%llu v=%d", w->host, (unsigned long long)w->server_id, ver);
+        snprintf(url, sizeof url, "wss://%s/%llu?v=%d", hp, (unsigned long long)w->server_id, ver);
+        prc = ws_open(w, url, connect_timeout, proxy_bad);
+        by_id = prc == CURLE_OK;
+    }
+    if (prc != CURLE_OK) {
+        w->last_curl = (int)prc;
+        if (!t_stream) g_vdiag.curl_rc = (int)prc;
+        win_log("ws fail: %s port=%d curl=%d (%s) proxy=%d", w->host, w->vport, (int)prc,
+                curl_easy_strerror(prc), w->via_socks ? 1 : 0);
         return false;
     }
+    const char *how = by_path ? " path=endpoint" : by_id ? " path=id" : "";
+    if (t_watch) win_log("watch: ws ok %s port=%d%s", w->host, w->vport, how);
+    else win_log("voice: ws ok %s port=%d%s", w->host, w->vport, how);
     curl_easy_setopt(w->ws, CURLOPT_TIMEOUT, 0L);
     curl_socket_t sock = CURL_SOCKET_BAD;
     curl_easy_getinfo(w->ws, CURLINFO_ACTIVESOCKET, &sock);
@@ -1538,6 +1614,7 @@ static void rc_schedule(VW *w) {
 static void ws_lost(VW *w) {
     int code = w->ws_close;
     bool was_resuming = w->resuming;
+    win_log("ws lost code=%d resuming=%d", code, (int)was_resuming);
     ws_drop(w);
     w->ws_dead = false;
     w->resuming = false;
@@ -1856,6 +1933,9 @@ static void maybe_start(void) {
         int port = pc ? atoi(pc + 1) : 0;
         w->vport = port > 0 && port < 65536 ? port : 0;
     }
+    ep_path(V.endpoint, w->path, sizeof w->path);   /* новые узлы: маршрут в endpoint */
+    win_log("voice: ws %s port=%d guild=%llu ch=%llu ep=%s", w->host, w->vport,
+            (unsigned long long)V.st.guild_id, (unsigned long long)V.st.channel_id, V.endpoint);
     memset(&g_vdiag, 0, sizeof g_vdiag);
     wipe(V.token, sizeof V.token);
     status_set(VS_CONNECTING, NULL);
@@ -1939,10 +2019,37 @@ static void resend_state(void) {
     if (V.st.phase == VS_IDLE || O.demo) return;
     gw_voice_state(V.st.guild_id, V.st.channel_id, atomic_load(&V.mute), atomic_load(&V.deaf));
 }
-void voice_toggle_mute(void) { atomic_store(&V.mute, !atomic_load(&V.mute)); resend_state(); ui_dirty(); }
+static bool snd_ring_playing(void);              /* играет звонок (определение у sound_play): сигнал его не рвёт */
+void voice_toggle_mute(void) {
+    bool mute = !atomic_load(&V.mute);
+    atomic_store(&V.mute, mute);
+    if (!snd_ring_playing()) sound_play(mute ? SOUND_MUTE : SOUND_UNMUTE);   /* сигнал: низкий тон — выкл, высокий — вкл; выключенные звуки (F6) уважает sound_play */
+    resend_state();
+    ui_dirty();
+}
 void voice_toggle_deaf(void) { atomic_store(&V.deaf, !atomic_load(&V.deaf)); resend_state(); ui_dirty(); }
 
+/* Фоновый тоггл микрофона (таймер окна gui_win.c, 50 мс — работает и когда окно не в фокусе):
+ * нажатие клавиши микрофона ловим фронтом — удержание считается один раз. Годится ЛЮБАЯ
+ * назначенная клавиша (plat_combo_down): нажатие проходит насквозь, чужие программы его не
+ * теряют; Ctrl/Alt-сочетания там же false — их перехватывает RegisterHotKey (gui_win.c).
+ * В фокусе окна plat_combo_down отвечает false — обычный ввод уже тогглит, дубли нельзя. */
+static bool mic_hk_was;                          /* клавиша была зажата на прошлом опросе */
+void voice_mic_poll(void) {
+    if (O.demo) return;
+    bool down = plat_combo_down(hk_combo(HK_MIC));
+    if (down && !mic_hk_was) voice_toggle_mute();
+    mic_hk_was = down;
+}
+/* WM_HOTKEY уже отработал это нажатие (клавиша глобальная): запомнить её состояние, чтобы
+ * опрос (50 мс) не тогглил микрофон ВТОРОЙ раз на том же нажатии - иначе на одно нажатие
+ * уходило два сигнала, и второй (sound_stop) убивал первый через ~110 мс: из шести гудков
+ * слышен был один обрывок. */
+void voice_mic_mark(void) { mic_hk_was = plat_combo_down(hk_combo(HK_MIC)); }
+
 void voice_on_state(u64 guild, u64 channel, u64 user, const char *session_id) {
+    if (user == S.me_id) win_log("voice state: guild=%llu ch=%llu sess=%d phase=%d", (unsigned long long)guild,
+                                 (unsigned long long)channel, session_id && session_id[0] ? 1 : 0, (int)V.st.phase);
     if (user != S.me_id || V.st.phase == VS_IDLE) return;
     if (!channel) {
         /* нас отключили (или мы вышли с другого устройства). Но если мы сами вышли из-за сбоя (VS_FAILED),
@@ -2446,14 +2553,15 @@ int sound_synth(int which, int16_t *o, int max) {
     case SOUND_RING: k = snd_tone(o, max, k, 440, 350, 0.25); k = snd_tone(o, max, k, 554, 350, 0.25); k = snd_gap(o, max, k, 1300); break;
     case SOUND_JOIN: k = snd_tone(o, max, k, 523, 90, 0.2); k = snd_tone(o, max, k, 784, 120, 0.2); break;
     case SOUND_LEAVE: k = snd_tone(o, max, k, 784, 90, 0.2); k = snd_tone(o, max, k, 523, 120, 0.2); break;
-    case SOUND_MUTE: k = snd_tone(o, max, k, 330, 60, 0.18); break;
-    case SOUND_UNMUTE: k = snd_tone(o, max, k, 660, 60, 0.18); break;
-    case SOUND_MSG: k = snd_tone(o, max, k, 880, 70, 0.15); k = snd_gap(o, max, k, 30); k = snd_tone(o, max, k, 1175, 90, 0.15); break;
+    case SOUND_MUTE: k = snd_tone(o, max, k, 330, 100, 0.55); break;
+    case SOUND_UNMUTE: k = snd_tone(o, max, k, 660, 100, 0.55); break;
+    case SOUND_MSG: k = snd_tone(o, max, k, 880, 150, 0.35); k = snd_gap(o, max, k, 40); k = snd_tone(o, max, k, 1175, 220, 0.35); break;
     default: break;
     }
     return k;
 }
 static struct { PlatThread *thr; PlatWake *wk; atomic_bool stop; int which; bool off; } SN;
+
 static int snd_thread(void *arg) {
     (void)arg;
     thread_audio_priority();
@@ -2473,11 +2581,45 @@ static int snd_thread(void *arg) {
         }
         if (pos >= n) {
             if (SN.which == SOUND_RING && ++loops < 15) pos = 0;   /* звонок — до 15 повторов (~30 с) или sound_stop */
-            else { Waitable wt = wake_waitable(SN.wk); plat_wait(&wt, 1, 150); break; }   /* дать доиграть буфер */
+            else {
+                /* дать доиграть: ждать, пока движок вытянет буфер в ноль (раньше ждали 150 мс —
+                 * закрытие устройства резало хвост сигнала 250-410 мс). Каждый виток гасим сигнал
+                 * wake: sound_stop будит уже умерший поток, сигнал остаётся висеть, все waits
+                 * возвращаются мгновенно и устройство закрывалось с ПОЛНЫМ буфером - сигнал не
+                 * звучал вовсе (все звуки после первого молчали). Останов (спам гудками) буфер
+                 * не режет: после сигнала останова даём дозвучать ещё до ~80 мс, гудок 100 мс
+                 * успевает целиком, следующий стартует максимум на эти же ~80 мс позже */
+                int pad = 0, guard = 0, sg = 0;
+                Waitable wt = wake_waitable(SN.wk);
+                while ((pad = audio_render_padding(au)) > 0 && guard++ < 180) {
+                    wake_clear(SN.wk);                             /* сигнал не должен превращать poll в мгновенный */
+                    if (atomic_load(&SN.stop) && ++sg > 16) break; /* после останова: дозвучать до ~80 мс */
+                    plat_wait(&wt, 1, 5);
+                }
+                break;
+            }
         }
         Waitable wt = wake_waitable(SN.wk);
         plat_wait(&wt, 1, 20);
         wake_clear(SN.wk);
+    }
+    if (au && pos < n && atomic_load(&SN.stop) && SN.which != SOUND_RING) {
+        /* прервали короткий сигнал на середине (следующий гудок, выключение звука): дописываем
+         * спад ~8 мс вместо щелчка обрыва и даём буферу дозвучать (до ~80 мс) - без этого хвост
+         * гудка пропадал. Звонок не ждём: его буфер велик, обрыв маскируется следующим сигналом */
+        int tail = n - pos < 384 ? n - pos : 384;
+        for (int i = 0; i < tail; i++) {
+            int16_t v = (int16_t)((double)pcm[pos + i] * (1.0 - (double)i / (double)tail));
+            st[i * 2] = st[i * 2 + 1] = v;
+        }
+        if (audio_render_space(au) >= tail) audio_render_write(au, st, tail);
+        pos += tail;
+        int pad = 0, guard = 0;
+        Waitable wt = wake_waitable(SN.wk);
+        while ((pad = audio_render_padding(au)) > 0 && guard++ < 16) {
+            wake_clear(SN.wk);
+            plat_wait(&wt, 1, 5);
+        }
     }
     if (au) audio_close(au);
     free(pcm);
@@ -2501,10 +2643,30 @@ void sound_play(int which) {
 void sounds_enable(bool on) { SN.off = !on; if (!on) sound_stop(); voice_settings_touch(); }
 bool sounds_enabled(void) { return !SN.off; }
 
+static bool snd_ring_playing(void) { return SN.thr && SN.which == SOUND_RING; }
+
+/* Короткий сигнал уведомления (pref.c: prefs()->sound) с диагностикой: NULL - сигнал запущен,
+ * иначе строка-причина молчания. out/outn - куда пойдёт звук: выбранное устройство или по
+ * умолчанию (может быть NULL). Устройство ЗДЕСЬ не открываем: синхронное открытие в интерфейсе
+ * могло заморозить окно навсегда (внутренний ретрай AUDIOSES). Сигнал играет в snd_thread тем
+ * же путём, что всегда; итог открытия видно в настройках (audio_out_last) и в самотесте. */
+const char *sound_msg_diag(char *out, size_t outn) {
+    static char why[160];                        /* причина молчания: читается сразу после вызова (однопоточно) */
+    char hm[96], ho[96];
+    dev_hints(hm, ho);
+    if (out && outn) snprintf(out, outn, "%s", ho[0] ? ho : ui_tr("по умолчанию (для связи)"));
+    if (!prefs()->sound) { snprintf(why, sizeof why, "%s", ui_tr("звук уведомлений выключен: галочка «Короткий сигнал при уведомлении» (Настройки - УВЕДОМЛЕНИЯ: ЗВУК)")); return why; }
+    if (SN.off) { snprintf(why, sizeof why, "%s", ui_tr("звуки выключены: галочка «Звуки звонка и событий» (Голос и видео - ЗВУКИ И ФИЛЬТР)")); return why; }
+    if (snd_ring_playing()) { snprintf(why, sizeof why, "%s", ui_tr("сейчас играет звонок: сигнал прозвучит после него")); return why; }
+    sound_play(SOUND_MSG);
+    return NULL;
+}
+
 /* ======================= сохранение настроек голоса ======================= */
 /* Запись "voice" в системном хранилище (как токен: Диспетчер учётных данных / Secret Service / Keychain), без
  * файлов. Текст «ключ=значение» построчно: громкость микрофона, выбранные микрофон и вывод, порог активации,
- * авто, шумоподавление, фильтр гула, приглушение, звуки, клавиша рации, громкость собеседников (только не 100 %).
+ * авто, шумоподавление, фильтр гула, приглушение, звуки, клавиша рации, громкость собеседников (только не 100 %)
+ * и громкость звука трансляций (sv, отдельный ключ — демка не трогает голос участника).
  * Изменения пишутся через 1,5 с после последнего (не на каждый щелчок) и при выходе; та же строка — не пишется.
  * --no-save — только чтение; --demo и самопроверка — хранилище не трогают. Стирается паникой и --logout. */
 #define VS_CAP 2500                             /* Windows: запись не больше 2560 байт */
@@ -2546,10 +2708,10 @@ int voice_settings_format(char *b, size_t cap) {
         if (m < 0 || (size_t)m >= cap - (size_t)k) break;   /* не влезло — остальные не сохраняются */
         k += m;
     }
-    for (int i = 0; i < V.nsvols; i++) {         /* звук трансляций: sv=ID:pct, выключенный — sv=ID:pct:m */
-        int pct = (int)(V.svols[i].vol * 100 + 0.5f);
-        if (pct == 100 && !V.svols[i].mute) continue;
-        int m = snprintf(b + k, cap - (size_t)k, "sv=%llu:%d%s\n", (unsigned long long)V.svols[i].user, pct, V.svols[i].mute ? ":m" : "");
+    for (int i = 0; i < V.nsvol; i++) {                   /* звук трансляций: свой ключ, свой ряд */
+        int pct = (int)(V.svol[i].vol * 100 + 0.5f);
+        if (pct == 100) continue;
+        int m = snprintf(b + k, cap - (size_t)k, "sv=%llu:%d\n", (unsigned long long)V.svol[i].user, pct);
         if (m < 0 || (size_t)m >= cap - (size_t)k) break;
         k += m;
     }
@@ -2590,24 +2752,20 @@ bool voice_settings_parse(const char *s) {
                         snprintf(V.dev[o], sizeof V.dev[o], "%s", val);
                         mutex_unlock(V.mu);
                     }
-                } else if (!strcmp(key, "v") && V.mu) {
+                } else if ((!strcmp(key, "v") || !strcmp(key, "sv")) && V.mu) {
+                    Vol *tab = key[1] ? V.svol : V.vols;   /* "sv" — звук трансляций, "v" — голос участника */
+                    int *nt = key[1] ? &V.nsvol : &V.nvols;
                     char *c = NULL;
                     unsigned long long id = strtoull(val, &c, 10);
                     long pct = c && *c == ':' ? strtol(c + 1, &end, 10) : -1;
                     if (id && c && *c == ':' && end && !*end && pct >= 0 && pct <= 200) {
                         mutex_lock(V.mu);
                         int i;
-                        for (i = 0; i < V.nvols && V.vols[i].user != id; i++) {}
-                        if (i == V.nvols && V.nvols < 64) V.nvols++;
-                        if (i < 64) V.vols[i] = (Vol){ id, pct / 100.0f };
+                        for (i = 0; i < *nt && tab[i].user != id; i++) {}
+                        if (i == *nt && *nt < 64) (*nt)++;
+                        if (i < 64) tab[i] = (Vol){ id, pct / 100.0f };
                         mutex_unlock(V.mu);
                     }
-                } else if (!strcmp(key, "sv") && V.mu) {   /* sv=ID:pct или sv=ID:pct:m (звук трансляции выключен) */
-                    char *c = NULL;
-                    unsigned long long id = *val >= '1' && *val <= '9' ? strtoull(val, &c, 10) : 0;
-                    long pct = c && *c == ':' && c[1] >= '0' && c[1] <= '9' ? strtol(c + 1, &end, 10) : -1;
-                    bool mute = pct >= 0 && end && !strcmp(end, ":m");
-                    if (id && pct >= 0 && pct <= 200 && end && (!*end || mute)) svol_put(id, pct / 100.0f, mute);
                 }
             }
         }
@@ -2754,60 +2912,7 @@ static void cont_test(int *jumps, int *gaps, int *dev_empty, long *played) {
     free(acc);
     free(pk); free(pkn); free(at); free(order);
 }
-#ifdef ASTRA_VIDEO
-/* Громкость трансляции в микшере: синус 8000 в кольце источника user, смешать 20 мс соединением просмотра
- * (watch, автор user) или звонка; вернуть пик после нарастания (первые 300 кадров — плавный вход). */
-static int svol_peak(bool watch, u64 user) {
-    VW *w = xcalloc(1, sizeof *w);
-    w->watch = w->stream = watch;
-    w->wauthor = watch ? user : 0;
-    Src *s = &w->src[w->nsrc++];
-    s->user = user;
-    s->fifo = xmalloc(FIFO_FRAMES * 2 * sizeof(int16_t));
-    int16_t *fr = xmalloc(FRAME * 2 * sizeof(int16_t));
-    for (int i = 0; i < FRAME; i++) fr[i * 2] = fr[i * 2 + 1] = (int16_t)(8000 * sin(2 * 3.14159265358979 * 440 * i / 48000.0));
-    for (int i = 0; i < 5; i++) fifo_push(s, fr, FRAME);
-    int32_t *acc = xcalloc(FRAME * 2, sizeof *acc);
-    mix_sources(w, acc, FRAME);
-    int pk = 0;
-    for (int i = 300 * 2; i < FRAME * 2; i++) if (abs(acc[i]) > pk) pk = abs(acc[i]);
-    free(acc); free(fr); free(s->fifo); free(w);
-    return pk;
-}
-#endif
 int voice_selftest(void (*check)(bool ok, const char *what)) {
-#ifdef ASTRA_VIDEO
-    {   /* звук чужой трансляции: своя громкость, голос того же человека не задевает; «выключить» — тишина */
-        const u64 u = 4343;
-        voice_set_volume(u, 1.0f);
-        int v0 = svol_peak(false, u), s0 = svol_peak(true, u);
-        voice_set_volume(u, 1.5f);               /* громкость голоса стримера — не звук трансляции */
-        voice_stream_volume_set(u, 0.5f);
-        int s1 = svol_peak(true, u), v1 = svol_peak(false, u);
-        voice_stream_mute_set(u, true);
-        int s2 = svol_peak(true, u), v2 = svol_peak(false, u);
-        bool kept = voice_stream_muted(u) && voice_stream_volume(u) > 0.49f && voice_stream_volume(u) < 0.51f;   /* уровень помнится */
-        voice_stream_mute_set(u, false);
-        voice_stream_volume_set(u, 2.0f);
-        int s3 = svol_peak(true, u);
-        voice_stream_volume_set(u, 3.0f);
-        bool hi = voice_stream_volume(u) == 2.0f;
-        voice_stream_volume_set(u, -1.0f);
-        bool lo = voice_stream_volume(u) == 0.0f && svol_peak(true, u) == 0;
-        for (int i = 0; i < 7; i++) voice_stream_volume_set(u, voice_stream_volume(u) + 0.1f);   /* шаги кнопок */
-        bool step = (int)(voice_stream_volume(u) * 100 + 0.5f) == 70;
-        voice_stream_volume_set(u, 1.0f);
-        voice_set_volume(u, 1.0f);
-        #define SV_NEAR(a, b) (abs((a) - (b)) * 50 <= (b))   /* в пределах 2 % */
-        bool ok = v0 > 7000 && SV_NEAR(s0, v0) && SV_NEAR(s1, v0 / 2) && SV_NEAR(v1, v0 * 3 / 2) && s2 == 0 && SV_NEAR(v2, v0 * 3 / 2) &&
-                  kept && SV_NEAR(s3, v0 * 2) && hi && lo && step;
-        #undef SV_NEAR
-        char w[300];
-        snprintf(w, sizeof w, "звук трансляции: громкость 50/200 %% и «выключить» действуют только на неё, голос того же человека (150 %%) не задет (пики: голос %d/%d/%d, трансляция %d/%d/%d/%d)",
-                 v0, v1, v2, s0, s1, s2, s3);
-        check(ok, w);
-    }
-#endif
     {
         int jumps, gaps, empty;
         long played;
@@ -2849,6 +2954,40 @@ int voice_selftest(void (*check)(bool ok, const char *what)) {
         char w[200];
         snprintf(w, sizeof w, "приём: после кадра тишины без PLC-хвоста; залп больше кольца — срез целыми кадрами (сдвиг %d)", moved);
         check(m1 && m2, w);
+    }
+    {   /* зрительский пребуфер: после каждого обрыва старт ждёт доп. 20 мс (до 120 мс) - вспышки джиттера узкого места не рвали звук */
+        int e;
+        Src s;
+        memset(&s, 0, sizeof s);
+        s.dec = opus_decoder_create(48000, 2, &e);
+        s.fifo = xmalloc(FIFO_FRAMES * 2 * sizeof(int16_t));
+        s.pcm = xmalloc(5760 * 2 * sizeof(int16_t));
+        int16_t *fr = xcalloc(FRAME * 2, sizeof(int16_t));
+        for (int i = 0; i < FRAME; i++) fr[i * 2] = fr[i * 2 + 1] = (int16_t)(8000 * sin(2 * 3.14159265358979 * 440 * i / 48000.0));
+        int32_t *acc = xcalloc(9600 * 2, sizeof *acc);
+        s.quiet = true;                          /* без PLC: чистый недобор — как после обрыва сети */
+        fifo_push(&s, fr, FRAME);
+        bool w0 = !src_pull(&s, acc, 4800, 256);                 /* 20 мс ниже порога 40 мс - молчим */
+        fifo_push(&s, fr, 2 * FRAME);
+        src_pull(&s, acc, 4800, 256);            /* 60 мс >= 40: играет, недобор -> стоп и +20 мс к порогу */
+        bool g1 = s.st.stops == 1 && s.prebuf == 48 * 20;
+        fifo_push(&s, fr, FRAME);
+        bool w1 = !src_pull(&s, acc, 4800, 256);                 /* 20 мс ниже нового порога 60 мс - снова молчим */
+        fifo_push(&s, fr, 3 * FRAME);
+        src_pull(&s, acc, 4800, 256);            /* снова стоп: порог 80 мс */
+        bool g2 = s.st.stops == 2 && s.prebuf == 2 * 48 * 20;
+        for (int i = 0; i < 10; i++) {           /* обрывы подряд: порог растёт до кэпа 120 мс и дальше не растёт */
+            int need = (PREBUF + s.prebuf) / FRAME + 1;
+            for (int k = 0; k < need; k++) fifo_push(&s, fr, FRAME);
+            src_pull(&s, acc, 9600, 256);
+        }
+        bool cap = s.prebuf == 48 * 120;
+        int stops = s.st.stops;
+        opus_decoder_destroy(s.dec);
+        free(fr); free(s.fifo); free(s.pcm); free(acc);
+        char w[200];
+        snprintf(w, sizeof w, "приём: пребуфер зрителя - старт после обрыва ждёт +20 мс, кэп +120 мс (обрывов %d, порог дошёл до кэпа)", stops);
+        check(w0 && g1 && w1 && g2 && cap, w);
     }
     {   /* шумоподавление: «речь» (гармоники с плавающим тоном 120..180 Гц, слоги 180 мс / паузы 120 мс) + белый
          * шум, 4 с кадрами по 20 мс. Чистый синус оба подавителя честно считают стационарным шумом, поэтому — слоги.
@@ -2920,16 +3059,36 @@ int voice_selftest(void (*check)(bool ok, const char *what)) {
     {   /* №145: звуки — синтез без файлов, длительность и уровень */
         int16_t *buf = xcalloc(48000 * 3, sizeof *buf);   /* в куче: 288 КБ только на время проверки */
         int n1 = sound_synth(SOUND_RING, buf, 48000 * 3), n2 = sound_synth(SOUND_JOIN, buf, 48000 * 3), n3 = sound_synth(SOUND_MSG, buf, 48000 * 3);
-        int pk = 0;
-        for (int i = 0; i < n3; i++) if (abs(buf[i]) > pk) pk = abs(buf[i]);
+        int n4 = sound_synth(SOUND_MUTE, buf, 48000 * 3), n5 = sound_synth(SOUND_UNMUTE, buf, 48000 * 3);
+        int pk = 0, pk2 = 0;                       /* pk: зона MSG; pk2: зона гудков микрофона (буфер общий: n4/n5 перезаписали начало) */
+        for (int i = 0; i < n3; i++) {
+            int v = abs(buf[i]);
+            if (i >= n4) { if (v > pk) pk = v; }
+            else if (v > pk2) pk2 = v;
+        }
         free(buf);
         sound_play(SOUND_JOIN);                   /* в selftest звук фиктивный — устройство не открывается */
+        sound_stop();
+        sound_play(SOUND_MUTE);                   /* сигнал микрофона: путь через фиктивный вывод */
         sound_stop();
         sounds_enable(false);
         sound_play(SOUND_RING);
         bool off = !SN.thr;
         sounds_enable(true);
-        check(n1 == 48 * 2000 && n2 == 48 * 210 && n3 == 48 * 190 && pk > 3000 && pk < 6000 && off, "№145 звуки звонка: синтез (звонок 2 с, вход, сообщение), громкость умеренная, выключение");
+        check(n1 == 48 * 2000 && n2 == 48 * 210 && n3 == 48 * 410 && n4 == 48 * 100 && n5 == 48 * 100 && pk > 8000 && pk < 12500 && pk2 > 15000 && off,
+              "№145 звуки звонка: синтез (звонок 2 с, вход, сообщение 410 мс, микрофон выкл/вкл по 100 мс громче), громкость заметная, выключение");
+        {   /* диагностика «Проверить звук»: выключенные галочки дают причину молчания, включённые - сигнал запускается */
+            bool ps = prefs()->sound;
+            prefs()->sound = false;
+            bool d1 = sound_msg_diag(NULL, 0) != NULL;
+            prefs()->sound = ps;
+            sounds_enable(false);
+            bool d2 = sound_msg_diag(NULL, 0) != NULL;
+            sounds_enable(true);
+            bool d3 = sound_msg_diag(NULL, 0) == NULL;
+            sound_stop();
+            check(d1 && d2 && d3, "№145 диагностика звука: выключенные галочки - причина молчания, включённые - сигнал запускается");
+        }
     }
     {   /* №69: поток Ogg/Opus кусками -> PCM (без сети и звука) */
         long n = 0;

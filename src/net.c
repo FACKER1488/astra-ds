@@ -207,6 +207,72 @@ void net_curl_common(CURL *e) {
     net_set_ca(e);
 }
 
+/* ---------- синхронное скачивание вложения в файл («Сохранить в файл») ----------
+ * Только для явного действия пользователя: блокирует цикл, вложения Discord — небольшие.
+ * Хосты — те же два CDN, что у превью и плеера; только https; больше 200 МБ не качаем. */
+#define DL_SAVE_MAX ((curl_off_t)200 << 20)
+static size_t dl_to_file(char *ptr, size_t sz, size_t nm, void *up) {
+    return up ? fwrite(ptr, 1, sz * nm, (FILE *)up) : 0;
+}
+static FILE *dl_fopen(const char *path) {        /* utf8-путь: Windows — через широкие имена */
+#ifdef _WIN32
+    wchar_t w[520];
+    int k = MultiByteToWideChar(CP_UTF8, 0, path, -1, w, (int)(sizeof w / sizeof *w));
+    if (k <= 0 || k >= (int)(sizeof w / sizeof *w)) return NULL;
+    return _wfopen(w, L"wb");
+#else
+    return fopen(path, "wb");
+#endif
+}
+static void dl_unlink(const char *path) {        /* недокачанное — вон */
+#ifdef _WIN32
+    wchar_t w[520];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, (int)(sizeof w / sizeof *w)) > 0) DeleteFileW(w);
+#else
+    remove(path);
+#endif
+}
+bool net_download_file(const char *url, const char *dst, char *err, size_t errn) {
+    if (!err || !errn) return false;
+    err[0] = 0;
+    if (!url || (strncmp(url, "https://cdn.discordapp.com/", 27) && strncmp(url, "https://media.discordapp.net/", 29))) {
+        snprintf(err, errn, "%s", ui_tr("сохраняется только вложение Discord"));
+        return false;
+    }
+    const char *px = vless_state() == VL_OFF ? "" : vless_proxy_url();
+    if (!px) { snprintf(err, errn, "%s", ui_tr("маршрут недоступен: туннель не отвечает")); return false; }
+    FILE *f = dl_fopen(dst);
+    if (!f) { snprintf(err, errn, "%s", ui_tr("не удалось открыть файл (путь или права)")); return false; }
+    CURL *e = curl_easy_init();
+    if (!e) { fclose(f); dl_unlink(dst); snprintf(err, errn, "%s", ui_tr("не удалось начать загрузку")); return false; }
+    net_curl_common(e);
+    curl_easy_setopt(e, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(e, CURLOPT_PROXY, px);
+    curl_easy_setopt(e, CURLOPT_NOPROXY, "");
+    if (px[0]) curl_easy_setopt(e, CURLOPT_SOCKS5_AUTH, (long)CURLAUTH_BASIC);
+    curl_easy_setopt(e, CURLOPT_URL, url);
+    curl_easy_setopt(e, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(e, CURLOPT_MAXFILESIZE_LARGE, DL_SAVE_MAX);
+    curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(e, CURLOPT_LOW_SPEED_LIMIT, 1L);      /* застыло на месте — оборвать */
+    curl_easy_setopt(e, CURLOPT_LOW_SPEED_TIME, 45L);
+    curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, dl_to_file);
+    curl_easy_setopt(e, CURLOPT_WRITEDATA, f);
+    CURLcode rc = curl_easy_perform(e);
+    long status = 0;
+    if (rc == CURLE_OK) curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(e);
+    fclose(f);
+    if (rc != CURLE_OK) {
+        dl_unlink(dst);
+        snprintf(err, errn, "%s", rc == CURLE_FILESIZE_EXCEEDED ? ui_tr("файл больше 200 МБ - не сохраняю")
+                                                                : ui_tr("не загрузилось: нет связи"));
+        return false;
+    }
+    if (status != 200) { dl_unlink(dst); snprintf(err, errn, ui_tr("не загрузилось: HTTP %ld"), status); return false; }
+    return true;
+}
+
 /* Корни доверия: Linux — встроенный набор из 18 центров (roots.h) вместо ~150 системных:
  * меньше тех, кто может подделать сертификат, и ~0,8 МБ памяти экономии на хранилище.
  * Windows — системное хранилище Schannel. */
@@ -709,7 +775,11 @@ static void start_req(Req *r, CURLM *multi) {
         curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE, 0L);
     }
     r->e = e;
-    curl_multi_add_handle(multi, e);
+    if (curl_multi_add_handle(multi, e) != CURLM_OK) {   /* не добавился: иначе запрос застрял бы навсегда */
+        curl_easy_cleanup(e);
+        r->e = NULL;
+        return;
+    }
 }
 
 static void free_req(Req *r) {
@@ -1521,7 +1591,8 @@ void gw_subscribe_ranges(u64 guild, u64 channel, const int *chunk, int n) {
     r[o++] = ']';
     r[o] = 0;
     snprintf(b, sizeof b,
-        "{\"op\":14,\"d\":{\"guild_id\":\"%llu\",\"typing\":true,\"threads\":false,\"activities\":false,"
+        /* activities: true — решение владельца: присылать активности участников (игра и сколько играет) */
+        "{\"op\":14,\"d\":{\"guild_id\":\"%llu\",\"typing\":true,\"threads\":false,\"activities\":true,"
         "\"members\":[],\"channels\":{\"%llu\":%s},\"thread_member_lists\":[]}}",
         (unsigned long long)guild, (unsigned long long)channel, r);
     gw_send(b);

@@ -218,8 +218,8 @@ static inline void shc_encoded(ShMb *m, bool key) {   /* кадр закодир
 }
 
 /* ---------- темп кадров и захвата ---------- */
-#define SHC_HI_MS 33.333                         /* заметное движение: 30 к/с */
-#define SHC_LO_MS 50.0                           /* малое движение (набор текста, мигание курсора): 20 к/с */
+#define SHC_HI_MS 16.667                         /* заметное движение: 60 к/с (у Discord Go Live замерено ровно 60) */
+#define SHC_LO_MS 33.333                         /* малое движение (набор текста, мигание курсора): 30 к/с */
 #define SHC_STILL_MS 100.0                       /* картинка стоит > 1 с: такт 10 Гц (повтор кадра зрителям) */
 typedef struct {
     double last_change, hi_until, last_full;
