@@ -1134,7 +1134,7 @@ int main(int argc, char **argv) {
     if (O.demo) { demo_load(); ui_on_ready(); }
     if (O.demo && getenv("MC_TEST_RELOGIN")) g_auth_failed = true;   /* проверка повторного входа без сети */
     img_photo_apply();                          /* картинки (аватарки, превью, фото): настройка «Вид» */
-    if (!O.demo && !shot) update_init();        /* чистка временных файлов прошлых обновлений; автообновление отключено полностью */
+    if (!O.demo && !shot) update_init();        /* чистка временных файлов прошлых обновлений; автопроверка — после старта шлюза */
     if (demo_update && !update_demo(demo_update)) term_console_puts(ui_tr("--demo-update: только с --demo, значения available|downloading|ready|failed\n"));   /* уборка после прошлого обновления; проверка раз в сутки */
     if (!win_login && vless_step && !O.cli) {      /* стартовый экран: только VLESS (токен уже есть) */
         ui_vless_begin(verr, true);
@@ -1150,6 +1150,7 @@ int main(int argc, char **argv) {
         if (!secret_token()) g_quit = true;
     }
     if (!g_quit) gw_start();
+    if (!g_quit && !shot) update_check(false);   /* автопроверка: раз в сутки, если включена; установка — по кнопке */
     ui_dirty();
     if (shot) { exit_rc = shot_run(shot, shot_keys); g_quit = true; }
 

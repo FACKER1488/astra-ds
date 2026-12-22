@@ -168,8 +168,8 @@ enum { B_VP_VDN = B_CHATIMG + 1, B_VP_VUP, B_VP_VMUTE };   /* громкость
 _Static_assert(B_VP_VMUTE <= 255, "B_ ids must fit u8 (Hit.sub)");
 enum { B_ACC_ADD = B_VP_VMUTE + 1, B_ACC_SW, B_ACC_DEL };   /* несколько аккаунтов: добавить / переключить / удалить (arg — номер в списке) */
 _Static_assert(B_ACC_DEL <= 255, "B_ ids must fit u8 (Hit.sub)");
-enum { B_OPENC = B_ACC_DEL + 1 };                 /* интерфейс terminal opencode: вкл/выкл */
-_Static_assert(B_OPENC <= 255, "B_ ids must fit u8 (Hit.sub)");
+enum { B_OPENC = B_ACC_DEL + 1, B_AUTOUPD };      /* интерфейс terminal opencode: вкл/выкл; автообновление: вкл/выкл */
+_Static_assert(B_AUTOUPD <= 255, "B_ ids must fit u8 (Hit.sub)");
 enum { MI_REPLY = 1, MI_EDIT, MI_DELETE, MI_REACT, MI_COPY,
        MI_FX, MI_VADDN, MI_VADUP, MI_HELP, MI_QUIT,             /* меню сообщения и меню настроек */
        MI_FR_MSG, MI_FR_DEL, MI_FR_UNBLOCK,                      /* меню «...» друга */
@@ -1648,6 +1648,7 @@ static void g_cap(int x, int y, char ch, u32 col, u32 under) {
 /* Плашка в одну строку со скруглёнными концами '(' ')'. */
 static void g_pill(int x, int y, int w, u32 bg) {
     if (w < 3) { g_rect(x, y, w, 1, bg); return; }
+    if (prefs()->opencode) { g_rect(x, y, w, 1, bg); return; }   /* terminal opencode: плоские блоки без скруглений */
     u32 ul = bg_at(x, y), ur = bg_at(x + w - 1, y);
     g_rect(x + 1, y, w - 2, 1, bg);
     g_cap(x, y, '(', bg, ul);
@@ -1655,6 +1656,7 @@ static void g_pill(int x, int y, int w, u32 bg) {
 }
 /* Углы строки r круга w x h (h >= 2): '/' '\' цветом круга на фоне under. */
 static void g_round_corners(int x, int y, int w, int h, int r, u32 under) {
+    if (prefs()->opencode) return;               /* terminal opencode: только прямые углы */
     if (h < 2 || (r != 0 && r != h - 1)) return;
     for (int side = 0; side < 2; side++) {
         int cx = side ? x + w - 1 : x;
@@ -1747,7 +1749,7 @@ static void g_uline(int x, int y, int w) {
         /* одиночный пробел между словами — часть подписи, его не трогаем */
         bool l = i > 0 && GC(i - 1, y).cp != ' ' && GC(i - 1, y).cp != '_', r = i + 1 < U.gw && GC(i + 1, y).cp != ' ';
         if (l && r) continue;
-        g_ch(i, y, '_', C_LINE, 0);
+        g_ch(i, y, prefs()->opencode ? '-' : '_', C_LINE, 0);
     }
 }
 /* Рамка ASCII в строку: '+' + '-'... + '+' (верх или низ коробки). */
@@ -1764,12 +1766,14 @@ static int g_button(int x, int y, const char *t, int maxw, int style, int id) {
     int w = vw(t) + 4;
     if (w > maxw) w = maxw;
     if (w < 5) return 0;
-    if (prefs()->opencode) {                     /* terminal opencode: квадратные скобки вместо скруглений */
+    if (prefs()->opencode) {                     /* terminal opencode: квадратные скобки, акцент — тёмный текст */
         u32 bg = bgs[style & 3];
+        u32 ofg = style == 1 ? 0x0b0b0du : fg;
+        u32 obr = style == 1 ? 0x0b0b0du : style == 3 ? 0x060607u : C_MUTED;
         g_rect(x, y, w, 1, bg);
-        g_ch(x, y, '[', style == 3 ? 0x060607u : C_MUTED, AT_B);
-        g_ch(x + w - 1, y, ']', style == 3 ? 0x060607u : C_MUTED, AT_B);
-        g_text(x + 2, y, t, w - 4, fg, AT_B);
+        g_ch(x, y, '[', obr, AT_B);
+        g_ch(x + w - 1, y, ']', obr, AT_B);
+        g_text(x + 2, y, t, w - 4, ofg, AT_B);
     } else {
         g_pill(x, y, w, bgs[style & 3]);
         g_text(x + 2, y, t, w - 4, fg, AT_B);
@@ -1812,8 +1816,15 @@ static void g_card(int ax, int ay, int aw, int ah, int ytop, const char *const *
     ovl_cut(left, top, bwid, bh);
     u32 ut = bg_at(left, top), ub = bg_at(left, top + bh - 1);
     g_rect(left, top, bwid, bh, C_FEED);
-    g_round_corners(left, top, bwid, bh, 0, ut);
-    g_round_corners(left, top + bh - 1, bwid, bh, bh - 1, ub);
+    if (prefs()->opencode) {                     /* terminal opencode: рамка +---+ как в терминале */
+        for (int i = 1; i < bwid - 1; i++) { g_ch(left + i, top, '-', C_LINE, 0); g_ch(left + i, top + bh - 1, '-', C_LINE, 0); }
+        for (int j = 1; j < bh - 1; j++) { g_ch(left, top + j, '|', C_LINE, 0); g_ch(left + bwid - 1, top + j, '|', C_LINE, 0); }
+        g_ch(left, top, '+', C_LINE, AT_B); g_ch(left + bwid - 1, top, '+', C_LINE, AT_B);
+        g_ch(left, top + bh - 1, '+', C_LINE, AT_B); g_ch(left + bwid - 1, top + bh - 1, '+', C_LINE, AT_B);
+    } else {
+        g_round_corners(left, top, bwid, bh, 0, ut);
+        g_round_corners(left, top + bh - 1, bwid, bh, bh - 1, ub);
+    }
     hit_add(left, top, bwid, bh, A_BLOCK, 0, 0, 0);
     int y = top + 1;
     for (int i = 0; i < n; i++, y++) g_text(left + 3, y, ln[i], iwid, i == 0 ? tfg : C_TEXT, i == 0 ? AT_B : 0);
@@ -4797,7 +4808,7 @@ static const char *wv_uname(u64 uid) {
 static int draw_status(int x0, int x1, int y) {
     /* Строка состояния — последняя: заливаем её целиком фоном слева, иначе правый край
      * оставался клеткой bg=0 и в кадре вспыхивал темой #313338. */
-    u32 sbg = bg_at(x0, y);
+    u32 sbg = prefs()->opencode ? C_PANEL : bg_at(x0, y);
     g_rect(x0, y, x1 - x0, 1, sbg ? sbg : C_FEED);
     int x = x0, left = x1 - x0 - (x1 >= U.gw ? 1 : 0);
     bool ram = show_ram && left >= 40;           /* №13: место под память — справа, подсказки короче */
@@ -5512,12 +5523,14 @@ static void draw_settings(int W, int H) {
         g_button(x + u + 1, y + 1, "+ (Ctrl+=)", w - u - 1, 0, B_ZOOM_UP);
         break;
     }
-    case SS_UPD: {                               /* автообновление (update.c): только по явной кнопке */
+    case SS_UPD: {                               /* автообновление (update.c): проверка при запуске и по кнопке */
         const UpdateState *us = update_state();
         snprintf(t, sizeof t, "%s %s", APP_NAME, ASTRA_VERSION_DISPLAY);
         y += set_row(x, y, w, TR("ТЕКУЩАЯ ВЕРСИЯ"), t, C_TEXT);
-        y += lg_para(x, y, w, TR("Автообновление отключено: программа сама ничего не проверяет и не скачивает."), C_MUTED, false) + 1;
-        y += lg_para(x, y, w, TR("Проверить и обновить - только вручную, кнопками ниже."), C_MUTED, false) + 1;
+        g_button(x, y, prefs()->autoupdate ? TR("[x] Автообновление") : TR("[ ] Автообновление"), w, prefs()->autoupdate ? 1 : 0, B_AUTOUPD);
+        g_text(x, y + 1, prefs()->autoupdate ? TR("проверка при запуске, не чаще раза в сутки") : TR("проверка только по кнопке"), w, C_MUTED, 0);
+        y += 3;
+        y += lg_para(x, y, w, TR("Новая версия ставится только по кнопке «Обновить» - после проверки."), C_MUTED, false) + 1;
         int u = g_button(x, y, TR("Проверить сейчас"), w, 0, B_UP_CHECK);
         const char *st2 = "";
         u32 sc = C_MUTED;
@@ -6602,7 +6615,7 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
     bool act = U.focus == F_INPUT || ask;
     for (int r = 0; r <= ex; r++) {
         g_rect(cx + 2, y + r, cw - 4, 1, C_INPUT);
-        g_ch(cx + 1, y + r, '|', C_LINE, 0);
+        g_ch(cx + 1, y + r, r == 0 && prefs()->opencode ? '>' : '|', r == 0 && prefs()->opencode ? C_ACC : C_LINE, r == 0 && prefs()->opencode ? AT_B : 0);
         g_ch(cx + cw - 2, y + r, '|', C_LINE, 0);
     }
     int ix = cx + 5, right = cx + cw - 3;        /* текст до значков справа */
@@ -9166,8 +9179,8 @@ static void draw_rail(int H) {
                 snprintf(t2, sizeof t2, "%d", f->n);
                 for (int r = 0; r < 3; r++) { g_ch(1, y + r, '[', fc, AT_B); g_ch(6, y + r, ']', fc, AT_B); }
                 g_ctext(2, y + 1, 4, t2, C_WHITE, AT_B);
-                if (fsel) g_rect(0, y, 1, 3, C_WHITE);
-                else if (unr) g_rect(0, y + 1, 1, 1, C_WHITE);
+                if (fsel) g_rect(0, y, 1, 3, prefs()->opencode ? C_ACC : C_WHITE);
+                else if (unr) g_rect(0, y + 1, 1, 1, prefs()->opencode ? C_ACC : C_WHITE);
                 if (ment) {
                     char mb[8];
                     snprintf(mb, sizeof mb, ment > 99 ? "99" : "%d", ment);
@@ -9223,8 +9236,8 @@ static void draw_rail(int H) {
         }
         if (sel && U.focus == F_GUILDS) g_fgset(1, y + 2, 6, C_WHITE, AT_B | AT_U);
         /* «пилюля» слева: выбран — во всю высоту значка, непрочитанное — маленькая */
-        if (sel) g_rect(0, y, 1, 3, C_WHITE);
-        else if (unread) g_rect(0, y + 1, 1, 1, C_WHITE);
+        if (sel) g_rect(0, y, 1, 3, prefs()->opencode ? C_ACC : C_WHITE);
+        else if (unread) g_rect(0, y + 1, 1, 1, prefs()->opencode ? C_ACC : C_WHITE);
         if (ment) {
             char mb[8];
             snprintf(mb, sizeof mb, ment > 99 ? "99" : "%d", ment);
@@ -9396,7 +9409,7 @@ static int draw_sidebar(int sx, int sw0, int H, const VoiceStatus *vs) {
         if (open) g_pill(sx + 1, y, sw - 2, C_SEL);
         else if (cur) g_pill(sx + 1, y, sw - 2, C_HOV);
         bool muted = c->muted;
-        if (!open && !muted && (unread || c->mentions)) g_rect(sx, y, 1, 1, C_WHITE);
+        if (!open && !muted && (unread || c->mentions)) g_rect(sx, y, 1, 1, prefs()->opencode ? C_ACC : C_WHITE);
         u32 nfg = open || here ? C_WHITE : muted ? 0x5c6066u : unread || c->mentions ? C_WHITE : C_MUTED;
         int right = sx + sw - 3;
         if (c->mentions) {
@@ -9411,7 +9424,7 @@ static int draw_sidebar(int sx, int sw0, int H, const VoiceStatus *vs) {
         if (is_thread(c)) { g_text(sx + 3, y, "'-", 2, C_LINE, 0); nx = sx + 6; if (!open && !unread && !c->mentions) nfg = C_MUTED; }
         else if (!c->guild_id && c->type == CH_DM && c->nrecip > 0) { g_listav(sx + 2, y, c->recipients[0], lab, G_SIDE); nx = sx + 7; }
         else if (is_voice(c) && !c->can_connect) g_text(sx + 2, y, "<!", 2, 0x5c6066u, AT_B);   /* замок: нет права входа */
-        else g_text(sx + 2, y, chan_mark(c), 2, here ? C_GREEN : C_MUTED, AT_B);
+        else g_text(sx + 2, y, chan_mark(c), 2, prefs()->opencode ? (here || open ? C_ACC : C_MUTED) : here ? C_GREEN : C_MUTED, AT_B);
         g_texte(nx, y, lab, right - nx + 1, nfg, unread || c->mentions || open || here ? AT_B : 0);
         hit_add(sx + 1, y, sw - 2, 1, A_ROW, 0, ri, HV_PILL);
     }
@@ -9897,7 +9910,7 @@ static void draw_main(int W, int H) {
             char lab[96];
             chan_label(oc, lab, sizeof lab);
             if (!oc->guild_id && oc->type == CH_DM && oc->nrecip > 0) g_listav(cx + 1, 0, oc->recipients[0], lab, G_HDR);
-            else g_text(cx + 2, 0, chan_mark(oc), 2, C_MUTED, AT_B);
+            else g_text(cx + 2, 0, chan_mark(oc), 2, prefs()->opencode ? C_ACC : C_MUTED, AT_B);
             int nx0 = cx + 2 + vw(chan_mark(oc)) + 1;
             if (!oc->guild_id && oc->type == CH_DM) nx0 = cx + 6;
             int nu = g_texte(nx0, 0, lab, right - nx0 - 2, C_WHITE, AT_B | (U.focus == F_MESSAGES ? AT_U : 0));
@@ -13024,6 +13037,13 @@ static void button(int id, int x, int y) {
         U.full = true;
         U.dirty = true;
         ui_notice("%s", TR(prefs()->opencode ? "интерфейс: terminal opencode" : "интерфейс: старый"));
+        break;
+    case B_AUTOUPD:                                  /* автообновление: проверка при запуске раз в сутки */
+        prefs()->autoupdate = !prefs()->autoupdate;
+        prefs_save();
+        U.dirty = true;
+        ui_notice("%s", prefs()->autoupdate ? TR("автообновление включено") : TR("автообновление выключено"));
+        if (prefs()->autoupdate) update_check(false);
         break;
     case B_SAVEPATH: if (s_save_path[0]) open_path_location(s_save_path); break;   /* папка сохранённого файла */
     case B_TM_X: tm_on = false; thread_members_close(); break;

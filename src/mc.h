@@ -531,7 +531,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.0.1"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.0.3"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
@@ -559,7 +559,7 @@ bool update_restart(void);                      /* «Перезапустить�
 void update_service(void);                      /* главный цикл */
 const UpdateState *update_state(void);
 bool update_demo(const char *phase);            /* --demo-update=available|confirm|downloading|ready|failed (только --demo) */
-/* автообновление отключено полностью (update_check(false) — no-op); проверка и замена — только вручную */
+/* автопроверка: раз в сутки, если включена настройка «Автообновление» и нет --no-update; установка — только по кнопке */
 int update_selftest(void (*check)(bool ok, const char *what));
 /* ---- Очередь 1 аналитика ---- */
 /* №103/104 свой статус со сроком и текстовый статус. presence_set_for: статус на minutes (0 — бессрочно), по
@@ -1045,6 +1045,8 @@ typedef struct {
                          * просмотре трансляции; без поддержки на ПК автоматически софт */
     bool opencode;      /* интерфейс в стиле terminal opencode (новый): своя палитра и оформление;
                          * false — старый интерфейс. По умолчанию выкл. */
+    bool autoupdate;    /* автообновление: проверка обновлений при запуске (не чаще раза в сутки);
+                         * установка — только по кнопке «Обновить». По умолчанию вкл. */
 } AppPrefs;
 AppPrefs *prefs(void);
 void prefs_load(void);

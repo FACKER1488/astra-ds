@@ -34,7 +34,7 @@ void win_log(const char *fmt, ...);              /* plat_win.c: журнал о�
 static AppPrefs PR = { .tray = true, .close_tray = true, .sound = true,
                        .autostart = true, .start_hidden = true, .notify = NOTIFY_PLAIN,
                        .photo = 1, .media = true, .stickopt = false, .stickheavy = true, .chatimg = false, .hwdec = true,
-                       .opencode = false };
+                       .opencode = false, .autoupdate = true };
 static bool loaded;                             /* настройки прочитаны: изменения сохраняются */
 
 AppPrefs *prefs(void) { return &PR; }
@@ -303,6 +303,7 @@ static void prefs_parse(const char *s) {
                 else if (!strcmp(key, "chatimg") && num_val(val, &v)) PR.chatimg = v;
                 else if (!strcmp(key, "hwdec") && num_val(val, &v)) PR.hwdec = v;
                 else if (!strcmp(key, "opencode") && num_val(val, &v)) PR.opencode = v;
+                else if (!strcmp(key, "autoupdate") && num_val(val, &v)) PR.autoupdate = v;
                 else if (!strncmp(key, "hk_", 3) && *val) {
                     for (int i = 0; i < HK_N; i++)
                         if (!strcmp(key + 3, HK_ID[i])) {
@@ -328,10 +329,10 @@ void prefs_load(void) {
 void prefs_save(void) {
     if (!loaded) return;                         /* --demo, --no-save: значения только в памяти */
     char *b = xmalloc(APP_CAP);
-    int k = snprintf(b, APP_CAP, APP_HEAD "tray=%d\nclose=%d\nsound=%d\nautostart=%d\nstart=%d\nnotify=%d\nphoto=%d\nmedia=%d\nstickopt=%d\nstickheavy=%d\nchatimg=%d\nhwdec=%d\nopencode=%d\n",
+    int k = snprintf(b, APP_CAP, APP_HEAD "tray=%d\nclose=%d\nsound=%d\nautostart=%d\nstart=%d\nnotify=%d\nphoto=%d\nmedia=%d\nstickopt=%d\nstickheavy=%d\nchatimg=%d\nhwdec=%d\nopencode=%d\nautoupdate=%d\n",
                      PR.tray ? 1 : 0, PR.close_tray ? 1 : 0, PR.sound ? 1 : 0,
                      PR.autostart ? 1 : 0, PR.start_hidden ? 1 : 0, PR.notify, PR.photo, PR.media ? 1 : 0, PR.stickopt ? 1 : 0,
-                     PR.stickheavy ? 1 : 0, PR.chatimg ? 1 : 0, PR.hwdec ? 1 : 0, PR.opencode ? 1 : 0);
+                     PR.stickheavy ? 1 : 0, PR.chatimg ? 1 : 0, PR.hwdec ? 1 : 0, PR.opencode ? 1 : 0, PR.autoupdate ? 1 : 0);
     for (int i = 0; i < HK_N && k > 0 && (size_t)k < APP_CAP - 80; i++) {
         char c[48];
         combo_text(&HK[i], c, sizeof c);
@@ -487,6 +488,16 @@ int prefs_selftest(void (*check)(bool ok, const char *what)) {
         prefs_parse(APP_HEAD "hwdec=1\n");
         check(PR.hwdec, "pref: аппаратное декодирование включается"); if (!PR.hwdec) st |= 1;
         PR.hwdec = was;
+        n0++;
+    }
+    {   /* автообновление: по умолчанию включено, выключается записью autoupdate=0 */
+        bool was = PR.autoupdate;
+        PR.autoupdate = true;
+        prefs_parse(APP_HEAD "autoupdate=0\n");
+        check(!PR.autoupdate, "pref: автообновление выключается"); if (PR.autoupdate) st |= 1;
+        prefs_parse(APP_HEAD "autoupdate=1\n");
+        check(PR.autoupdate, "pref: автообновление включается"); if (!PR.autoupdate) st |= 1;
+        PR.autoupdate = was;
         n0++;
     }
     {   /* интерфейс terminal opencode: по умолчанию старый, включается записью opencode=1 */

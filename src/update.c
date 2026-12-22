@@ -617,10 +617,23 @@ static bool up_start(int (*fn)(void *), int phase) {
     if (!up_thr) { wipe(up_proxy, sizeof up_proxy); up_set(UP_FAILED, ui_tr("не удалось запустить проверку")); return false; }
     return true;
 }
+/* автопроверка: не чаще раза в сутки (дата последней удачной проверки — в хранилище секретов) */
+static bool up_auto_due(void) {
+    char b[32];
+    int n = keyring_load("update-checked", b, sizeof b);
+    if (n <= 0 || n >= (int)sizeof b) return true;
+    b[n] = 0;
+    long long t = atoll(b);
+    i64 now = wall_ms() / 1000;
+    return !(t > 0 && now >= t && now - t < 86400);
+}
 void update_check(bool manual) {
-    if (!manual) return;                        /* №АВТО: автообновление отключено полностью — проверка только по кнопке в настройках */
     if (!up_mu) up_mu = mutex_new();
     if (O.demo) return;
+    if (!manual) {
+        if (O.no_update || !prefs()->autoupdate) return;   /* выключено настройкой или --no-update */
+        if (!up_auto_due()) return;
+    }
     if (up_start(up_check_thread, UP_CHECKING)) {
         mutex_lock(up_mu);
         UST.checked_at = wall_ms() / 1000;
