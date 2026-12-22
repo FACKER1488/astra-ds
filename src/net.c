@@ -1377,6 +1377,19 @@ void gw_stop(void) {
     G.st = GW_OFF;
 }
 
+/* Смена аккаунта: старую сессию (resume) не продолжаем — иначе RESUME ушёл бы с чужим токеном. */
+void gw_forget(void) {
+    gw_stop();
+    G.session[0] = 0;
+    G.resume_url[0] = 0;
+    G.seq = -1;
+    G.acked = false;
+    G.backoff = 0;
+    G.retry_at = 0;
+    snprintf(G.status, sizeof G.status, "%s", ui_tr("шлюз закрыт"));
+    ui_dirty();
+}
+
 static void on_close_code(int code) {
     switch (code) {
     case 4004: g_auth_failed = true; schedule_retry(ui_tr("Discord отклонил токен")); return;
@@ -1444,15 +1457,18 @@ full:;
                 G.resume_url[n] = 0;
             }
             store_ready(d);
+            store_voice_sync();
             G.backoff = 0;
             snprintf(G.status, sizeof G.status, ui_tr("в сети"));
             ui_on_ready();
         } else if (!strcmp(t, "RESUMED")) {
             G.backoff = 0;
             snprintf(G.status, sizeof G.status, ui_tr("в сети"));
+            store_voice_sync();
             ui_dirty();
         } else {
             store_event(t, d);
+            store_voice_sync();
         }
         break;
     }
@@ -1480,6 +1496,7 @@ static void handle_ready(char *text, size_t len) {
         memcpy(G.resume_url, ru, n);
         G.resume_url[n] = 0;
     }
+    store_voice_sync();
     G.backoff = 0;
     snprintf(G.status, sizeof G.status, ui_tr("в сети"));
     ui_on_ready();

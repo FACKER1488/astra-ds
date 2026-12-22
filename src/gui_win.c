@@ -21,6 +21,9 @@
 
 int plat_win_map_vk(WORD vk);                   /* plat_win.c: виртуальная клавиша -> K_* */
 void win_log(const char *fmt, ...);             /* plat_win.c: журнал окна (winlog.flag рядом с exe) */
+void ui_invite_request(const char *url);        /* ui.c: входящая ссылка-приглашение Discord */
+extern char g_invite_url[1024];                 /* main.c: ссылка из аргументов запуска */
+#define ASTRA_CD_INVITE 0x41535452u             /* WM_COPYDATA dwData: ссылка-приглашение */
 
 static void push(Key k);                        /* нажатие в очередь интерфейса (определение ниже) */
 static HWND hwnd;
@@ -966,6 +969,15 @@ bool single_instance(void) {
         HWND w = FindWindowW(L"Astra DS", NULL);
         if (w && same_exe(w)) {
             win_log("single_instance: SECOND, raise -> 0x%llX", (unsigned long long)(size_t)w);
+            if (g_invite_url[0]) {              /* второй экземпляр открыт по ссылке-приглашению: передать её владельцу */
+                COPYDATASTRUCT cd;
+                cd.dwData = ASTRA_CD_INVITE;
+                cd.cbData = (DWORD)strlen(g_invite_url) + 1;
+                cd.lpData = g_invite_url;
+                DWORD_PTR res = 0;
+                if (!SendMessageTimeoutW(w, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 1500, &res))
+                    win_log("single_instance: WM_COPYDATA invite failed err=%lu", (unsigned long)GetLastError());
+            }
             PostMessageW(w, WM_RAISE, 0, 0);
         } else win_log("single_instance: SECOND, no window yet");
         CloseHandle(m);
@@ -1252,6 +1264,20 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ui_dirty();                        /* показ: полный кадр (анимации стояли, пока окно было скрыто) */
             InvalidateRect(h, NULL, FALSE);
         }
+    }
+    if (msg == WM_COPYDATA) {                  /* второй экземпляр передал ссылку-приглашение Discord */
+        const COPYDATASTRUCT *cd = (const COPYDATASTRUCT *)(uintptr_t)lp;
+        if (cd && cd->dwData == ASTRA_CD_INVITE && cd->lpData && cd->cbData > 1 && cd->cbData <= sizeof g_invite_url) {
+            char u[sizeof g_invite_url];
+            memcpy(u, cd->lpData, cd->cbData);
+            u[sizeof u - 1] = 0;
+            win_log("WM_COPYDATA: invite link");
+            ui_invite_request(u);
+            if (!IsWindowVisible(h) || IsIconic(h)) { ShowWindow(h, SW_RESTORE); SetForegroundWindow(h); }
+            InvalidateRect(h, NULL, FALSE);
+            return TRUE;
+        }
+        return FALSE;
     }
     if (msg == WM_RAISE) {                     /* второй экземпляр: показать окно (его цикл мог ещё не работать) */
         win_log("WM_RAISE: show");

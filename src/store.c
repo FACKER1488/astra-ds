@@ -101,6 +101,10 @@ void msgs_clear(void) {
 }
 /* ревью 10 М1: ui.c кладёт текст «не отправлено» в черновик канала (если черновик пуст). Без ui — некуда. */
 __attribute__((weak)) bool ui_draft_restore(u64 ch, const char *text) { (void)ch; (void)text; return false; }
+/* Запросы имён участников голоса (op 8): (сервер, пользователь, когда, попыток). */
+typedef struct { u64 gid, uid; i64 t; u8 tries; } VsReq;
+static VsReq vs_req[256];
+static int n_vs_req;
 void store_reset(void) {
     for (int i = 0; i < S.nusers; i++) free(S.users[i].name);
     for (int i = 0; i < S.nguilds; i++) guild_free(&S.guilds[i]);
@@ -116,6 +120,7 @@ void store_reset(void) {
     mentions_close();
     profile_close();
     vcs_clear_hook();
+    n_vs_req = 0;
     memset(&S, 0, sizeof S);
 }
 
@@ -179,6 +184,14 @@ const char *user_name(u64 id) {
     if (u) return u->name;
     const char *m = ml_name(id);
     return m ? m : "?";
+}
+/* Настоящее имя (не пустое и не заглушка «?»). */
+static bool vs_name_ok(const char *s) { return s && *s && strcmp(s, "?"); }
+const char *voice_state_name(const VoiceState *v) {
+    if (!v) return "?";
+    if (vs_name_ok(v->name)) return v->name;
+    const char *n = user_name(v->user_id);
+    return vs_name_ok(n) ? n : "?";
 }
 
 Guild *guild_find(u64 id) {
@@ -420,12 +433,18 @@ void store_sort_dms(void) {
 }
 
 /* ---------- голосовые состояния ---------- */
+/* Имя участника в голосовом состоянии. «?» не запоминаем: пока настоящее имя неизвестно, name = NULL,
+ * а интерфейс берёт его из таблицы пользователей/списка участников и обновляется, когда имя придёт. */
 static void vs_set(u64 gid, u64 cid, u64 uid, const char *name, bool sm, bool sd, bool m, bool d) {
+    bool have = vs_name_ok(name);
     for (int i = 0; i < S.nvs; i++) if (S.vs[i].user_id == uid && S.vs[i].guild_id == gid) {
         if (!cid) { free(S.vs[i].name); S.vs[i] = S.vs[--S.nvs]; return; }
         S.vs[i].channel_id = cid;
         S.vs[i].self_mute = sm; S.vs[i].self_deaf = sd; S.vs[i].mute = m; S.vs[i].deaf = d;
-        if (name) { free(S.vs[i].name); S.vs[i].name = san(name, false); }
+        if (have) {
+            char *ns = san(name, false);
+            if (!S.vs[i].name || strcmp(S.vs[i].name, ns)) { free(S.vs[i].name); S.vs[i].name = ns; } else free(ns);
+        }
         return;
     }
     if (!cid) return;
@@ -434,23 +453,114 @@ static void vs_set(u64 gid, u64 cid, u64 uid, const char *name, bool sm, bool sd
         S.vs = xrealloc(S.vs, (size_t)S.capvs * sizeof(VoiceState));
     }
     VoiceState *v = &S.vs[S.nvs++];
-    *v = (VoiceState){ gid, cid, uid, san(name ? name : user_name(uid), false), sm, sd, m, d };
+    const char *nm = have ? name : NULL;
+    if (!nm) { const char *un = user_name(uid); if (vs_name_ok(un)) nm = un; }
+    *v = (VoiceState){ gid, cid, uid, nm ? san(nm, false) : NULL, sm, sd, m, d };
+}
+/* Обновить ник участника голоса (GUILD_MEMBER_UPDATE / GUILD_MEMBERS_CHUNK / GUILD_CREATE). */
+static void vs_name_set(u64 gid, u64 uid, const char *name) {
+    if (!vs_name_ok(name)) return;
+    for (int i = 0; i < S.nvs; i++) if (S.vs[i].user_id == uid && S.vs[i].guild_id == gid) {
+        char *ns = san(name, false);
+        if (!S.vs[i].name || strcmp(S.vs[i].name, ns)) { free(S.vs[i].name); S.vs[i].name = ns; } else free(ns);
+    }
+}
+/* Участник сервера (объект member с user/nick): имя/аватар в таблицу пользователей и в голосовое состояние.
+ * add_user=false — не раздувать таблицу пользователей (GUILD_CREATE с большим members): только уже известные/в голосе. */
+static void member_apply(const cJSON *m, u64 gid, bool add_user) {
+    if (!m) return;
+    const cJSON *u = jget(m, "user");
+    u64 uid = u ? jid(u, "id") : 0;
+    if (!uid) uid = jid(m, "user_id");
+    if (!uid) return;
+    const char *nick = jstr(m, "nick");
+    const char *dn = u ? display_name(u) : NULL;
+    const char *nm = vs_name_ok(nick) ? nick : (vs_name_ok(dn) ? dn : NULL);
+    bool have = add_user || user_find(uid) != NULL;
+    if (!have) for (int i = 0; i < S.nvs; i++) if (S.vs[i].user_id == uid) { have = true; break; }
+    if (u && have) user_put_obj(u);
+    if (nm) vs_name_set(gid, uid, nm);
 }
 /* Демо: своё голосовое состояние (в сети его присылает Discord событием VOICE_STATE_UPDATE). */
 void store_vs_self(u64 gid, u64 cid, bool mute, bool deaf) {
-    vs_set(gid, cid, S.me_id, S.me_name ? S.me_name : "?", mute, deaf, false, false);
+    vs_set(gid, cid, S.me_id, S.me_name, mute, deaf, false, false);
     ui_dirty();
 }
 static void vs_from_json(const cJSON *o, u64 gid) {
     u64 uid = jid(o, "user_id");
+    u64 g = gid ? gid : jid(o, "guild_id");
     const cJSON *member = jget(o, "member");
     const cJSON *user = jget(member, "user");
     const char *name = jstr(member, "nick");
-    if (!name && user) name = display_name(user);
+    if (!vs_name_ok(name) && user) name = display_name(user);
+    if (!vs_name_ok(name)) name = NULL;
     if (user && jid(user, "id") == uid) user_put_obj(user);
-    vs_set(gid ? gid : jid(o, "guild_id"), jid(o, "channel_id"), uid, name,
+    vs_set(g, jid(o, "channel_id"), uid, name,
            jbool(o, "self_mute"), jbool(o, "self_deaf"), jbool(o, "mute"), jbool(o, "deaf"));
-    for (int i = 0; i < S.nvs; i++) if (S.vs[i].user_id == uid) { S.vs[i].stream = jbool(o, "self_stream"); S.vs[i].video = jbool(o, "self_video"); }
+    for (int i = 0; i < S.nvs; i++) if (S.vs[i].user_id == uid && S.vs[i].guild_id == g) { S.vs[i].stream = jbool(o, "self_stream"); S.vs[i].video = jbool(o, "self_video"); }
+}
+/* STREAM_DELETE: ключ «guild:<gid>:<cid>:<uid>» / «call:<cid>:<uid>» — снять LIVE у автора потока.
+ * Даже если VOICE_STATE_UPDATE с self_stream:false потерялся (слабая сеть), кнопка LIVE исчезает. */
+static bool stream_key_user(const char *k, u64 *gid, u64 *cid, u64 *uid) {
+    if (!k) return false;
+    if (!strncmp(k, "guild:", 6)) {
+        unsigned long long g = 0, c = 0, u = 0; char x = 0;
+        if (sscanf(k + 6, "%llu:%llu:%llu%c", &g, &c, &u, &x) == 3 && g && c && u) { *gid = g; *cid = c; *uid = u; return true; }
+    } else if (!strncmp(k, "call:", 5)) {
+        unsigned long long c = 0, u = 0; char x = 0;
+        if (sscanf(k + 5, "%llu:%llu%c", &c, &u, &x) == 2 && c && u) { *gid = 0; *cid = c; *uid = u; return true; }
+    }
+    return false;
+}
+void store_stream_clear(const char *stream_key) {
+    u64 gid = 0, cid = 0, uid = 0;
+    if (!stream_key_user(stream_key, &gid, &cid, &uid)) return;
+    for (int i = 0; i < S.nvs; i++)
+        if (S.vs[i].user_id == uid && S.vs[i].guild_id == gid && S.vs[i].channel_id == cid) S.vs[i].stream = false;
+}
+void store_streams_clear(void) {
+    for (int i = 0; i < S.nvs; i++) S.vs[i].stream = false;
+}
+/* Неизвестные имена участников голоса: попросить Discord (op 8 REQUEST_GUILD_MEMBERS по user_ids).
+ * Не чаще раза в 15 с на пару (сервер, пользователь), не больше 3 попыток; в демо и без шлюза — ничего. */
+void store_voice_sync(void) {
+    if (O.demo || !gw_online() || S.nvs <= 0) return;
+    i64 now = now_ms();
+    for (int i = 0; i < S.nvs; i++) {
+        u64 gid = S.vs[i].guild_id;
+        if (!gid) continue;
+        bool seen = false;
+        for (int j = 0; j < i; j++) if (S.vs[j].guild_id == gid) { seen = true; break; }
+        if (seen) continue;
+        u64 ids[100]; int n = 0;
+        for (int k = i; k < S.nvs && n < 100; k++) {
+            VoiceState *v = &S.vs[k];
+            if (v->guild_id != gid) continue;
+            if (vs_name_ok(v->name)) continue;
+            const char *un = user_name(v->user_id);
+            if (vs_name_ok(un)) { vs_name_set(gid, v->user_id, un); continue; }   /* имя уже есть в таблице/списке участников */
+            VsReq *rq = NULL;
+            for (int q = 0; q < n_vs_req; q++) if (vs_req[q].gid == gid && vs_req[q].uid == v->user_id) { rq = &vs_req[q]; break; }
+            if (rq && (rq->tries >= 3 || now - rq->t < 15000)) continue;
+            if (!rq && n_vs_req >= (int)(sizeof vs_req / sizeof *vs_req)) continue;
+            bool dup = false;
+            for (int q = 0; q < n; q++) if (ids[q] == v->user_id) dup = true;
+            if (!dup) ids[n++] = v->user_id;
+        }
+        if (!n) continue;
+        Buf b = {0};
+        buf_printf(&b, "{\"op\":8,\"d\":{\"guild_id\":\"%llu\",\"user_ids\":[", (unsigned long long)gid);
+        for (int k = 0; k < n; k++) buf_printf(&b, "%s\"%llu\"", k ? "," : "", (unsigned long long)ids[k]);
+        buf_puts(&b, "]}}");
+        gw_send(b.p ? b.p : "");
+        buf_free(&b);
+        for (int k = 0; k < n; k++) {
+            VsReq *rq = NULL;
+            for (int q = 0; q < n_vs_req; q++) if (vs_req[q].gid == gid && vs_req[q].uid == ids[k]) { rq = &vs_req[q]; break; }
+            if (rq) { rq->t = now; if (rq->tries < 3) rq->tries++; }
+            else if (n_vs_req < (int)(sizeof vs_req / sizeof *vs_req)) vs_req[n_vs_req++] = (VsReq){ gid, ids[k], now, 1 };
+        }
+    }
 }
 int voice_members(u64 channel_id, const VoiceState **out, int max) {
     int n = 0;
@@ -2169,7 +2279,11 @@ void store_event(const char *t, const cJSON *d) {
         ui_dirty();
     } else if (!strcmp(t, "GUILD_CREATE")) {
         const cJSON *mine = NULL, *mm;
-        cJSON_ArrayForEach(mm, jget(d, "members")) if (jid(jget(mm, "user"), "id") == S.me_id) { mine = mm; break; }
+        u64 gid0 = jid(d, "id");
+        cJSON_ArrayForEach(mm, jget(d, "members")) {
+            if (jid(jget(mm, "user"), "id") == S.me_id && !mine) mine = mm;
+            if (S.nvs > 0) member_apply(mm, gid0, false);   /* имена/аватары тех, кто уже в голосе */
+        }
         guild_load(d, mine);
         ui_dirty();
     } else if (!strcmp(t, "GUILD_UPDATE")) {
@@ -2214,9 +2328,14 @@ void store_event(const char *t, const cJSON *d) {
         recompute_guild(gid);
         ui_dirty();
     } else if (!strcmp(t, "GUILD_MEMBER_UPDATE")) {
-        if (jid(jget(d, "user"), "id") != S.me_id) return;
-        Guild *g = guild_find(jid(d, "guild_id"));
-        if (!g) return;
+        u64 gid = jid(d, "guild_id");
+        const cJSON *mu = jget(d, "user");
+        u64 mid = jid(mu, "id");
+        member_apply(d, gid, true);             /* ник/имя/аватар участника (и если это не я) */
+        if (mid != S.me_id) { ui_dirty(); return; }
+        if (mu) { const char *gn = display_name(mu); if (vs_name_ok(gn)) { free(S.me_name); S.me_name = san(gn, false); } }
+        Guild *g = guild_find(gid);
+        if (!g) { ui_dirty(); return; }
         g->timeout_until = iso_to_unix(jstr(d, "communication_disabled_until"));
         g->pending = jbool(d, "pending");
         free(g->my_roles);
@@ -2229,6 +2348,16 @@ void store_event(const char *t, const cJSON *d) {
             cJSON_ArrayForEach(r, jget(d, "roles")) g->my_roles[g->nmy++] = id_of(r);
         }
         recompute_guild(g->id);
+        ui_dirty();
+    } else if (!strcmp(t, "GUILD_MEMBERS_CHUNK")) {
+        /* Ответ на op 8: участники с полными user (имя, глобальное имя, аватар). */
+        u64 gid = jid(d, "guild_id");
+        const cJSON *m;
+        cJSON_ArrayForEach(m, jget(d, "members")) member_apply(m, gid, true);
+        cJSON_ArrayForEach(m, jget(d, "not_found")) {
+            u64 uid = id_of(m);
+            for (int q = 0; q < n_vs_req; q++) if (vs_req[q].gid == gid && vs_req[q].uid == uid) vs_req[q].tries = 3;
+        }
         ui_dirty();
     } else if (!strcmp(t, "USER_GUILD_SETTINGS_UPDATE")) {
         apply_guild_settings(d);
@@ -2250,12 +2379,14 @@ void store_event(const char *t, const cJSON *d) {
                 const char *nick = NULL;
                 const cJSON *m;
                 cJSON_ArrayForEach(m, members) if (jid(m, "user_id") == uid) {
+                    const cJSON *mu2 = jget(m, "user");
                     nick = jstr(m, "nick");
-                    if (!nick && jget(m, "user")) nick = display_name(jget(m, "user"));
-                    if (jget(m, "user") && jid(jget(m, "user"), "id") == uid) user_put_obj(jget(m, "user"));
+                    if (!vs_name_ok(nick) && mu2) nick = display_name(mu2);
+                    if (!vs_name_ok(nick)) nick = NULL;
+                    if (mu2 && jid(mu2, "id") == uid) user_put_obj(mu2);
                     break;
                 }
-                vs_set(gid, jid(v, "channel_id"), uid, nick ? nick : user_name(uid), jbool(v, "self_mute"),
+                vs_set(gid, jid(v, "channel_id"), uid, nick, jbool(v, "self_mute"),
                        jbool(v, "self_deaf"), jbool(v, "mute"), jbool(v, "deaf"));
                 for (int q = 0; q < S.nvs; q++) if (S.vs[q].user_id == uid && S.vs[q].guild_id == gid) { S.vs[q].stream = jbool(v, "self_stream"); S.vs[q].video = jbool(v, "self_video"); }
             }
@@ -2268,6 +2399,7 @@ void store_event(const char *t, const cJSON *d) {
         ui_dirty();
 #ifdef ASTRA_VIDEO
     } else if (!strcmp(t, "STREAM_CREATE") || !strcmp(t, "STREAM_SERVER_UPDATE") || !strcmp(t, "STREAM_DELETE")) {
+        if (!strcmp(t, "STREAM_DELETE")) { store_stream_clear(jstr(d, "stream_key")); ui_dirty(); }
         golive_on_event(t, d);                  /* «Astra DS Video»: трансляция экрана */
 #endif
     } else if (!strcmp(t, "VOICE_SERVER_UPDATE")) {
@@ -2859,8 +2991,16 @@ bool invite_parse(const char *text, char *code, size_t n) {
     if (!text || !code || n < 2) return false;
     code[0] = 0;
     while (*text == ' ' || *text == '\t' || *text == '<') text++;
-    static const char *const PRE[] = { "https://", "http://" };
-    for (size_t i = 0; i < 2; i++) if (!strncmp(text, PRE[i], strlen(PRE[i]))) { text += strlen(PRE[i]); break; }
+    if (!strncmp(text, "discord://", 10)) {       /* discord://-/invite/КОД, discord://invite/КОД */
+        text += 10;
+        if (!strncmp(text, "-/", 2)) text += 2;
+        if (!strncmp(text, "invite/", 7)) text += 7;
+        else if (!strncmp(text, "discord.gg/", 11)) text += 11;
+        else if (!strncmp(text, "discord.com/invite/", 19)) text += 19;
+    } else {
+        static const char *const PRE[] = { "https://", "http://" };
+        for (size_t i = 0; i < 2; i++) if (!strncmp(text, PRE[i], strlen(PRE[i]))) { text += strlen(PRE[i]); break; }
+    }
     if (!strncmp(text, "www.", 4)) text += 4;
     static const char *const HOST[] = { "discord.gg/", "discord.com/invite/", "discordapp.com/invite/", "ptb.discord.com/invite/", "canary.discord.com/invite/" };
     for (size_t i = 0; i < sizeof HOST / sizeof *HOST; i++) if (!strncmp(text, HOST[i], strlen(HOST[i]))) { text += strlen(HOST[i]); break; }
@@ -2869,6 +3009,12 @@ bool invite_parse(const char *text, char *code, size_t n) {
     memcpy(code, text, len);
     code[len] = 0;
     return true;
+}
+bool invite_parse_url(const char *text, char *code, size_t n) {
+    if (!text || !code) return false;
+    bool url = !strncmp(text, "discord://", 10) || strstr(text, "discord.gg/") || strstr(text, "discord.com/invite/")
+               || strstr(text, "discordapp.com/invite/");
+    return url && invite_parse(text, code, n);
 }
 static InviteState IV;
 static bool iv_risk_ack;
@@ -6214,7 +6360,7 @@ static const char *const WANTED[] = {
     "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE", "MESSAGE_REACTION_REMOVE_ALL", "MESSAGE_REACTION_REMOVE_EMOJI",
     "MESSAGE_ACK", "TYPING_START", "CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE", "CHANNEL_RECIPIENT_ADD",
     "CHANNEL_RECIPIENT_REMOVE", "GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE", "GUILD_ROLE_CREATE",
-    "GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE", "GUILD_MEMBER_UPDATE", "VOICE_STATE_UPDATE", "VOICE_SERVER_UPDATE",
+    "GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE", "GUILD_MEMBER_UPDATE", "GUILD_MEMBERS_CHUNK", "VOICE_STATE_UPDATE", "VOICE_SERVER_UPDATE",
     "CALL_CREATE", "CALL_UPDATE", "CALL_DELETE", "USER_GUILD_SETTINGS_UPDATE",
 #ifdef ASTRA_VIDEO
     "STREAM_CREATE", "STREAM_SERVER_UPDATE", "STREAM_DELETE",

@@ -81,6 +81,15 @@ void secret_destroy(void);
 bool cred_load(void);                            /* из системного хранилища секретов */
 bool cred_save(void);
 void cred_delete(void);
+/* Несколько сохранённых аккаунтов: токены — записи "acct0".."acct5" в системном хранилище,
+ * подписи (id, имя, аватар) — запись "accts"; активный токен — по-прежнему "token". */
+#define ACCT_MAX 6
+int acct_count(void);                                        /* сколько сохранено (0..ACCT_MAX), свежие сверху */
+bool acct_info(int i, u64 *id, char *name, size_t nn, char *av, size_t an);
+bool acct_remember(u64 id, const char *name, const char *avatar);   /* запомнить текущий токен за аккаунтом */
+bool acct_switch(int i);                                     /* подставить токен i-го аккаунта в secret.c */
+bool acct_forget(int i);                                     /* удалить запись аккаунта (токен и подпись) */
+void acct_forget_all(void);                                  /* --logout: все аккаунты */
 bool read_hidden(const char *prompt);            /* скрытый ввод токена в консоли */
 
 /* ======================= store.c ======================= */
@@ -207,7 +216,11 @@ void store_event(const char *t, const cJSON *d);
 Channel *chan_find(u64 id);
 Guild *guild_find(u64 id);
 const char *user_name(u64 id);
+const char *voice_state_name(const VoiceState *v); /* имя участника голоса: ник, иначе user_name/список участников, «?» — неизвестно */
 const char *user_avatar(u64 id);                /* хэш аватара или NULL */
+void store_stream_clear(const char *stream_key); /* STREAM_DELETE: снять LIVE у автора потока */
+void store_streams_clear(void);                 /* снять LIVE у всех (сброс голосового состояния) */
+void store_voice_sync(void);                    /* запросить у Discord неизвестных участников голоса (op 8) */
 u32 user_color(u64 guild_id, u64 id);           /* цвет ника на сервере, 0 — обычный/неизвестен */
 void store_set_messages(const cJSON *arr, bool older);
 void msgs_clear(void);
@@ -680,7 +693,9 @@ void chan_perm_clear(u64 cid, u64 target);
 bool chan_overwrite(u64 cid, u64 target, u64 *allow, u64 *deny, int *type);   /* исходная перезапись (false — нет) */
 void chan_perm_edit(u64 cid, u64 target, int type, u64 mask, u64 allow, u64 deny);  /* только биты mask, остальное — исходное */
 /* приглашения */
-bool invite_parse(const char *text, char *code, size_t n);   /* discord.gg/КОД, discord.com/invite/КОД, КОД */
+bool invite_parse(const char *text, char *code, size_t n);   /* discord.gg/КОД, discord.com/invite/КОД, discord://, КОД */
+bool invite_parse_url(const char *text, char *code, size_t n); /* только ссылка-приглашение (не голый код) */
+void ui_invite_request(const char *url);         /* входящая ссылка (аргумент запуска, второй экземпляр): открыть карточку */
 typedef struct {
     bool busy; char error[256]; char code[40];     /* error: полный текст отказа Discord по-русски */
     u64 guild_id; const char *guild_name, *channel_name, *inviter; char icon[35];
@@ -740,6 +755,7 @@ i64 http_next_wake(void);
 
 void gw_start(void);
 void gw_stop(void);
+void gw_forget(void);                             /* разорвать шлюз и забыть сессию (смена аккаунта): следующий gw_start — свежий IDENTIFY */
 int gw_waitables(Waitable *out, int max);
 void gw_service(void);
 i64 gw_next_wake(void);
@@ -882,6 +898,7 @@ void audio_list_devices(void);
 
 /* ======================= ui.c ======================= */
 void ui_init(void);
+void ui_theme_sync(void);
 void ui_shutdown(void);
 void ui_handle_input(void);
 void ui_dirty(void);
@@ -893,6 +910,10 @@ void ui_notice(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
  * format_arg: проверки printf-формата сохраняются (snprintf(err, n, ui_tr("... %s"), x)). */
 const char *ui_tr(const char *ru) __attribute__((format_arg(1)));
 void ui_on_ready(void);
+void ui_account_switched(void);                  /* сброс состояния интерфейса при смене аккаунта */
+void account_switch(int i);                      /* main.c: переключить сохранённый аккаунт */
+void account_add(void);                          /* main.c: окно входа для добавления аккаунта */
+void account_forget(int i);                      /* main.c: удалить сохранённый аккаунт (не текущий) */
 void ui_on_message(u64 channel_id, bool mention);
 void ui_tick(void);
 i64 ui_next_wake(void);
@@ -990,6 +1011,7 @@ typedef struct {
     const char *mic, *out;
 } Opts;
 extern Opts O;
+extern char g_invite_url[1024];                 /* ссылка-приглашение из аргументов запуска ("" — нет) */
 
 /* ======================= pref.c: настройки программы и горячие клавиши =======================
  * Хранение — запись «app» системного хранилища (как «voice»); загрузка — prefs_load() один раз при
@@ -1021,6 +1043,8 @@ typedef struct {
                          * заглушка «[Картинка]» до щелчка. По умолчанию выкл. */
     bool hwdec;         /* аппаратное декодирование видео (D3D11VA): меньше нагрузки на ЦП при
                          * просмотре трансляции; без поддержки на ПК автоматически софт */
+    bool opencode;      /* интерфейс в стиле terminal opencode (новый): своя палитра и оформление;
+                         * false — старый интерфейс. По умолчанию выкл. */
 } AppPrefs;
 AppPrefs *prefs(void);
 void prefs_load(void);

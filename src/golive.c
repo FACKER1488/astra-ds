@@ -99,7 +99,7 @@ void golive_on_event(const char *t, const cJSON *d) {
     u64 ch = 0;
     gl_lock();
     if (gw_key[0] && !strcmp(k, gw_key)) {      /* трансляция, которую смотрим */
-        bool wc = false, wd = false;
+        bool wc = false, wd = false, woff = false;
         char ep[128] = "", tk[64] = "", rs[32] = "";
         u64 rch = 0;
         u64 author = GW.user;
@@ -133,13 +133,23 @@ void golive_on_event(const char *t, const cJSON *d) {
         } else if (!strcmp(t, "STREAM_DELETE")) {
             const char *r = jstr(d, "reason");   /* причины Discord: stream_ended, unauthorized, stream_full */
             win_log("golive: watched STREAM_DELETE reason=%s", r ? r : "?");
-            GW.phase = GW_FAILED;
-            snprintf(GW.err, sizeof GW.err, "%s", r && !strcmp(r, "unauthorized") ? ui_tr("нет доступа к трансляции")
-                     : r && !strcmp(r, "stream_full") ? ui_tr("трансляция переполнена") : ui_tr("трансляция завершена"));
-            wd = true;
+            bool hard = r && (!strcmp(r, "unauthorized") || !strcmp(r, "stream_full"));
+            if (hard) {
+                GW.phase = GW_FAILED;
+                snprintf(GW.err, sizeof GW.err, "%s", !strcmp(r, "unauthorized") ? ui_tr("нет доступа к трансляции") : ui_tr("трансляция переполнена"));
+                wd = true;
+            } else {
+                /* поток закончился (или его уже нет): закрыть панель просмотра, а не оставлять «ошибка» навсегда */
+                memset(&GW, 0, sizeof GW);
+                gw_key[0] = gw_rs[0] = gw_ep[0] = 0;
+                gw_ch = 0;
+                wipe(gw_tk, sizeof gw_tk);
+                woff = true;
+            }
         }
         gl_unlock();
         if (wd) { win_log("golive: watch stop (STREAM_DELETE)"); voice_watch_stop(); }
+        if (woff) { win_log("golive: watch ended (STREAM_DELETE)"); voice_watch_stop(); ui_notice("%s", ui_tr("трансляция завершена")); }
         if (wc) {
             win_log("golive: watch restart (STREAM_SERVER_UPDATE) ch=%llu", (unsigned long long)rch);
             char err[128] = "";

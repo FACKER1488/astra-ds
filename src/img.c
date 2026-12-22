@@ -2322,7 +2322,8 @@ static void dl_start(void) {
  * Пиксели кадра (BGRA, 0 — прозрачно) -> клетки w x h: клетка = 2x4 части, цвет части — среднее по
  * своим пикселям (как в dec_body у JPEG). Прозрачность считается цветом ANIM_BG, а клетка целиком
  * прозрачная -> ch = 0: не рисовать, виден фон колонки (слой мелкой сетки рисует под ней свою). */
-#define ANIM_BG 0x202225u                        /* прозрачность кадра: цвет ленты (C_FEED в ui.c) */
+static u32 ANIM_BG = 0x202225u;                  /* прозрачность кадра: цвет ленты (C_FEED в ui.c; ui_set_theme) */
+void img_set_anim_bg(u32 c) { ANIM_BG = c; }
 static void pix_cells(const u32 *pix, int sw, int sh, int w, int h, bool cover, ImgCell *out) {
     const u32 br = (ANIM_BG >> 16) & 255, bgg = (ANIM_BG >> 8) & 255, bb = ANIM_BG & 255;
     int gw = w * 2, gh = h * 4;                  /* сетка частей клеток */

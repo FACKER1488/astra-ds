@@ -166,6 +166,10 @@ _Static_assert(B_CHATIMG <= 255, "B_ ids must fit u8 (Hit.sub)");
 _Static_assert(B_WATCH_VMUTE <= 255, "B_ ids must fit u8 (Hit.sub)");
 enum { B_VP_VDN = B_CHATIMG + 1, B_VP_VUP, B_VP_VMUTE };   /* громкость видео-плеера: [-] [+] звук вкл/выкл (в конце — не сдвигать id) */
 _Static_assert(B_VP_VMUTE <= 255, "B_ ids must fit u8 (Hit.sub)");
+enum { B_ACC_ADD = B_VP_VMUTE + 1, B_ACC_SW, B_ACC_DEL };   /* несколько аккаунтов: добавить / переключить / удалить (arg — номер в списке) */
+_Static_assert(B_ACC_DEL <= 255, "B_ ids must fit u8 (Hit.sub)");
+enum { B_OPENC = B_ACC_DEL + 1 };                 /* интерфейс terminal opencode: вкл/выкл */
+_Static_assert(B_OPENC <= 255, "B_ ids must fit u8 (Hit.sub)");
 enum { MI_REPLY = 1, MI_EDIT, MI_DELETE, MI_REACT, MI_COPY,
        MI_FX, MI_VADDN, MI_VADUP, MI_HELP, MI_QUIT,             /* меню сообщения и меню настроек */
        MI_FR_MSG, MI_FR_DEL, MI_FR_UNBLOCK,                      /* меню «...» друга */
@@ -920,31 +924,54 @@ static void in_clear(void) { buf_wipe(&U.in); U.cur = 0; }
 
 /* палитра: приглушённая тёмно-серая, почти монохром;
  * колонки и панели разделены тонкими светлыми линиями C_LINE, акценты — зелёный голос, красные бейджи,
- * цвета ников по ролям */
-#define C_RAIL    0x1a1c1fu                      /* колонка серверов */
-#define C_SIDE    0x1f2124u                      /* колонка каналов */
-#define C_PANEL   0x1c1e21u                      /* панели голоса и пользователя */
-#define C_FEED    0x202225u                      /* лента */
-#define C_LINE    0x55595eu                      /* линии-рамки между колонками и вокруг панелей */
-#define C_TEXT    0xd2d5d8u
-#define C_MUTED   0x8b9096u
-#define C_WHITE   0xf2f3f5u
-#define C_ACC     0x5865f2u                      /* акцент: только меню и главная кнопка окон */
-#define C_GREEN   0x3ba55cu
-#define C_RED     0xe0393eu
-#define C_DANGER  0xc8363au
-#define C_GOLD    0xd9a637u
-#define C_SEL     0x35383cu                      /* выбранный канал */
-#define C_HOV     0x2a2d31u                      /* наведение */
-#define C_MSGHOV  0x26292cu                      /* наведение и выбор сообщения */
-#define C_MENT    0x2e2c25u                      /* сообщение с упоминанием вас */
-#define C_INPUT   0x1a1c1fu                      /* поле ввода */
-#define C_MENU    0x111214u                      /* контекстное меню */
-#define C_BTN2    0x383b40u                      /* вторичная кнопка, плашки */
-#define C_PH      0x3a3d42u                      /* заглушка картинки, пока качается: серый круг */
-#define C_REACTME 0x34374au                      /* ваша реакция */
-#define C_REACTFG 0xc9cdfbu
-#define C_THUMB   0x45494eu
+ * цвета ников по ролям.
+ * Два оформления: старое (Discord, по умолчанию) и terminal opencode (prefs()->opencode): почти чёрный
+ * фон, тонкие тёмные линии, тёплый оранжевый акцент и квадратные кнопки-скобки. Цвета — переменные,
+ * чтобы переключать оформление на ходу без перезапуска. */
+static u32 C_RAIL    = 0x1a1c1fu;                /* колонка серверов */
+static u32 C_SIDE    = 0x1f2124u;                /* колонка каналов */
+static u32 C_PANEL   = 0x1c1e21u;                /* панели голоса и пользователя */
+static u32 C_FEED    = 0x202225u;                /* лента */
+static u32 C_LINE    = 0x55595eu;                /* линии-рамки между колонками и вокруг панелей */
+static u32 C_TEXT    = 0xd2d5d8u;
+static u32 C_MUTED   = 0x8b9096u;
+static u32 C_WHITE   = 0xf2f3f5u;
+static u32 C_ACC     = 0x5865f2u;                /* акцент: только меню и главная кнопка окон */
+static u32 C_GREEN   = 0x3ba55cu;
+static u32 C_RED     = 0xe0393eu;
+static u32 C_DANGER  = 0xc8363au;
+static u32 C_GOLD    = 0xd9a637u;
+static u32 C_SEL     = 0x35383cu;                /* выбранный канал */
+static u32 C_HOV     = 0x2a2d31u;                /* наведение */
+static u32 C_MSGHOV  = 0x26292cu;                /* наведение и выбор сообщения */
+static u32 C_MENT    = 0x2e2c25u;                /* сообщение с упоминанием вас */
+static u32 C_INPUT   = 0x1a1c1fu;                /* поле ввода */
+static u32 C_MENU    = 0x111214u;                /* контекстное меню */
+static u32 C_BTN2    = 0x383b40u;                /* вторичная кнопка, плашки */
+static u32 C_PH      = 0x3a3d42u;                /* заглушка картинки, пока качается: серый круг */
+static u32 C_REACTME = 0x34374au;                /* ваша реакция */
+static u32 C_REACTFG = 0xc9cdfbu;
+static u32 C_THUMB   = 0x45494eu;
+/* Смена палитры: oc — terminal opencode, иначе старый интерфейс. Зовётся из prefs_apply/ui_init. */
+void ui_theme_sync(void) {
+    bool oc = prefs()->opencode;
+    if (oc) {
+        C_RAIL = 0x0b0b0du; C_SIDE = 0x111114u; C_PANEL = 0x0e0e11u; C_FEED = 0x151518u;
+        C_LINE = 0x2e2e34u; C_TEXT = 0xe4e4e7u; C_MUTED = 0x8b8b93u; C_WHITE = 0xfafafau;
+        C_ACC = 0xf5a742u; C_GREEN = 0x7fd88fu; C_RED = 0xe06c75u; C_DANGER = 0xc9525cu;
+        C_GOLD = 0xd9a65au; C_SEL = 0x2a2a31u; C_HOV = 0x202027u; C_MSGHOV = 0x1c1c21u;
+        C_MENT = 0x2b2417u; C_INPUT = 0x0e0e11u; C_MENU = 0x0b0b0eu; C_BTN2 = 0x26262du;
+        C_PH = 0x34343bu; C_REACTME = 0x2f281au; C_REACTFG = 0xf5a742u; C_THUMB = 0x3a3a42u;
+    } else {
+        C_RAIL = 0x1a1c1fu; C_SIDE = 0x1f2124u; C_PANEL = 0x1c1e21u; C_FEED = 0x202225u;
+        C_LINE = 0x55595eu; C_TEXT = 0xd2d5d8u; C_MUTED = 0x8b9096u; C_WHITE = 0xf2f3f5u;
+        C_ACC = 0x5865f2u; C_GREEN = 0x3ba55cu; C_RED = 0xe0393eu; C_DANGER = 0xc8363au;
+        C_GOLD = 0xd9a637u; C_SEL = 0x35383cu; C_HOV = 0x2a2d31u; C_MSGHOV = 0x26292cu;
+        C_MENT = 0x2e2c25u; C_INPUT = 0x1a1c1fu; C_MENU = 0x111214u; C_BTN2 = 0x383b40u;
+        C_PH = 0x3a3d42u; C_REACTME = 0x34374au; C_REACTFG = 0xc9cdfbu; C_THUMB = 0x45494eu;
+    }
+    img_set_anim_bg(C_FEED);                     /* прозрачность GIF/Lottie — под фон ленты */
+}
 
 /* Картинки (аватары, превью вложений) даёт img.c: клетки {символ ASCII, цвет символа, цвет фона}.
  * Пока картинки нет (качается, модуль выключен) — интерфейс рисует инициалы / рамку превью сам. */
@@ -1520,7 +1547,7 @@ static void hover_paint(void) {
                 switch (q->hv) {
                 case HV_ACC: c->bg = C_ACC; fg = C_WHITE; break;
                 case HV_RED: c->bg = C_DANGER; fg = C_WHITE; break;
-                case HV_MSG: if (c->bg == C_MENT) c->bg = 0x45412fu; else if (c->bg == C_FEED) c->bg = C_MSGHOV; break;
+                case HV_MSG: if (c->bg == C_MENT) c->bg = prefs()->opencode ? 0x4a3a20u : 0x45412fu; else if (c->bg == C_FEED) c->bg = C_MSGHOV; break;
                 case HV_UL: a |= AT_U; if (fg == C_MUTED) fg = C_WHITE; break;
                 case HV_PILL:
                     if (q->w >= 3 && (x == q->x || x == q->x + q->w - 1)) {
@@ -1732,13 +1759,21 @@ static void g_hbox(int x, int y, int w) {
 }
 /* Кнопка-плашка со скруглёнными концами; вернуть ширину. style: 0 вторичная, 1 главная, 2 опасная, 3 белая. */
 static int g_button(int x, int y, const char *t, int maxw, int style, int id) {
-    static const u32 bgs[] = { C_BTN2, C_ACC, C_DANGER, C_WHITE };
+    const u32 bgs[] = { C_BTN2, C_ACC, C_DANGER, C_WHITE };
     u32 fg = style == 3 ? 0x060607u : C_WHITE;
     int w = vw(t) + 4;
     if (w > maxw) w = maxw;
     if (w < 5) return 0;
-    g_pill(x, y, w, bgs[style & 3]);
-    g_text(x + 2, y, t, w - 4, fg, AT_B);
+    if (prefs()->opencode) {                     /* terminal opencode: квадратные скобки вместо скруглений */
+        u32 bg = bgs[style & 3];
+        g_rect(x, y, w, 1, bg);
+        g_ch(x, y, '[', style == 3 ? 0x060607u : C_MUTED, AT_B);
+        g_ch(x + w - 1, y, ']', style == 3 ? 0x060607u : C_MUTED, AT_B);
+        g_text(x + 2, y, t, w - 4, fg, AT_B);
+    } else {
+        g_pill(x, y, w, bgs[style & 3]);
+        g_text(x + 2, y, t, w - 4, fg, AT_B);
+    }
     hit_add(x, y, w, 1, A_BTN, id, 0, HV_PILL);
     return w;
 }
@@ -3337,6 +3372,23 @@ static int lk_any(int mi, const char *s, int uoff, int ulen, bool warn) {
     return k;
 }
 static void jump_to(u64 ch, u64 mid);
+static void invite_ui_code(const char *code);
+/* Ссылка-приглашение Discord (discord.gg/КОД, discord.com/invite/КОД, discordapp.com/invite/КОД и т.п.) -> код. */
+static bool invite_url_code(const char *u, char *code, size_t n) {
+    if (!u || !code || n < 2) return false;
+    const char *p = u;
+    while (*p == ' ' || *p == '\t' || *p == '<' || *p == '(') p++;
+    if (!strncmp(p, "https://", 8)) p += 8;
+    else if (!strncmp(p, "http://", 7)) p += 7;
+    if (!strncmp(p, "www.", 4)) p += 4;
+    static const char *const HOST[] = { "discord.gg/", "discord.com/invite/", "discordapp.com/invite/",
+                                        "ptb.discord.com/invite/", "canary.discord.com/invite/" };
+    bool ok = false;
+    for (size_t i = 0; i < sizeof HOST / sizeof *HOST; i++)
+        if (!strncmp(p, HOST[i], strlen(HOST[i]))) { ok = true; break; }
+    if (!ok) return false;
+    return invite_parse(p, code, n) && code[0];
+}
 /* https://(ptb.|canary.)discord(app).com/channels/<сервер|@me>/<канал>[/<сообщение>] — открыть у себя. */
 static bool discord_link(const char *u, u64 *ch, u64 *mid) {
     char h[96];
@@ -3365,6 +3417,11 @@ static void link_click(int k) {
     u[n] = 0;
     url_host(u, n, h, sizeof h);
     u64 dch = 0, dmid = 0;
+    char icode[64];
+    if (!lkt[k].warn && invite_url_code(u, icode, sizeof icode)) {   /* ссылка-приглашение: принять внутри Astra */
+        invite_ui_code(icode);
+        return;
+    }
     if (!lkt[k].warn && discord_link(u, &dch, &dmid)) {   /* №51: своя ссылка Discord — переход, не браузер */
         if (chan_find(dch) || O.demo) {
             if (dmid) jump_to(dch, dmid); else ui_open_channel(dch);
@@ -3425,6 +3482,16 @@ static int g_mdline(int x, int y, int mi, const char *s, size_t src, size_t off,
             } else if (!strncmp(s + p, "https://", 8) || !strncmp(s + p, "http://", 7)) {
                 size_t q = p;
                 while (q < le && s[q] != ' ') q++;
+                tok_kind = 4; tok_end = q;
+                bare_lk = lk_any(mi, s, (int)p, (int)(q - p), lk_warn(NULL, 0, s + p, q - p));
+            } else if (ws && (!strncmp(s + p, "discord.gg/", 11) || !strncmp(s + p, "discord.com/invite/", 19)
+                              || !strncmp(s + p, "www.discord.gg/", 15) || !strncmp(s + p, "www.discord.com/invite/", 23)
+                              || !strncmp(s + p, "discordapp.com/invite/", 22))) {
+                /* приглашение без схемы (как его пишут в чате): discord.gg/КОД — кликабельно */
+                size_t q = p;
+                while (q < le && s[q] != ' ' && s[q] != ')' && s[q] != '>' && s[q] != ']' && s[q] != '<'
+                       && s[q] != '"' && s[q] != '?' && s[q] != '#') q++;
+                while (q > p && (s[q - 1] == '.' || s[q - 1] == ',' || s[q - 1] == ';' || s[q - 1] == ':' || s[q - 1] == '!')) q--;
                 tok_kind = 4; tok_end = q;
                 bare_lk = lk_any(mi, s, (int)p, (int)(q - p), lk_warn(NULL, 0, s + p, q - p));
             }
@@ -4720,7 +4787,10 @@ static bool show_ram = true;                     /* №13: память в ст�
 #ifdef ASTRA_VIDEO
 /* кодер: имя автора трансляции — как в списке голосового канала (ник на сервере из VoiceState), иначе глобальное */
 static const char *wv_uname(u64 uid) {
-    for (int i = 0; i < S.nvs; i++) if (S.vs[i].user_id == uid && S.vs[i].name && *S.vs[i].name) return S.vs[i].name;
+    for (int i = 0; i < S.nvs; i++) if (S.vs[i].user_id == uid) {
+        const char *n = voice_state_name(&S.vs[i]);
+        if (n && *n && strcmp(n, "?")) return n;
+    }
     return user_name(uid);
 }
 #endif
@@ -5278,6 +5348,32 @@ static void draw_settings(int W, int H) {
             y += 2;
             g_texte(x, y, TR("PNG, JPEG или GIF до 256 КБ"), w, C_MUTED, 0);
         }
+        /* сохранённые аккаунты: переключение щелчком, [x] — удалить (текущий не удаляется) */
+        y += 2;
+        g_text(x, y, TR("АККАУНТЫ"), w, C_MUTED, AT_B);
+        y++;
+        int na = acct_count();
+        for (int i = 0; i < na && y < H - 3; i++) {
+            u64 aid = 0;
+            char anm[80] = "", aav[40] = "";
+            if (!acct_info(i, &aid, anm, sizeof anm, aav, sizeof aav)) continue;
+            bool cur = aid && aid == S.me_id;
+            if (cur) g_pill(x, y, w, C_SEL);
+            char line[140];
+            snprintf(line, sizeof line, "%s%s", anm[0] ? anm : TR("аккаунт"), cur ? TR(" (текущий)") : "");
+            g_text(x + 1, y, line, w - (cur ? 2 : 6), cur ? C_WHITE : C_TEXT, cur ? AT_B : 0);
+            if (!cur) {
+                g_texte(x + w - 4, y, "[x]", 3, C_RED, 0);
+                hit_add(x + w - 4, y, 3, 1, A_BTN, B_ACC_DEL, i, HV_RED);
+                hit_add(x, y, w - 4, 1, A_BTN, B_ACC_SW, i, HV_PILL);
+            }
+            y++;
+        }
+        if (na == 0) {
+            g_texte(x, y, O.demo || O.no_save ? TR("аккаунты не сохраняются") : TR("сохранённых аккаунтов пока нет"), w, C_MUTED, 0);
+            y++;
+        }
+        if (y < H - 1) g_button(x, y, TR("Добавить аккаунт"), w > 30 ? 30 : w, 0, B_ACC_ADD);
         break;
     }
     case SS_VOICE: {
@@ -5379,6 +5475,11 @@ static void draw_settings(int W, int H) {
         g_text(x, y, "ЯЗЫК / LANGUAGE", w, C_MUTED, AT_B);
         g_button(x, y + 1, g_lang_en ? "English  (Русский)" : "Русский  (English)", w, 0, B_LANG);
         y += 3;
+        g_text(x, y, TR("ИНТЕРФЕЙС"), w, C_MUTED, AT_B);
+        g_button(x, y + 1, prefs()->opencode ? TR("[x] Terminal opencode (новый)") : TR("[ ] Terminal opencode (новый)"), w, prefs()->opencode ? 1 : 0, B_OPENC);
+        g_text(x, y + 2, prefs()->opencode ? TR("включён новый: тёмный terminal, оранжевый акцент") : TR("включён старый: тёмный Discord-стиль"),
+               w, C_MUTED, 0);
+        y += 4;
         y += set_row(x, y, w, TR("ТЕМА"), TR("тёмная"), C_TEXT);
         g_text(x, y, TR("КАРТИНКИ"), w, C_MUTED, AT_B);   /* №71 */
         g_button(x, y + 1, img_click ? TR("[x] Загружать только по щелчку") : TR("[ ] Загружать только по щелчку"), w, img_click ? 1 : 0, B_IMGCLICK);
@@ -5553,7 +5654,7 @@ static void draw_settings(int W, int H) {
             }
             if (i == HK_PANIC) {
                 g_texte(x, y, TR("Три нажатия подряд за 1,5 с: окно исчезает из снимков экрана и трансляций (вам видно)."), w, C_MUTED, 0); y++;
-                g_texte(x, y, TR("Вернуть окно: снять «Скрывать окно от снимков экрана и трансляций» в настройках."), w, C_MUTED, 0); y++;
+                g_texte(x, y, TR("Вернуть окно: снять \"Скрывать окно от снимков экрана и трансляций\" в настройках."), w, C_MUTED, 0); y++;
                 g_texte(x, y, TR("Годятся F1..F12, Ctrl+буква, Esc/Tab/Enter или один символ."), w, C_MUTED, 0); y++;
             }
         }
@@ -6713,7 +6814,7 @@ static void cu_frame(int x, int y, int w, int h, u64 uid) {
 }
 /* Плитка участника: рамка (говорит — зелёная), кадр или аватар, строка имени. */
 static void cu_tile(int x, int y, const CamGrid *g, const VoiceState *v, bool cam, bool sp, int idx) {
-    const char *nm = v->name && *v->name ? v->name : user_name(v->user_id);
+    const char *nm = voice_state_name(v);
     u32 fr = sp ? C_GREEN : C_LINE;
     int a = sp ? AT_B : 0, ix = x + 1, iy = y + 1;
     g_ch(x, y, '+', fr, a); g_ch(x + g->tw - 1, y, '+', fr, a);
@@ -6869,7 +6970,7 @@ static void draw_voice_view(int x, int y, int w, int h, const Channel *c, const 
         int aw = 2 * lh, tile = aw + 6, per = w / tile, shown = k < per ? k : per;
         int x0 = x + (w - shown * tile) / 2;
         for (int i = 0; i < shown; i++) {
-            const char *nm = list[i]->name ? list[i]->name : user_name(list[i]->user_id);
+            const char *nm = voice_state_name(list[i]);
             bool sp = false;
             for (int q = 0; q < vs->nspeaking; q++) if (vs->speaking[q] == list[i]->user_id) sp = true;
             int tx = x0 + i * tile;
@@ -8147,6 +8248,18 @@ static void fm_set(FField *f, const char *v) { utf8_cpy(f->val, f->cap, v); f->o
 static bool fm_changed(const FField *f) { return f->kind == FF_TEXT ? fnv(f->val, strlen(f->val)) != f->oh : f->ch != f->och; }
 static void fm_mark(void) { for (int i = 0; i < FM.nf; i++) { FM.f[i].oh = fnv(FM.f[i].val, strlen(FM.f[i].val)); FM.f[i].och = FM.f[i].ch; } }
 static void fm_btn(const char *t, int id, int style) { if (FM.nb < 4) { FM.b[FM.nb].t = t; FM.b[FM.nb].id = id; FM.b[FM.nb].style = style; FM.nb++; } }
+/* Открыть карточку приглашения по коду (щелчок по ссылке в чате, аргумент запуска): запрос /invites/{code}
+ * и сразу окно «Вас пригласили на сервер» с кнопкой «Вступить на сервер». */
+static void invite_ui_code(const char *code) {
+    if (!code || !code[0]) return;
+    if (FM.id) fm_close(); else fm_reset();
+    invite_open(code);
+    FM.id = FM_JOINCARD;
+    snprintf(FM.title, sizeof FM.title, "%s", TR("Вас пригласили на сервер"));
+    fm_btn(TR("Отмена"), FB_CANCEL, 0); fm_btn(TR("Вступить на сервер"), FB_OK, 1);
+    FM.foc = 0;                                  /* вступление — только щелчком или Tab + пробел */
+    U.dirty = true;
+}
 static int pick_idx(const int *v, int n, int x) { int b = 0; for (int i = 0; i < n; i++) if (v[i] == x) b = i; return b; }
 /* значения прав выбранной цели из перезаписей канала */
 static int perm_row(const FField *f) { for (int k = 0; k < NPERM; k++) if (!strcmp(PERM_ROWS[k].n, f->label)) return k; return -1; }
@@ -8606,7 +8719,7 @@ static void draw_form(int W, int H) {
         }
         if (f->kind == FF_TRI) {
             g_texte(x, y, tr(f->label), iw - 20, foc ? C_WHITE : C_TEXT, foc ? AT_U : 0);
-            static const u32 tc[3] = { C_RED, C_MUTED, C_GREEN };
+            const u32 tc[3] = { C_RED, C_MUTED, C_GREEN };
             static const char *const ts[3] = { " x ", " / ", " v " };
             for (int k = 0; k < 3; k++) {
                 int bx = x + iw - 15 + k * 5;
@@ -9250,7 +9363,7 @@ static int draw_sidebar(int sx, int sw0, int H, const VoiceStatus *vs) {
             const VoiceState *v = NULL, *list[32];
             int k = voice_members(r->id, list, 32);
             for (int q = 0; q < k; q++) if (list[q]->user_id == r->user) v = list[q];
-            const char *nm = v && v->name ? v->name : user_name(r->user);
+            const char *nm = v ? voice_state_name(v) : user_name(r->user);
             float vol = voice_get_volume(r->user);
             char tail[48] = "";
             if (vol < 0.99f || vol > 1.01f) snprintf(tail, sizeof tail, "%d%%", (int)(vol * 100 + 0.5f));
@@ -11572,7 +11685,7 @@ static void render(void) {
         }
     }
     if (U.line.cap > (16u << 10)) buf_free(&U.line);
-    if (U.mlcap > 4096) { free(U.ml); U.ml = NULL; U.mlcap = 0; }
+    if (U.mlcap > 4096) { free(U.ml); U.ml = NULL; U.mlcap = 0; s_ml_hash = 0; s_ml_n = 0; }   /* иначе следующий кадр с тем же хешем читал бы пустой U.ml */
     i64 t_term = 0, t_fine = 0;
     if (!snap_out) {
         /* синхронный вывод: строки кадра, затем слои мелкой сетки кусками (буфер кадра — под куски) */
@@ -12884,6 +12997,9 @@ static void button(int id, int x, int y) {
     case B_ARCH_X: arch_view = 0; forum_close(); break;
     case B_FNEW: { const Channel *oc = chan_find(S.open_ch); if (oc) fm_open(FM_FPOST, oc->guild_id, oc->id); break; }
     case B_MEPROF: U.settings = false; U.full = true; fm_open(FM_MEPROF, 0, 0); break;
+    case B_ACC_ADD: account_add(); break;
+    case B_ACC_SW: account_switch(U.btn_arg); break;
+    case B_ACC_DEL: account_forget(U.btn_arg); break;
     case B_AVSET: avatar_pick(); break;
     case B_AVDEL: {
         char aerr[200] = "";
@@ -12900,6 +13016,14 @@ static void button(int id, int x, int y) {
         prefs_save();
         ui_notice("%s", prefs()->chatimg ? TR("картинки в чате включены (бета)") : TR("картинки в чате выключены"));
         U.dirty = true;
+        break;
+    case B_OPENC:                                    /* интерфейс terminal opencode: старый / новый */
+        prefs()->opencode = !prefs()->opencode;
+        prefs_save();
+        ui_theme_sync();
+        U.full = true;
+        U.dirty = true;
+        ui_notice("%s", TR(prefs()->opencode ? "интерфейс: terminal opencode" : "интерфейс: старый"));
         break;
     case B_SAVEPATH: if (s_save_path[0]) open_path_location(s_save_path); break;   /* папка сохранённого файла */
     case B_TM_X: tm_on = false; thread_members_close(); break;
@@ -14131,6 +14255,13 @@ void ui_tick(void) {
                 VoiceStatus v7;
                 voice_status(&v7);
                 if (v7.phase == VS_IDLE) wv_stop();
+                else if (!WV.cam && WS.phase != GW_FAILED) {   /* автор вышел из канала / LIVE снят — закрыть просмотр */
+                    const VoiceState *l7[32];
+                    int k7 = voice_members(v7.channel_id, l7, 32);
+                    bool has = false;
+                    for (int i = 0; i < k7; i++) if (l7[i]->user_id == WS.user && l7[i]->stream) has = true;
+                    if (!has) { ui_notice("%s", TR("трансляция завершена")); wv_stop(); }
+                }
             }
             if (WV.cam) {                        /* камера крупно: участник выключил камеру или звонок кончился */
                 VoiceStatus v7;
@@ -14324,7 +14455,59 @@ i64 ui_next_wake(void) {
     return t;
 }
 
+/* Смена аккаунта (main.c): всё состояние прошлой сессии в интерфейсе — прочь. Настройки остаются открытыми;
+ * новые серверы/каналы придут с READY, ui_on_ready откроет сохранённый S.open_ch (у нового аккаунта он 0). */
+void ui_account_switched(void) {
+    for (int i = 0; i < 16; i++) draft_drop(i);
+    buf_wipe(&U.draft);
+    in_clear();
+    U.mode = M_NORMAL; U.target = 0;
+    TB.n = 0;
+    MB.cid = 0; MB.top = 0;
+    FV.sel = FV.top = 0;
+    arch_view = 0;
+    U.sel_guild = 0; U.guild_scroll = 0;
+    U.sel_row = -1; U.row_scroll = 0;
+    U.row_free = U.guild_free = false;
+    U.sel_msg = -1; U.msg_scroll = 0; U.follow_sel = false; U.at_top = false;
+    U.ack_at = 0; U.last_typing_sent = 0;
+    U.loading = false; U.hist_state[0] = 0;
+    U.menu = false; U.menu_msg = 0; U.bar_msg = 0;
+    U.vchat_off = false; U.members_off = false;
+    U.fr_tab = U.fr_sel = U.fr_scroll = 0; U.fr_seen = false;
+    U.pick = false; U.pick_sel = 0; U.pick_q[0] = 0;
+    U.sq_edit = U.sr_open = U.sr_focus = false; U.sq[0] = 0; U.sr_sel = U.sr_scroll = 0;
+    U.card_uid = 0;
+    U.rp = RP_NONE; U.inbox_tab = 0; U.inbox_n = 0;
+    U.new_from = 0;
+    U.qs = false; U.qs_q[0] = 0; U.qs_sel = 0;
+    U.ep = false; U.ep_q[0] = 0; U.ep_msg = 0;
+    U.jump_seen = 0; U.moving = false;
+    U.menu_cid = 0; U.menu_vch = 0;
+    U.fwd_msg = 0; U.fwd_ch = 0;
+    U.eph_n = 0;
+    U.ac_hide = false; U.ac_sel = 0;
+    U.help = false; U.help_scroll = 0;
+    U.nrows = 0; U.sel_row = -1;
+    U.focus = F_MESSAGES;
+    U.full = true; U.dirty = true;
+}
+
+static bool ui_ready;                           /* ui_on_ready прошёл: можно открывать карточки */
+static char ui_pend_invite[64];                 /* отложенная ссылка-приглашение (до входа/готовности) */
+void ui_invite_request(const char *url) {
+    char code[64];
+    if (!url || !invite_parse_url(url, code, sizeof code) || !code[0]) return;
+    snprintf(ui_pend_invite, sizeof ui_pend_invite, "%s", code);
+    if (ui_ready && !LG.on && !O.cli) {
+        ui_pend_invite[0] = 0;
+        invite_ui_code(code);
+        U.full = true;
+        U.dirty = true;
+    }
+}
 void ui_on_ready(void) {
+    if (!O.demo && !O.no_save && S.me_id) acct_remember(S.me_id, S.me_name, user_avatar(S.me_id));   /* аккаунт — в список переключения */
     if (O.cli) { cli_on_ready(); return; }
     if (U.sel_guild > S.nguilds) U.sel_guild = 0;
     rebuild_rows();
@@ -14333,6 +14516,14 @@ void ui_on_ready(void) {
         S.open_ch = 0;
         open_channel(ch);
     } else S.open_ch = 0;
+    ui_ready = true;
+    if (!ui_pend_invite[0] && g_invite_url[0] && invite_parse_url(g_invite_url, ui_pend_invite, sizeof ui_pend_invite)) g_invite_url[0] = 0;
+    if (ui_pend_invite[0]) {
+        char code[64];
+        snprintf(code, sizeof code, "%s", ui_pend_invite);
+        ui_pend_invite[0] = 0;
+        invite_ui_code(code);
+    }
     U.dirty = true;
 }
 
@@ -14357,6 +14548,8 @@ static void ui_drop_file(const char *path) {
     U.dirty = true;
 }
 void ui_init(void) {
+    ui_ready = false;
+    ui_theme_sync();
     g_ui_drop = ui_drop_file;
 #ifdef ASTRA_VIDEO
     {   /* окно не попадает в чужой захват, только если так выбрано в настройках (по умолчанию снимки видят окно) */
@@ -14373,6 +14566,8 @@ void ui_init(void) {
     U.hx = U.hy = -1;
 }
 void ui_shutdown(void) {
+    ui_ready = false;
+    ui_pend_invite[0] = 0;
     vplay_shutdown();                            /* видео: остановить и стереть всё скачанное */
     ui_mem_shrink(true);                         /* выход: тяжёлые буферы (растры, пул превью) — вон до финала */
     buf_wipe(&LG.user); buf_wipe(&LG.pass); buf_wipe(&LG.code); buf_wipe(&LG.link);

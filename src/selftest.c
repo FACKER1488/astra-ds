@@ -910,6 +910,48 @@ static void t_mouse(void) {
         key(K_ESC, 0);
         check(ok && !on_screen("Пригласить друзей на"), "o+ — окно «Пригласить друзей на ...» с «Создать ссылку», Esc закрывает");
     }
+    {   /* ссылки-приглашения в сообщениях: щелчок открывает карточку внутри Astra, а не копирует ссылку */
+        static const char M1[] = "{\"id\":\"9777\",\"channel_id\":\"3001\",\"guild_id\":\"2000\",\"author\":{\"id\":\"1002\",\"username\":\"bob\",\"global_name\":\"Боб\"},"
+                                 "\"content\":\"вступай discord.gg/abc\",\"timestamp\":\"2023-02-01T22:20:00+00:00\",\"attachments\":[]}";
+        static const char M2[] = "{\"id\":\"9778\",\"channel_id\":\"3001\",\"guild_id\":\"2000\",\"author\":{\"id\":\"1002\",\"username\":\"bob\",\"global_name\":\"Боб\"},"
+                                 "\"content\":\"или https://discord.com/invite/abc\",\"timestamp\":\"2023-02-01T22:21:00+00:00\",\"attachments\":[]}";
+        static const char D1[] = "{\"id\":\"9777\",\"channel_id\":\"3001\"}", D2[] = "{\"id\":\"9778\",\"channel_id\":\"3001\"}";
+        cJSON *j1 = json_parse(M1, sizeof M1 - 1);
+        if (j1) store_event("MESSAGE_CREATE", j1);
+        json_done();
+        cJSON *j2 = json_parse(M2, sizeof M2 - 1);
+        if (j2) store_event("MESSAGE_CREATE", j2);
+        json_done();
+        bool a1 = click("discord.gg/abc") && on_screen("Вас пригласили на сервер") && scr_has(&cur, "Котики 2") && scr_has(&cur, "Вступить на сервер");
+        if (a1) key(K_ESC, 0);
+        bool a2 = a1 && !on_screen("Вас пригласили на сервер") && click("discord.com/invite/abc") && on_screen("Вас пригласили на сервер") && scr_has(&cur, "Котики 2");
+        if (a2) key(K_ESC, 0);
+        check(a1 && a2, "ссылка-приглашение в чате (discord.gg/КОД и https://discord.com/invite/КОД): щелчок открывает карточку «Вас пригласили на сервер», Esc закрывает");
+        bool q1 = (ui_invite_request("discord://-/invite/abc"), on_screen("Вас пригласили на сервер") && scr_has(&cur, "Котики 2"));
+        if (q1) key(K_ESC, 0);
+        bool q2 = q1 && !on_screen("Вас пригласили на сервер") && (ui_invite_request("https://discord.gg/abc"), on_screen("Вас пригласили на сервер") && scr_has(&cur, "Вступить на сервер"));
+        if (q2) key(K_ESC, 0);
+        check(q1 && q2, "входящая ссылка-приглашение (discord://, https://discord.gg/КОД): ui_invite_request открывает карточку вступления");
+        {   /* интерфейс terminal opencode: палитра переключается и возвращается */
+            bool was = prefs()->opencode;
+            prefs()->opencode = true; ui_theme_sync();
+            Scr so; scr_take(&so, 120, 34);
+            bool ocv = scr_bg_row(&so, 40, 80, 10, 0x151518u);
+            scr_free(&so);
+            prefs()->opencode = was; ui_theme_sync();
+            Scr sn; scr_take(&sn, 120, 34);
+            bool old = scr_bg_row(&sn, 40, 80, 10, 0x202225u);
+            scr_free(&sn);
+            check(ocv && old, "интерфейс terminal opencode: палитра меняется (тёмный фон) и возвращается старый вид");
+        }
+        cJSON *d1 = json_parse(D1, sizeof D1 - 1);
+        if (d1) store_event("MESSAGE_DELETE", d1);
+        json_done();
+        cJSON *d2 = json_parse(D2, sizeof D2 - 1);
+        if (d2) store_event("MESSAGE_DELETE", d2);
+        json_done();
+        ui_notice_clear();
+    }
     {   /* поиск: щелчок по «Поиск» в шапке -> строка поиска; текст, Enter -> панель результатов; Esc -> search_close */
         bool ok = click("Поиск");
         type("привет");
@@ -1209,6 +1251,7 @@ static void t_evil(void) {
 
 /* Утечки: 1000 переключений каналов/экранов/меню с отрисовкой — частная память не растёт. */
 static void t_leak(void) {
+    if (getenv("ST_SKIP_LEAK")) return;          /* разбор: пропустить долгий прогон утечек */
     Buf r = {0};
     for (int warm = 0; warm < 50; warm++) { key(K_F1, 0); key(K_F1, 0); ui_snapshot(120, 34, &r); buf_free(&r); }
     /* 30000 оборотов, порог 64 КБ (ревью 3): первые 10000 — прогрев (кэши интерфейса; разовые ступени кучи
@@ -1315,6 +1358,30 @@ static void t_memlist(void) {
     const char *w1 = "{\"t\":\"GUILD_MEMBER_LIST_UPDATE\",\"s\":5,\"op\":0,\"d\":{\"ops\":[],\"id\":\"everyone\",\"guild_id\":\"2000\",\"groups\":[]}}";
     const char *w2 = "{\"t\":\"GUILD_MEMBER_LIST_UPDATE\",\"s\":6,\"op\":0,\"d\":{\"ops\":[],\"id\":\"everyone\",\"guild_id\":\"20001\",\"groups\":[]}}";
     check(wanted(w1) && !wanted(w2), "список участников: отсев — событие своего сервера принято, чужого (и похожего id) — без разбора");
+
+    /* устаревший SYNC прежнего списка сразу после смены канала — мимо, иначе список навсегда серый */
+    ml_open(2000, 3003);                          /* #секретный: ожидается id по правам */
+    mlj_sync12(&b, "everyone");                   /* SYNC другого списка — не принимаем */
+    mlj_ev(&b);
+    check(ml_rows_held() == 0 && ml_total(3003) == -1 && !ml_row(1),
+          "список участников: устаревший SYNC другого списка после смены канала отброшен (не заклинивает список)");
+    mlj_sync12(&b, ml_test_list_id());            /* ожидаемый SYNC — принимается */
+    mlj_ev(&b);
+    check(ml_total(3003) == 12 && ml_rows_held() == 9 && ml_row(1) && ml_row(1)->id == 501,
+          "список участников: следом ожидаемый SYNC заполняет строки");
+    /* если Discord посчитал id иначе — после паузы принимаем иной SYNC, а ожидаемый id всё равно главнее */
+    ml_open(2000, 3001);
+    ml_open(2000, 3003);
+    g_clock_skew += 10000;
+    mlj_sync12(&b, "777777");
+    mlj_ev(&b);
+    bool alt = ml_total(3003) == 12 && ml_row(1) && ml_row(1)->id == 501;
+    mlj_sync12(&b, ml_test_list_id());
+    mlj_ev(&b);
+    bool alt2 = ml_total(3003) == 12 && ml_rows_held() == 9;
+    g_clock_skew -= 10000;
+    check(alt && alt2, "список участников: после паузы принимается SYNC с иным id (страховка), ожидаемый id его заменяет");
+    ml_open(2000, 3001);
 
     /* SYNC */
     mlj_sync12(&b, "everyone");
@@ -1572,7 +1639,7 @@ static void t_memlist(void) {
     size_t mb = ml_test_bytes();
     snprintf(w, sizeof w, "список участников: 300 строк (3 окна) — %.1f КБ модуля, частная +%.0f КБ; 6000 событий за %lld мс: %.0f -> %.0f КБ (рост после 1000)",
              mb / 1024.0, ((double)m1 - (double)m0) / 1024.0, (long long)(now_ms() - t0), mw / 1024.0, m2 / 1024.0);
-    check(full == 300 && mb < (96u << 10) && m1 < m0 + (256u << 10) && m2 < mw + (64u << 10) && ml_rows_held() <= 300, w);
+    check(full == 300 && mb < (96u << 10) && m1 < m0 + (384u << 10) && m2 < mw + (64u << 10) && ml_rows_held() <= 300, w);   /* запас на гранулы кучи Windows (300 строк ~270 КБ) */
     ml_close();
     check(ml_rows_held() == 0 && ml_total(3001) == -1 && !strcmp(user_name(10001), "?") && !user_avatar(10001), "список участников: ml_close — строк нет, имена/аватары списка недоступны");
     buf_free(&b);
@@ -1978,6 +2045,12 @@ static void t_wave2(void) {
     bool p5 = !invite_parse("https://evil.example/../x", code, sizeof code) && !invite_parse("discord.gg/a%2Fb", code, sizeof code) &&
               !invite_parse("", code, sizeof code) && !invite_parse("discord.gg/../../users/@me", code, sizeof code);
     check(p1 && p2 && p3 && p4 && p5, "приглашения: discord.gg/КОД, discord.com/invite/КОД, discordapp, КОД; мусор и пути — отказ");
+    bool p6 = invite_parse("discord://-/invite/Abc-9", code, sizeof code) && !strcmp(code, "Abc-9");
+    bool p7 = invite_parse("discord://invite/Qw1?x=1", code, sizeof code) && !strcmp(code, "Qw1");
+    bool p8 = invite_parse_url("https://discord.gg/abc", code, sizeof code) && !strcmp(code, "abc");
+    bool p9 = !invite_parse_url("abc", code, sizeof code) && !invite_parse_url("https://evil.example/discord.gg/x", code, sizeof code);
+    bool p10 = invite_parse_url("discord://-/invite/abc", code, sizeof code) && !strcmp(code, "abc");
+    check(p6 && p7 && p8 && p9 && p10, "приглашения: discord:// и discord://-/invite/ разбираются; аргумент запуска — только ссылка, не голый код");
     void invite_test_reset(void);
     invite_test_reset();
     invite_open("https://discord.gg/abc");
@@ -3822,6 +3895,40 @@ static void t_self_stream(void) {
     check(f3 && !c, "self_stream: поля нет -> stream false");
     check(!f4, "self_stream: выход из канала (channel_id null) убирает участника");
 }
+static void t_voice_names(void) {
+    ev("VOICE_STATE_UPDATE", "{\"guild_id\":\"2000\",\"channel_id\":\"3998\",\"user_id\":\"5151\",\"session_id\":\"y\","
+                             "\"self_mute\":false,\"self_deaf\":false,\"mute\":false,\"deaf\":false,\"self_stream\":true}");
+    const VoiceState *vs[64];
+    int n = voice_members(3998, vs, 64);
+    const VoiceState *v = NULL;
+    for (int i = 0; i < n; i++) if (vs[i]->user_id == 5151) v = vs[i];
+    check(v && (!v->name || strcmp(v->name, "?")) && !strcmp(voice_state_name(v), "?"),
+          "голос: неизвестное имя не замораживается как «?» (name=NULL, voice_state_name -> «?»)");
+    check(v && v->stream, "голос: VOICE_STATE_UPDATE self_stream:true -> stream");
+    ev("GUILD_MEMBERS_CHUNK", "{\"guild_id\":\"2000\",\"members\":[{\"user\":{\"id\":\"5151\",\"username\":\"nick5151\","
+                              "\"global_name\":\"Ник\",\"avatar\":\"0123456789abcdef0123456789abcdef\"},\"nick\":\"Серверный ник\"}]}");
+    n = voice_members(3998, vs, 64); v = NULL;
+    for (int i = 0; i < n; i++) if (vs[i]->user_id == 5151) v = vs[i];
+    check(v && v->name && !strcmp(v->name, "Серверный ник") && !strcmp(voice_state_name(v), "Серверный ник"),
+          "голос: GUILD_MEMBERS_CHUNK (op 8) обновляет ник участника");
+    check(user_avatar(5151) && !strcmp(user_avatar(5151), "0123456789abcdef0123456789abcdef"),
+          "голос: GUILD_MEMBERS_CHUNK приносит аватар (иконка перестаёт быть случайным квадратом)");
+    ev("GUILD_MEMBER_UPDATE", "{\"guild_id\":\"2000\",\"user\":{\"id\":\"5151\",\"username\":\"nick5151\",\"global_name\":\"Ник2\"},"
+                              "\"nick\":\"Новый ник\",\"roles\":[]}");
+    check(v && !strcmp(voice_state_name(v), "Новый ник"), "голос: GUILD_MEMBER_UPDATE другого участника обновляет ник");
+    ev("STREAM_DELETE", "{\"stream_key\":\"guild:2000:3998:5151\",\"reason\":\"stream_ended\"}");
+    check(v && !v->stream, "голос: STREAM_DELETE снимает LIVE у автора потока (без VOICE_STATE_UPDATE)");
+    ev("VOICE_STATE_UPDATE", "{\"guild_id\":\"2000\",\"channel_id\":\"3998\",\"user_id\":\"5151\",\"session_id\":\"y\","
+                             "\"self_mute\":false,\"self_deaf\":false,\"mute\":false,\"deaf\":false,\"self_stream\":true}");
+    ev("STREAM_DELETE", "{\"stream_key\":\"guild:2000:3999:5151\",\"reason\":\"stream_ended\"}");
+    check(v && v->stream, "голос: STREAM_DELETE с другим каналом не снимает LIVE");
+    store_streams_clear();
+    check(v && !v->stream, "голос: store_streams_clear снимает LIVE у всех");
+    ev("VOICE_STATE_UPDATE", "{\"guild_id\":\"2000\",\"channel_id\":null,\"user_id\":\"5151\",\"session_id\":\"y\"}");
+    bool found = false;
+    vs_stream_of(3998, 5151, &found);
+    check(!found, "голос: выход участника из канала убирает VoiceState");
+}
 #ifdef ASTRA_VIDEO
 static void t_gowatch(void) {
     bool d = O.demo;
@@ -3864,11 +3971,11 @@ static void t_gowatch(void) {
     ev("STREAM_DELETE", "{\"stream_key\":\"guild:2000:3010:55\",\"reason\":\"stream_ended\"}");
     golive_wstate(&w);
     golive_state(&g);
-    check(w.phase == GW_FAILED && !strcmp(w.err, "трансляция завершена"), "просмотр: STREAM_DELETE -> GW_FAILED «трансляция завершена»");
+    check(w.phase == GW_OFF && !w.user && !w.err[0], "просмотр: STREAM_DELETE (stream_ended) закрывает панель (GW_OFF)");
     check(g.phase == GL_WAIT_SERVER && !g.err[0], "просмотр: STREAM_DELETE зрителя не останавливает свою трансляцию");
     golive_stop();
     golive_wstate(&w);
-    check(w.phase == GW_FAILED, "своя трансляция остановлена — состояние зрителя прежнее");
+    check(w.phase == GW_OFF, "своя трансляция остановлена — состояние зрителя прежнее");
     golive_unwatch();
     golive_wstate(&w);
     check(w.phase == GW_OFF && !w.err[0] && !w.user, "просмотр: golive_unwatch -> GW_OFF, ошибка и автор стёрты");
@@ -3890,6 +3997,9 @@ static void t_gowatch(void) {
     ev("STREAM_SERVER_UPDATE", "{\"stream_key\":\"call:3500:78\",\"endpoint\":\"c-fra01.discord.media:443\",\"token\":\"t3\"}");
     golive_wstate(&w);
     check(w.phase == GW_CONNECTING, "просмотр: после переключения события нового автора работают");
+    ev("STREAM_DELETE", "{\"stream_key\":\"call:3500:78\",\"reason\":\"stream_full\"}");
+    golive_wstate(&w);
+    check(w.phase == GW_FAILED && !strcmp(w.err, "трансляция переполнена"), "просмотр: STREAM_DELETE (stream_full) -> GW_FAILED с причиной");
     ok = golive_watch(2000, 3010, 55, err, sizeof err);   /* с call — снова на сервер */
     ev("STREAM_SERVER_UPDATE", "{\"stream_key\":\"guild:2000:3010:55\",\"endpoint\":\"c-ams01.discord.media:443\",\"token\":\"tok\"}");
     golive_wstate(&w);
@@ -3920,6 +4030,7 @@ int selftest_img_limits(void) {
 }
 
 int selftest(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);            /* строки не теряются, если проверка падает посреди прогона */
     term_puts("Astra DS --selftest\n");
     ui_lang_init(0);                            /* проверки — по русскому интерфейсу, независимо от языка системы */
     { const char *ra = getenv("ST_REALAUDIO"); g_audio_fake = !(ra && !strcmp(ra, "1")); }   /* микрофон не открывать без явной просьбы */
@@ -3999,6 +4110,7 @@ int selftest(void) {
     { int ui_cam_selftest(void (*ck)(bool ok, const char *what)); term_puts("\n  камера: интерфейс (дизайнер):\n"); ui_cam_selftest(check); }
 #endif
     term_puts("\n  self_stream (тестировщик):\n"); t_self_stream();
+    term_puts("\n  имена в голосе и снятие LIVE:\n"); t_voice_names();
     term_puts("\n  очередь 1:\n");          t_queue1();
     term_puts("\n  реакции и пересылка (store):\n"); t_rv_fwd();
     term_puts("\n  поиск:\n");               t_search();

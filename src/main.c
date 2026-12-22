@@ -568,10 +568,11 @@ static void loop_once(i64 deadline) {
 
 /* Discord не принял сохранённый токен (4004 / 401): удалить его из хранилища и памяти, сбросить модель,
  * открыть то же окно входа (без выхода); после входа — снова gateway. Неблокирующе: состояние в цикле. */
-static bool relog_on;
+static bool relog_on, relog_add;                 /* relog_add: вход открыт кнопкой «Добавить аккаунт» */
 static void relogin_start(void) {
     gw_stop();
     voice_leave();
+    relog_add = false;
     if (!O.no_save && !O.demo) cred_delete();   /* в демо (проверка) хранилище не трогаем */
     secret_set("", 0);                          /* затереть токен в закреплённой памяти */
     store_reset();
@@ -585,11 +586,62 @@ static void relogin_step(void) {
     if (g_auth_failed && !O.cli && !relog_on && (!O.demo || getenv("MC_TEST_RELOGIN"))) relogin_start();
     if (!relog_on || ui_login_active()) return;
     relog_on = false;
+    bool add = relog_add;
+    relog_add = false;
     login_finish();
     if (O.demo) { demo_load(); ui_on_ready(); return; }   /* проверка: вход в демо «удался» */
-    if (!secret_token()) { g_quit = true; return; }        /* окно входа закрыто — выход */
+    if (!secret_token()) {                                /* окно входа закрыто — выход */
+        if (add && cred_load()) {                         /* добавление отменено: вернуть прежний аккаунт */
+            store_reset();
+            ui_account_switched();
+            gw_start();
+            ui_dirty();
+        } else g_quit = true;
+        return;
+    }
+    if (!O.no_save) cred_save();                          /* активный токен — в "token" */
     gw_start();
     ui_dirty();
+}
+
+/* ---- несколько аккаунтов: переключение, добавление, удаление (кнопки в настройках, ui.c) ---- */
+void account_switch(int i) {
+    if (O.demo || O.cli) return;
+    if (!acct_switch(i)) { ui_notice("%s", ui_tr("Не удалось переключить аккаунт: токен недоступен")); return; }
+    if (!O.no_save) cred_save();
+    gw_forget();                                          /* сессия прежнего аккаунта не переиспользуется */
+    voice_leave();
+    g_auth_failed = false;
+    relog_on = false;
+    relog_add = false;
+    store_reset();
+    ui_account_switched();
+    gw_start();
+    ui_dirty();
+}
+void account_add(void) {
+    if (O.demo) { ui_notice("%s", ui_tr("В демо-режиме аккаунты не сохраняются")); return; }
+    if (O.no_save) { ui_notice("%s", ui_tr("Запуск с --no-save: аккаунты не сохраняются")); return; }
+    if (O.cli || relog_on) return;
+    if (S.me_id) acct_remember(S.me_id, S.me_name, user_avatar(S.me_id));   /* текущий — в сохранённые */
+    gw_forget();
+    voice_leave();
+    g_auth_failed = false;
+    store_reset();
+    ui_account_switched();
+    secret_set("", 0);
+    if (!login_init()) { g_quit = true; return; }
+    ui_login_begin(false);
+    relog_on = true;
+    relog_add = true;
+}
+void account_forget(int i) {
+    u64 id = 0;
+    char nm[80] = "", av[40] = "";
+    if (O.demo) return;
+    if (!acct_info(i, &id, nm, sizeof nm, av, sizeof av)) return;
+    if (id == S.me_id) { ui_notice("%s", ui_tr("Текущий аккаунт удалить нельзя")); return; }
+    if (acct_forget(i)) ui_dirty();
 }
 
 /* ---------- --shot: снимок окна в --demo без показа окна (для дизайнера) ----------
@@ -609,6 +661,7 @@ static void relogin_step(void) {
  * fine, hover, wheelup/wheeldown, up/down/left/right/home/end/pgup/pgdn/tab/btab/esc/enter/f1;
  * набор текста, сочетания, щелчки и прочие клавиши (голос F2..F12, удаление) отклоняются. */
 static int exit_rc;
+char g_invite_url[1024];                        /* ссылка-приглашение из аргументов запуска */
 static bool shot_text;                          /* --shot-text: рядом со снимком .txt — текст сетки (стенд тестировщика) */
 static void shot_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Текст сетки (без SGR) в файл ПУТЬ.txt вместо .bmp — только по явному флагу --shot-text. */
@@ -867,6 +920,7 @@ int main(int argc, char **argv) {
     int mic_gain_cli = -1;                       /* --mic-gain: поверх сохранённой громкости */
     const char *vlesstest = NULL, *shot = NULL, *shot_keys = NULL;
     int hold = 0, lang_force = -1;
+    char inv_code[64];
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = NULL;
         if (arg_is(a, "--demo", NULL)) O.demo = true;
@@ -957,6 +1011,10 @@ int main(int argc, char **argv) {
         else if (arg_is(a, "--imptest", NULL)) return impcurl_selftest();
         else if (arg_is(a, "--headlogin", NULL)) return headlogin_main();
         else if (arg_is(a, "--livetest", NULL)) { g_wake = wake_new(); voice_init(); return selftest_live(); }
+        else if (!g_invite_url[0] && invite_parse_url(a, inv_code, sizeof inv_code)) {
+            /* ссылка-приглашение Discord аргументом (переход по ссылке, ярлык, второй экземпляр) */
+            snprintf(g_invite_url, sizeof g_invite_url, "%s", a);
+        }
         else { term_puts(USAGE); return strcmp(a, "--help") && strcmp(a, "-h") ? 2 : 0; }
     }
     win_log("args parsed: autostarted=%d tray=%d minimized=%d demo=%d cli=%d",
@@ -994,6 +1052,7 @@ int main(int argc, char **argv) {
     if (!secret_init()) { term_puts(ui_tr("не удалось выделить защищённую память\n")); return 1; }
     if (O.logout) {
         cred_delete();
+        acct_forget_all();                      /* сохранённые аккаунты — тоже */
         vless_forget();
         keyring_delete("startup");               /* «больше не спрашивать» — тоже */
         keyring_delete("voice");                 /* настройки голоса */

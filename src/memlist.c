@@ -17,6 +17,7 @@
 #define ML_MAXOPS 64                             /* операций в одном событии (обычно 1..3) */
 #define ML_MAXITEMS (ML_WIN * 3)                 /* элементов в одном SYNC */
 #define ML_GAP    250                            /* мс между переподписками (прокрутка колесом) */
+#define ML_GRACE  4000                           /* мс: после смены канала чужой (устаревший) SYNC ждём ожидаемый id */
 
 typedef struct { int idx; MemRow r; } MLRow;
 static struct {
@@ -26,6 +27,7 @@ static struct {
     int sub[3], nsub;                            /* подписанные окна (номера по 100), sub[0] == 0 */
     bool pend;                                   /* нужно отправить подписку (демо — синтетический SYNC) */
     i64 sent_at;
+    i64 opened;                                  /* когда открыт новый список (ml_open) */
     MLRow *rows; int n, cap;                     /* участники по возрастанию idx */
     struct { u64 id; int count; } g[ML_MAXG]; int ng;
     int total, online, members;
@@ -239,11 +241,16 @@ static void ml_event(const cJSON *d) {
     const cJSON *ops = jget(d, "ops"), *o;
     if (!cJSON_IsArray(ops)) return;
     if (strcmp(id, ML.lid)) {
-        /* Чужой список: принимаем только SYNC и только ожидаемого id (или первого после смены канала:
-         * вдруг вычисление id по правам разошлось с Discord). Иначе — мимо, ничего не трогаем. */
+        /* Чужой список. Принимаем только SYNC: ожидаемый id (или текущий принятый — например, страховка
+         * после ML_GRACE) — всегда; иной id — только первым после смены канала и только спустя ML_GRACE:
+         * устаревший SYNC прежнего списка, пришедший сразу после смены, иначе навсегда заклинил бы список
+         * (новый SYNC с ожидаемым id потом отбрасывался бы, строки оставались серыми заглушками). */
         bool sync = false;
         cJSON_ArrayForEach(o, ops) { const char *t = jstr(o, "op"); if (t && !strcmp(t, "SYNC")) sync = true; }
-        if (!sync || (ML.lid[0] && strcmp(id, ML.want))) return;
+        if (!sync) return;
+        if (ML.lid[0]) {
+            if (strcmp(id, ML.want) && strcmp(id, ML.lid)) return;
+        } else if (strcmp(id, ML.want) && now_ms() - ML.opened < ML_GRACE) return;
         if (ML.n) ml_remove_at(0, ML.n);
         snprintf(ML.lid, sizeof ML.lid, "%s", id);
     }
@@ -327,6 +334,7 @@ void ml_open(u64 gid, u64 cid) {
     ML.sub[0] = 0;
     ML.nsub = 1;
     ML.pend = true;
+    ML.opened = now_ms();
 }
 void ml_view(int first, int last) {
     if (!ML.gid) return;

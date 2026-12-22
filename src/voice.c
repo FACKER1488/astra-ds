@@ -2962,7 +2962,7 @@ int voice_selftest(void (*check)(bool ok, const char *what)) {
         s.dec = opus_decoder_create(48000, 2, &e);
         s.fifo = xmalloc(FIFO_FRAMES * 2 * sizeof(int16_t));
         s.pcm = xmalloc(5760 * 2 * sizeof(int16_t));
-        int16_t *fr = xcalloc(FRAME * 2, sizeof(int16_t));
+        int16_t *fr = xcalloc(3 * FRAME * 2, sizeof(int16_t));   /* ниже fifo_push до 3*FRAME кадров */
         for (int i = 0; i < FRAME; i++) fr[i * 2] = fr[i * 2 + 1] = (int16_t)(8000 * sin(2 * 3.14159265358979 * 440 * i / 48000.0));
         int32_t *acc = xcalloc(9600 * 2, sizeof *acc);
         s.quiet = true;                          /* без PLC: чистый недобор — как после обрыва сети */

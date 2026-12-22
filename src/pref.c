@@ -33,7 +33,8 @@ void win_log(const char *fmt, ...);              /* plat_win.c: журнал о�
 
 static AppPrefs PR = { .tray = true, .close_tray = true, .sound = true,
                        .autostart = true, .start_hidden = true, .notify = NOTIFY_PLAIN,
-                       .photo = 1, .media = true, .stickopt = false, .stickheavy = true, .chatimg = false, .hwdec = true };
+                       .photo = 1, .media = true, .stickopt = false, .stickheavy = true, .chatimg = false, .hwdec = true,
+                       .opencode = false };
 static bool loaded;                             /* настройки прочитаны: изменения сохраняются */
 
 AppPrefs *prefs(void) { return &PR; }
@@ -301,6 +302,7 @@ static void prefs_parse(const char *s) {
                 else if (!strcmp(key, "stickheavy") && num_val(val, &v)) PR.stickheavy = v;
                 else if (!strcmp(key, "chatimg") && num_val(val, &v)) PR.chatimg = v;
                 else if (!strcmp(key, "hwdec") && num_val(val, &v)) PR.hwdec = v;
+                else if (!strcmp(key, "opencode") && num_val(val, &v)) PR.opencode = v;
                 else if (!strncmp(key, "hk_", 3) && *val) {
                     for (int i = 0; i < HK_N; i++)
                         if (!strcmp(key + 3, HK_ID[i])) {
@@ -326,10 +328,10 @@ void prefs_load(void) {
 void prefs_save(void) {
     if (!loaded) return;                         /* --demo, --no-save: значения только в памяти */
     char *b = xmalloc(APP_CAP);
-    int k = snprintf(b, APP_CAP, APP_HEAD "tray=%d\nclose=%d\nsound=%d\nautostart=%d\nstart=%d\nnotify=%d\nphoto=%d\nmedia=%d\nstickopt=%d\nstickheavy=%d\nchatimg=%d\nhwdec=%d\n",
+    int k = snprintf(b, APP_CAP, APP_HEAD "tray=%d\nclose=%d\nsound=%d\nautostart=%d\nstart=%d\nnotify=%d\nphoto=%d\nmedia=%d\nstickopt=%d\nstickheavy=%d\nchatimg=%d\nhwdec=%d\nopencode=%d\n",
                      PR.tray ? 1 : 0, PR.close_tray ? 1 : 0, PR.sound ? 1 : 0,
                      PR.autostart ? 1 : 0, PR.start_hidden ? 1 : 0, PR.notify, PR.photo, PR.media ? 1 : 0, PR.stickopt ? 1 : 0,
-                     PR.stickheavy ? 1 : 0, PR.chatimg ? 1 : 0, PR.hwdec ? 1 : 0);
+                     PR.stickheavy ? 1 : 0, PR.chatimg ? 1 : 0, PR.hwdec ? 1 : 0, PR.opencode ? 1 : 0);
     for (int i = 0; i < HK_N && k > 0 && (size_t)k < APP_CAP - 80; i++) {
         char c[48];
         combo_text(&HK[i], c, sizeof c);
@@ -352,6 +354,7 @@ void prefs_apply(void) {
     O.tray = PR.tray && !O.no_tray;
     notify_set(PR.notify);
     img_photo_apply();                           /* картинки: включены/выключены настройкой */
+    if (!O.cli) ui_theme_sync();                 /* палитра интерфейса: старый / terminal opencode */
     /* реестр автозапуска сверяем с настройкой при каждом запуске (и --logout его не трогает:
      * запуск с Windows — свойство машины, а не аккаунта; паника стирает отдельно) */
     if (!O.demo && !O.no_save && !O.logout) plat_autostart_apply(PR.autostart);
@@ -484,6 +487,16 @@ int prefs_selftest(void (*check)(bool ok, const char *what)) {
         prefs_parse(APP_HEAD "hwdec=1\n");
         check(PR.hwdec, "pref: аппаратное декодирование включается"); if (!PR.hwdec) st |= 1;
         PR.hwdec = was;
+        n0++;
+    }
+    {   /* интерфейс terminal opencode: по умолчанию старый, включается записью opencode=1 */
+        bool was = PR.opencode;
+        PR.opencode = false;
+        prefs_parse(APP_HEAD "opencode=1\n");
+        check(PR.opencode, "pref: интерфейс terminal opencode включается"); if (!PR.opencode) st |= 1;
+        prefs_parse(APP_HEAD "opencode=0\n");
+        check(!PR.opencode, "pref: интерфейс terminal opencode выключается (старый)"); if (PR.opencode) st |= 1;
+        PR.opencode = was;
         n0++;
     }
     hk_reset();                                  /* проверки меняли сочетания — вернуть по умолчанию */

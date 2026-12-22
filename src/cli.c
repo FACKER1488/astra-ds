@@ -126,7 +126,7 @@ static const char *guild_name(u64 gid) {
     Guild *g = guild_find(gid);
     return g && g->name ? g->name : NULL;
 }
-static const char *vs_name(const VoiceState *v) { return v->name ? v->name : user_name(v->user_id); }
+static const char *vs_name(const VoiceState *v) { return voice_state_name(v); }
 
 /* Сравнение без учёта регистра (латиница и кириллица); prefix — q лишь начало name. */
 static u32 fold(u32 c) {
