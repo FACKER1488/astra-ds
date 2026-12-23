@@ -4029,6 +4029,60 @@ int selftest_img_limits(void) {
     return fails ? 1 : 0;
 }
 
+/* Несколько аккаунтов: переключение в хранилище и вытеснение при переполнении.
+ * Хранилище уже тестовое (keyring_test_mode из rem_selftest): записи идут в astra-ds/selftest-acct*. */
+static void t_accounts(void) {
+    char keep[300] = "";
+    const char *tok0 = secret_token();
+    if (tok0) snprintf(keep, sizeof keep, "%s", tok0);
+    if (!secret_vless_area(&(size_t){0})) secret_init();
+    bool demo0 = O.demo;
+    O.demo = false;
+    acct_forget_all();
+    static const char TA[] = "selftest-account-token-A";
+    static const char TB[] = "selftest-account-token-B";
+    secret_set(TA, sizeof TA - 1);
+    bool a = acct_remember(910001, "Аккаунт A", "");
+    secret_set(TB, sizeof TB - 1);
+    bool b = acct_remember(910002, "Аккаунт B", "av.png");
+    u64 id0 = 0, id1 = 0;
+    char nm[80] = "", av[40] = "";
+    bool l0 = acct_info(0, &id0, nm, sizeof nm, av, sizeof av);
+    bool l1 = acct_info(1, &id1, nm, sizeof nm, av, sizeof av);
+    check(a && b && acct_count() == 2 && l0 && l1 && id0 == 910002 && id1 == 910001,
+          "аккаунты: два сохранённых, свежий сверху");
+    bool sw = acct_switch(1);
+    check(sw && secret_token() && !strcmp(secret_token(), TA) &&
+          acct_info(0, &id0, NULL, 0, NULL, 0) && id0 == 910001,
+          "аккаунты: переключение подставляет токен выбранного и поднимает его в начало");
+    acct_forget_all();
+    bool all = true;
+    for (int k = 0; k < 7; k++) {
+        char tk[40];
+        snprintf(tk, sizeof tk, "selftest-account-token-%d", k);
+        secret_set(tk, strlen(tk));
+        if (!acct_remember(920000 + (u64)k, "Аккаунт", "")) all = false;
+    }
+    int n = acct_count();
+    bool uniq = n == 6;
+    u64 top = 0;
+    for (int k = 0; k < n; k++) {
+        u64 x = 0;
+        acct_info(k, &x, NULL, 0, NULL, 0);
+        if (k == 0) top = x;
+        for (int j = 0; j < k; j++) {
+            u64 y = 0;
+            acct_info(j, &y, NULL, 0, NULL, 0);
+            if (x == y) uniq = false;
+        }
+    }
+    check(all && uniq && top == 920006,
+          "аккаунты: при переполнении (7-й) вытесняется самый старый, остаётся 6");
+    acct_forget_all();
+    O.demo = demo0;
+    if (keep[0]) secret_set(keep, strlen(keep)); else secret_set("", 0);
+}
+
 int selftest(void) {
     setvbuf(stdout, NULL, _IONBF, 0);            /* строки не теряются, если проверка падает посреди прогона */
     term_puts("Astra DS --selftest\n");
@@ -4133,6 +4187,8 @@ int selftest(void) {
     login_selftest(check);
     term_puts("\n  напоминания (rem.c, тестовое хранилище):\n");
     rem_selftest(check);
+    term_puts("\n  несколько аккаунтов (тестовое хранилище):\n");
+    t_accounts();
     t_voice_life();
     t_arena();
     term_puts("\n  READY: отсев полей:\n");  t_ready_slim();

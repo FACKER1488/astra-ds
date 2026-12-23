@@ -13478,7 +13478,7 @@ static void mouse(const Key *k) {
     if (U.settings) {                            /* настройки: разделы и кнопки */
         if (!h || k->button != 1) return;
         if (h->act == A_SETSEC) { hk_capture = -1; U.set_sec = h->arg; }   /* «Горячие клавиши» — настоящий раздел */
-        else if (h->act == A_BTN) button(h->sub, h->x, h->y);
+        else if (h->act == A_BTN) { U.btn_arg = h->arg; button(h->sub, h->x, h->y); }   /* arg нужен кнопкам списка аккаунтов */
         else if (h->act == A_DEV) dev_step(h->sub, h->arg);
         return;
     }

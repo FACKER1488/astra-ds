@@ -189,6 +189,7 @@ bool acct_remember(u64 id, const char *name, const char *avatar) {
             acct_entry(slot, old);
             keyring_delete(old);
             g_nacct--;
+            idx = -1;                                    /* новый аккаунт: сдвиг и добавление — как для нового */
         }
     }
     char ent[16];
