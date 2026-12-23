@@ -956,12 +956,12 @@ static u32 C_THUMB   = 0x45494eu;
 void ui_theme_sync(void) {
     bool oc = prefs()->opencode;
     if (oc) {
-        C_RAIL = 0x0b0b0du; C_SIDE = 0x111114u; C_PANEL = 0x0e0e11u; C_FEED = 0x151518u;
-        C_LINE = 0x2e2e34u; C_TEXT = 0xe4e4e7u; C_MUTED = 0x8b8b93u; C_WHITE = 0xfafafau;
+        C_RAIL = 0x09090bu; C_SIDE = 0x101014u; C_PANEL = 0x0d0d10u; C_FEED = 0x151518u;
+        C_LINE = 0x35353fu; C_TEXT = 0xe6e6eau; C_MUTED = 0x8f8f99u; C_WHITE = 0xfcfcfdu;
         C_ACC = 0xf5a742u; C_GREEN = 0x7fd88fu; C_RED = 0xe06c75u; C_DANGER = 0xc9525cu;
-        C_GOLD = 0xd9a65au; C_SEL = 0x2a2a31u; C_HOV = 0x202027u; C_MSGHOV = 0x1c1c21u;
-        C_MENT = 0x2b2417u; C_INPUT = 0x0e0e11u; C_MENU = 0x0b0b0eu; C_BTN2 = 0x26262du;
-        C_PH = 0x34343bu; C_REACTME = 0x2f281au; C_REACTFG = 0xf5a742u; C_THUMB = 0x3a3a42u;
+        C_GOLD = 0xd9a65au; C_SEL = 0x2e2822u; C_HOV = 0x221e19u; C_MSGHOV = 0x1c1916u;
+        C_MENT = 0x33270eu; C_INPUT = 0x0c0c0fu; C_MENU = 0x0b0b0eu; C_BTN2 = 0x282830u;
+        C_PH = 0x36363fu; C_REACTME = 0x332a1au; C_REACTFG = 0xf5a742u; C_THUMB = 0x4a3f2cu;
     } else {
         C_RAIL = 0x1a1c1fu; C_SIDE = 0x1f2124u; C_PANEL = 0x1c1e21u; C_FEED = 0x202225u;
         C_LINE = 0x55595eu; C_TEXT = 0xd2d5d8u; C_MUTED = 0x8b9096u; C_WHITE = 0xf2f3f5u;
@@ -1755,9 +1755,34 @@ static void g_uline(int x, int y, int w) {
 /* Рамка ASCII в строку: '+' + '-'... + '+' (верх или низ коробки). */
 static void g_hbox(int x, int y, int w) {
     if (w < 2) return;
+    if (prefs()->opencode) {                     /* terminal opencode: углы акцентом */
+        g_ch(x, y, '+', C_ACC, AT_B);
+        for (int i = x + 1; i < x + w - 1; i++) g_ch(i, y, '-', C_LINE, 0);
+        g_ch(x + w - 1, y, '+', C_ACC, AT_B);
+        return;
+    }
     g_ch(x, y, '+', C_LINE, 0);
     for (int i = x + 1; i < x + w - 1; i++) g_ch(i, y, '-', C_LINE, 0);
     g_ch(x + w - 1, y, '+', C_LINE, 0);
+}
+/* terminal opencode: рамка панели-окна (углы '+' акцентом, стороны '|', горизонт '-'). */
+static void oc_frame(int x, int y, int w, int h) {
+    if (w < 2 || h < 2) return;
+    for (int i = 1; i < w - 1; i++) {
+        g_ch(x + i, y, '-', C_LINE, 0);
+        g_ch(x + i, y + h - 1, '-', C_LINE, 0);
+    }
+    for (int j = 1; j < h - 1; j++) {
+        g_ch(x, y + j, '|', C_LINE, 0);
+        g_ch(x + w - 1, y + j, '|', C_LINE, 0);
+    }
+    g_ch(x, y, '+', C_ACC, AT_B); g_ch(x + w - 1, y, '+', C_ACC, AT_B);
+    g_ch(x, y + h - 1, '+', C_ACC, AT_B); g_ch(x + w - 1, y + h - 1, '+', C_ACC, AT_B);
+}
+/* terminal opencode: плашка-чип (акцентный фон, тёмный жирный текст). */
+static void oc_badge(int x, int y, int w, const char *t) {
+    g_rect(x, y, w, 1, C_ACC);
+    g_ctext(x, y, w, t, 0x0b0b0du, AT_B);
 }
 /* Кнопка-плашка со скруглёнными концами; вернуть ширину. style: 0 вторичная, 1 главная, 2 опасная, 3 белая. */
 static int g_button(int x, int y, const char *t, int maxw, int style, int id) {
@@ -1769,7 +1794,7 @@ static int g_button(int x, int y, const char *t, int maxw, int style, int id) {
     if (prefs()->opencode) {                     /* terminal opencode: квадратные скобки, акцент — тёмный текст */
         u32 bg = bgs[style & 3];
         u32 ofg = style == 1 ? 0x0b0b0du : fg;
-        u32 obr = style == 1 ? 0x0b0b0du : style == 3 ? 0x060607u : C_MUTED;
+        u32 obr = style == 1 ? 0x0b0b0du : style == 2 ? 0x2a0c0eu : style == 3 ? 0x060607u : C_MUTED;
         g_rect(x, y, w, 1, bg);
         g_ch(x, y, '[', obr, AT_B);
         g_ch(x + w - 1, y, ']', obr, AT_B);
@@ -1815,12 +1840,11 @@ static void g_card(int ax, int ay, int aw, int ah, int ytop, const char *const *
     if (dim) g_dim(ax, ay, aw, ah);
     ovl_cut(left, top, bwid, bh);
     u32 ut = bg_at(left, top), ub = bg_at(left, top + bh - 1);
-    g_rect(left, top, bwid, bh, C_FEED);
-    if (prefs()->opencode) {                     /* terminal opencode: рамка +---+ как в терминале */
-        for (int i = 1; i < bwid - 1; i++) { g_ch(left + i, top, '-', C_LINE, 0); g_ch(left + i, top + bh - 1, '-', C_LINE, 0); }
-        for (int j = 1; j < bh - 1; j++) { g_ch(left, top + j, '|', C_LINE, 0); g_ch(left + bwid - 1, top + j, '|', C_LINE, 0); }
-        g_ch(left, top, '+', C_LINE, AT_B); g_ch(left + bwid - 1, top, '+', C_LINE, AT_B);
-        g_ch(left, top + bh - 1, '+', C_LINE, AT_B); g_ch(left + bwid - 1, top + bh - 1, '+', C_LINE, AT_B);
+    bool oc = prefs()->opencode;
+    g_rect(left, top, bwid, bh, oc ? C_MENU : C_FEED);
+    if (oc) {                                    /* terminal opencode: окно-диалог в рамке, заголовок с '>' */
+        oc_frame(left, top, bwid, bh);
+        g_ch(left + 2, top + 1, '>', C_ACC, AT_B);
     } else {
         g_round_corners(left, top, bwid, bh, 0, ut);
         g_round_corners(left, top + bh - 1, bwid, bh, bh - 1, ub);
@@ -4808,9 +4832,16 @@ static const char *wv_uname(u64 uid) {
 static int draw_status(int x0, int x1, int y) {
     /* Строка состояния — последняя: заливаем её целиком фоном слева, иначе правый край
      * оставался клеткой bg=0 и в кадре вспыхивал темой #313338. */
-    u32 sbg = prefs()->opencode ? C_PANEL : bg_at(x0, y);
+    bool oc = prefs()->opencode;
+    u32 sbg = oc ? C_PANEL : bg_at(x0, y);
     g_rect(x0, y, x1 - x0, 1, sbg ? sbg : C_FEED);
     int x = x0, left = x1 - x0 - (x1 >= U.gw ? 1 : 0);
+    if (oc && left >= 24) {                      /* terminal opencode: приглашение '>_' слева в строке состояния */
+        g_rect(x, y, 4, 1, C_ACC);
+        g_ctext(x, y, 4, ">_", 0x0b0b0du, AT_B);
+        x += 4; left -= 4;
+        g_ch(x++, y, ' ', C_MUTED, 0); left--;
+    }
     bool ram = show_ram && left >= 40;           /* №13: место под память — справа, подсказки короче */
     if (ram) left -= 11;
 #ifdef ASTRA_VIDEO
@@ -4891,7 +4922,7 @@ static int draw_status(int x0, int x1, int y) {
         size_t tl = strlen(t);                    /* мини-анимация: хвост «...» -> 0..3 точки */
         if (tl >= 3 && !strcmp(t + tl - 3, "...")) t[tl - 3 + (size_t)((now_ms() / 1200) % 4)] = 0;
         int xs = x;
-        st_seg(&x, y, &left, t, C_TEXT, 0, 0);
+        st_seg(&x, y, &left, t, oc ? C_ACC : C_TEXT, 0, 0);
         g_fgset(xs + 2, y, vw(S.typing[0].name), C_WHITE, AT_B);
         st_seg(&x, y, &left, "   ", C_MUTED, 0, 0);
     }
@@ -4905,7 +4936,11 @@ static int draw_status(int x0, int x1, int y) {
     if (ram) {                                   /* №13: память процесса справа в строке состояния */
         char rm[24];
         snprintf(rm, sizeof rm, TR("%.1f МБ"), (double)plat_private_bytes() / (1024.0 * 1024.0));
-        g_rtext(x1 - 2, y, rm, 10, C_MUTED, 0);
+        if (oc) {
+            char rb[32];
+            snprintf(rb, sizeof rb, "[%s]", rm);
+            g_rtext(x1 - 2, y, rb, 11, C_MUTED, 0);
+        } else g_rtext(x1 - 2, y, rm, 10, C_MUTED, 0);
     }
     return x;
 }
@@ -5167,14 +5202,24 @@ static void draw_menu(int ax, int ay, int aw, int ah) {
     ovl_cut(x0, y0, bw, bh);
     Qr_menu_x = x0; Qr_menu_y = y0; Qr_menu_w = bw; Qr_menu_h = bh;   /* диагностика: что налезло на меню */
     u32 ut = bg_at(x0, y0), ub = bg_at(x0, y0 + bh - 1);
+    bool oc = prefs()->opencode;
     g_rect(x0, y0, bw, bh, C_MENU);
-    g_round_corners(x0, y0, bw, bh, 0, ut);
-    g_round_corners(x0, y0 + bh - 1, bw, bh, bh - 1, ub);
+    if (oc) {
+        oc_frame(x0, y0, bw, bh);
+        g_rect(x0 + 1, y0, 4, 1, C_ACC);
+        g_ctext(x0 + 1, y0, 4, "MENU", 0x0b0b0du, AT_B);
+    } else {
+        g_round_corners(x0, y0, bw, bh, 0, ut);
+        g_round_corners(x0, y0 + bh - 1, bw, bh, bh - 1, ub);
+    }
     hit_add(x0, y0, bw, bh, A_BLOCK, 0, 0, 0);
     for (int i = 0; i < n; i++) {
         int y = y0 + 1 + i;
         if (i == U.menu_sel) g_pill(x0 + 1, y, bw - 2, dg[i] ? C_DANGER : C_ACC);
-        g_text(x0 + 3, y, nm[i], iw, i == U.menu_sel ? C_WHITE : dg[i] ? C_RED : C_TEXT, 0);
+        if (oc && i == U.menu_sel) {
+            g_ch(x0 + 2, y, '>', dg[i] ? 0xfafafau : 0x0b0b0du, AT_B);
+            g_text(x0 + 4, y, nm[i], iw, dg[i] ? 0xfafafau : 0x0b0b0du, AT_B);
+        } else g_text(x0 + 3, y, nm[i], iw, i == U.menu_sel ? C_WHITE : dg[i] ? C_RED : C_TEXT, 0);
         hit_add(x0 + 1, y, bw - 2, 1, A_MENU, (u8)ids[i], 0, dg[i] ? HV_RED : HV_ACC);
     }
 }
@@ -6080,11 +6125,27 @@ static void draw_tabs(int x0, int x1) {
         int w = vw(t) + 5;
         if (x + w > x1) { g_text(x, 0, "...", x1 - x, C_MUTED, 0); break; }
         bool on = c->id == S.open_ch;
-        g_pill(x, 0, w, on ? C_SEL : C_RAIL);
-        g_texte(x + 1, 0, t, w - 4, on ? C_WHITE : C_MUTED, on ? AT_B : 0);
-        hit_add(x, 0, w - 3, 1, A_TAB, 0, i, HV_PILL);
-        g_text(x + w - 2, 0, "x", 1, C_MUTED, 0);
-        hit_add(x + w - 3, 0, 3, 1, A_TAB, 1, i, HV_RED);
+        if (prefs()->opencode) {                 /* terminal opencode: активная вкладка — акцентная плашка с '>' */
+            if (on) {
+                g_rect(x, 0, w, 1, C_ACC);
+                g_ch(x, 0, '>', 0x0b0b0du, AT_B);
+                g_texte(x + 1, 0, t, w - 4, 0x0b0b0du, AT_B);
+            } else {
+                g_rect(x, 0, w, 1, C_SIDE);
+                g_ch(x, 0, '[', C_MUTED, AT_B);
+                g_ch(x + w - 1, 0, ']', C_MUTED, AT_B);
+                g_texte(x + 1, 0, t, w - 4, C_MUTED, 0);
+            }
+            hit_add(x, 0, w - 3, 1, A_TAB, 0, i, HV_PILL);
+            g_text(x + w - 2, 0, "x", 1, on ? 0x0b0b0du : C_MUTED, on ? AT_B : 0);
+            hit_add(x + w - 3, 0, 3, 1, A_TAB, 1, i, HV_RED);
+        } else {
+            g_pill(x, 0, w, on ? C_SEL : C_RAIL);
+            g_texte(x + 1, 0, t, w - 4, on ? C_WHITE : C_MUTED, on ? AT_B : 0);
+            hit_add(x, 0, w - 3, 1, A_TAB, 0, i, HV_PILL);
+            g_text(x + w - 2, 0, "x", 1, C_MUTED, 0);
+            hit_add(x + w - 3, 0, 3, 1, A_TAB, 1, i, HV_RED);
+        }
         x += w + 1;
     }
 }
@@ -6613,9 +6674,10 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
     int y = H - 2 - ex;
     bool ask = U.mode == M_DELETE || U.mode == M_VLOFF, vlink = U.mode == M_VLINK, file = U.mode == M_FILE;
     bool act = U.focus == F_INPUT || ask;
+    bool oci = prefs()->opencode;
     for (int r = 0; r <= ex; r++) {
         g_rect(cx + 2, y + r, cw - 4, 1, C_INPUT);
-        g_ch(cx + 1, y + r, r == 0 && prefs()->opencode ? '>' : '|', r == 0 && prefs()->opencode ? C_ACC : C_LINE, r == 0 && prefs()->opencode ? AT_B : 0);
+        g_ch(cx + 1, y + r, r == 0 && oci ? '>' : '|', oci ? C_ACC : C_LINE, r == 0 && oci ? AT_B : 0);
         g_ch(cx + cw - 2, y + r, '|', C_LINE, 0);
     }
     int ix = cx + 5, right = cx + cw - 3;        /* текст до значков справа */
@@ -6978,6 +7040,25 @@ static void draw_voice_view(int x, int y, int w, int h, const Channel *c, const 
     int blk = lh + (lh ? 1 : 0) + 6;               /* логотип, промежуток, название, подпись, промежуток, кнопка 3 строки */
     int top = y + (h - blk) / 2;
     if (top < y) top = y;
+    if (prefs()->opencode) {                       /* terminal opencode: карточка голосового канала в рамке */
+        const char *hint0 = k ? "" : TR("Сейчас в голосовом чате никого нет");
+        int iw = vw(lab);
+        if (vw(hint0) > iw) iw = vw(hint0);
+        if (lw > iw) iw = lw;
+        if (k) { int tile = 2 * lh + 6; int need = (k < w / tile ? k : w / tile) * tile; if (need > iw) iw = need; }
+        const char *bt0 = here ? TR("Отключиться") : TR("Присоединиться к голосовому каналу");
+        if (vw(bt0) > iw) iw = vw(bt0);
+        int pw2 = iw + 8;
+        if (pw2 > w - 2) pw2 = w - 2;
+        int ph2 = blk + 3;
+        if (ph2 <= h - 1 && pw2 >= 20) {
+            int bx0 = x + (w - pw2) / 2, by0 = y + (h - 1 - ph2) / 2 + (h - 1 - ph2) % 2;
+            if (by0 < y) by0 = y;
+            g_rect(bx0, by0, pw2, ph2, C_PANEL);
+            oc_frame(bx0, by0, pw2, ph2);
+            top = by0 + 1;
+        }
+    }
     if (k) {
         /* участники плитками: круглый аватар 6x3 и имя */
         int aw = 2 * lh, tile = aw + 6, per = w / tile, shown = k < per ? k : per;
@@ -7099,8 +7180,15 @@ static bool friends_screen(void) { return !U.settings && !U.help && U.sel_guild 
 /* Кнопка-плашка в строке друга справа (x_end — клетка после неё); вернуть x начала. */
 static int fr_btn(int x_end, int y, const char *t, u32 fg, int sub, int arg, int tip) {
     int w = vw(t) + 4, x = x_end - w;
-    g_pill(x, y, w, C_RAIL);
-    g_text(x + 2, y, t, w - 4, fg, AT_B);
+    if (prefs()->opencode) {                     /* terminal opencode: [ кнопка ] в рамке */
+        g_rect(x, y, w, 1, C_BTN2);
+        g_ch(x, y, '[', C_LINE, AT_B);
+        g_ch(x + w - 1, y, ']', C_LINE, AT_B);
+        g_text(x + 2, y, t, w - 4, fg, AT_B);
+    } else {
+        g_pill(x, y, w, C_RAIL);
+        g_text(x + 2, y, t, w - 4, fg, AT_B);
+    }
     hit_add(x, y, w, 1, A_FRIEND, sub, arg, HV_PILL);
     if (tip) U.hit[U.nhit - 1].tip = (u8)tip;
     return x;
@@ -7129,23 +7217,44 @@ static void rq_answer(int ci, bool ok) {
 }
 static int rq_btn(int x_end, int y, const char *t, u32 fg, int sub, int arg) {
     int w = vw(t) + 4, x = x_end - w;
-    g_pill(x, y, w, C_RAIL);
-    g_text(x + 2, y, t, w - 4, fg, AT_B);
+    if (prefs()->opencode) {
+        g_rect(x, y, w, 1, C_BTN2);
+        g_ch(x, y, '[', C_LINE, AT_B);
+        g_ch(x + w - 1, y, ']', C_LINE, AT_B);
+        g_text(x + 2, y, t, w - 4, fg, AT_B);
+    } else {
+        g_pill(x, y, w, C_RAIL);
+        g_text(x + 2, y, t, w - 4, fg, AT_B);
+    }
     hit_add(x, y, w, 1, A_BTN, sub, arg, HV_PILL);
     return x;
 }
 static void draw_requests(int cx, int cw, int H) {
     int ix[64];
     int nr = rq_list(0, ix, 64), ns = rq_list(1, ix, 64);
-    g_text(cx + 2, 0, "?!", 2, C_MUTED, AT_B);
-    int x = cx + 5 + g_text(cx + 5, 0, TR("Запросы на общение"), cw - 8, C_WHITE, AT_B) + 2;
+    bool ocrq = prefs()->opencode;
+    int x;
     char t[64];
+    if (ocrq) {
+        g_rect(cx, 0, cw, 1, C_PANEL);
+        oc_badge(cx + 1, 0, 4, "?!");
+        x = cx + 6;
+        x += g_text(x, 0, TR("Запросы на общение"), cw - (x - cx) - 2, C_WHITE, AT_B) + 2;
+    } else {
+        g_text(cx + 2, 0, "?!", 2, C_MUTED, AT_B);
+        x = cx + 5 + g_text(cx + 5, 0, TR("Запросы на общение"), cw - 8, C_WHITE, AT_B) + 2;
+    }
     for (int tb = 0; tb < 2; tb++) {
         snprintf(t, sizeof t, "%s %d", tb ? TR("Спам") : TR("Запросы"), tb ? ns : nr);
         int w = vw(t) + 2;
         if (x + w > cx + cw - 2) break;
-        if (RQ.tab == tb) g_pill(x, 0, w, C_SEL);
-        g_text(x + 1, 0, t, w - 2, RQ.tab == tb ? C_WHITE : C_MUTED, AT_B);
+        if (ocrq) {
+            if (RQ.tab == tb) { g_rect(x, 0, w, 1, C_ACC); g_text(x + 1, 0, t, w - 2, 0x0b0b0du, AT_B); }
+            else { g_rect(x, 0, w, 1, C_SIDE); g_text(x + 1, 0, t, w - 2, C_MUTED, AT_B); }
+        } else {
+            if (RQ.tab == tb) g_pill(x, 0, w, C_SEL);
+            g_text(x + 1, 0, t, w - 2, RQ.tab == tb ? C_WHITE : C_MUTED, AT_B);
+        }
         hit_add(x, 0, w, 1, A_BTN, B_RQTAB, tb, HV_PILL);
         x += w + 1;
     }
@@ -7174,10 +7283,12 @@ static void draw_friends(int cx, int cw, int H) {
     for (int i = 0; i < nrl; i++) if (rl[i].type == REL_IN) nin++;
     bool foc = U.focus == F_MESSAGES;
     /* шапка: oo Друзья | В сети  Все  Ожидание (1)  Заблокированные  (Добавить в друзья) */
+    bool ocf = prefs()->opencode;
+    if (ocf) g_rect(cx, 0, cw, 1, C_PANEL);
     int x = cx + 1;
-    x += g_text(x, 0, "oo", 2, C_MUTED, AT_B) + 1;
+    x += g_text(x, 0, "oo", 2, ocf ? C_ACC : C_MUTED, AT_B) + 1;
     x += g_text(x, 0, TR("Друзья"), 8, C_WHITE, AT_B) + 1;
-    g_ch(x, 0, '|', C_LINE, 0);
+    g_ch(x, 0, ocf ? '#' : '|', ocf ? C_ACC : C_LINE, ocf ? AT_B : 0);
     x += 2;
     char nb[12];
     snprintf(nb, sizeof nb, "%d", nin > 99 ? 99 : nin);
@@ -7199,8 +7310,13 @@ static void draw_friends(int cx, int cw, int H) {
         g_text(x, 0, "<", 1, C_TEXT, AT_B);
         hit_add(x, 0, 1, 1, A_FRTAB, 0, (t + 3) % 4, HV_UL);
         x += 2;
-        g_pill(x, 0, w, C_SEL);
-        g_texte(x + 1, 0, tr(tabs[t]), w - 2 - bw, C_WHITE, AT_B | (foc ? AT_U : 0));
+        if (ocf) {
+            g_rect(x, 0, w, 1, C_ACC);
+            g_texte(x + 1, 0, tr(tabs[t]), w - 2 - bw, 0x0b0b0du, AT_B | (foc ? AT_U : 0));
+        } else {
+            g_pill(x, 0, w, C_SEL);
+            g_texte(x + 1, 0, tr(tabs[t]), w - 2 - bw, C_WHITE, AT_B | (foc ? AT_U : 0));
+        }
         if (bw) { g_pill(x + w - bw, 0, bw, C_RED); g_text(x + w - bw + 1, 0, nb, bw - 2, C_WHITE, AT_B); }
         x += w + 1;
         g_text(x, 0, ">", 1, C_TEXT, AT_B);
@@ -7212,15 +7328,20 @@ static void draw_friends(int cx, int cw, int H) {
         int bw = i == 2 && nin ? vw(nb) + 3 : 0, w = vw(tr(tabs[i])) + 2 + bw;
         if (x + w > cx + cw - 1) break;
         bool on = i == U.fr_tab;
-        if (on) g_pill(x, 0, w, C_SEL);
-        g_text(x + 1, 0, tr(tabs[i]), w - 2 - bw, on ? C_WHITE : C_MUTED, AT_B | (on && foc ? AT_U : 0));
+        if (ocf) {
+            if (on) { g_rect(x, 0, w, 1, C_ACC); g_text(x + 1, 0, tr(tabs[i]), w - 2 - bw, 0x0b0b0du, AT_B | (foc ? AT_U : 0)); }
+            else g_text(x + 1, 0, tr(tabs[i]), w - 2 - bw, C_MUTED, AT_B);
+        } else {
+            if (on) g_pill(x, 0, w, C_SEL);
+            g_text(x + 1, 0, tr(tabs[i]), w - 2 - bw, on ? C_WHITE : C_MUTED, AT_B | (on && foc ? AT_U : 0));
+        }
         if (bw) { g_pill(x + w - bw, 0, bw, C_RED); g_text(x + w - bw + 1, 0, nb, bw - 2, C_WHITE, AT_B); }
         hit_add(x, 0, w, 1, A_FRTAB, 0, i, HV_PILL);
         x += w + 1;
     }
     if (x + 20 <= cx + cw) {
         g_pill(x, 0, 19, C_GREEN);
-        g_text(x + 1, 0, TR("Добавить в друзья"), 17, C_WHITE, AT_B);
+        g_text(x + 1, 0, TR("Добавить в друзья"), 17, ocf ? 0x07150bu : C_WHITE, AT_B);
         hit_add(x, 0, 19, 1, A_BTN, B_ADDFRIEND, 0, HV_PILL);
         U.hit[U.nhit - 1].tip = T_FRTAB;
         x += 20;
@@ -7284,7 +7405,11 @@ static void draw_friends(int cx, int cw, int H) {
         const Relation *r = &rl[i];
         for (int q = lx; q < lx + lw; q++) g_ch(q, y, '-', 0x3f4147u, 0);
         bool sel = foc && U.fr_scroll + k == U.fr_sel;
-        if (sel) { g_pill(lx, y + 1, lw, C_HOV); g_rect(lx + 1, y + 2, lw - 2, 1, C_HOV); }
+        if (ocf) {
+            for (int q = lx; q < lx + lw; q++) g_ch(q, y, '+', C_LINE, 0);
+            for (int q = lx + 1; q < lx + lw - 1; q++) g_ch(q, y, '-', C_LINE, 0);
+            if (sel) { g_pill(lx, y + 1, lw, C_SEL); g_rect(lx, y + 1, 1, 2, C_ACC); }
+        } else if (sel) { g_pill(lx, y + 1, lw, C_HOV); g_rect(lx + 1, y + 2, lw - 2, 1, C_HOV); }
         hit_add(lx, y + 1, lw, 2, A_FRIEND, FA_ROW, i, HV_MSG);
         for (int r2 = 0; r2 < 2; r2++) { g_avatar(lx + 1, y + 1 + r2, 4, 2, r2, r->id, NULL); strip_part(G_MEMB, lx + 1, y + 1 + r2, 4, 2, r2, PK_AVR, r->id); }
         if (r->type == REL_FRIEND) g_cap(fine_on ? lx + 5 : lx + 4, y + 2, 'o', status_col(r->status), bg_at(lx + 5, y + 2));
@@ -7656,12 +7781,19 @@ static void draw_qs(int W, int H) {
     g_dim(0, 0, W, H);
     ovl_cut(0, 0, W, H);
     u32 ut = bg_at(px, py), ub = bg_at(px, py + bh - 1);
-    g_rect(px, py, bw, bh, C_FEED);
-    g_round_corners(px, py, bw, bh, 0, ut);
-    g_round_corners(px, py + bh - 1, bw, bh, bh - 1, ub);
+    bool ocq = prefs()->opencode;
+    g_rect(px, py, bw, bh, ocq ? C_MENU : C_FEED);
+    if (ocq) {
+        oc_frame(px, py, bw, bh);
+        oc_badge(px + 2, py + 1, 4, ">_");
+        g_text(px + 7, py + 1, U.fwd_msg ? TR("Переслать в...") : TR("Куда отправимся?"), bw - 10, C_WHITE, AT_B);
+    } else {
+        g_round_corners(px, py, bw, bh, 0, ut);
+        g_round_corners(px, py + bh - 1, bw, bh, bh - 1, ub);
+        g_text(px + 3, py + 1, U.fwd_msg ? TR("Переслать в...") : TR("Куда отправимся?"), bw - 6, C_WHITE, AT_B);
+    }
     hit_add(0, 0, W, H, A_BLOCK, 0, 0, 0);
-    g_text(px + 3, py + 1, U.fwd_msg ? TR("Переслать в...") : TR("Куда отправимся?"), bw - 6, C_WHITE, AT_B);
-    g_pill(px + 2, py + 2, bw - 4, C_RAIL);
+    g_pill(px + 2, py + 2, bw - 4, ocq ? C_INPUT : C_RAIL);
     int fw = bw - 8, qw = vw(U.qs_q), skip = qw > fw - 1 ? qw - (fw - 1) : 0, acc = 0, used = 0;
     for (const char *p = U.qs_q; *p; ) {
         u32 c;
@@ -7678,7 +7810,7 @@ static void draw_qs(int W, int H) {
     for (int k = 0; k < rows && k < n; k++) {
         int y = py + 4 + k;
         bool s = k == U.qs_sel;
-        if (s) g_pill(px + 2, y, bw - 4, C_SEL);
+        if (s) g_pill(px + 2, y, bw - 4, ocq ? C_ACC : C_SEL);
         char lab[96], t[160];
         const char *right = "";
         if (it[k].kind == 1) {
@@ -7695,8 +7827,9 @@ static void draw_qs(int W, int H) {
             if (chan_unread(c) || c->mentions) g_ch(px + 3, y, '*', C_WHITE, AT_B);
         }
         int rw = vw(right) < (bw - 10) / 2 ? vw(right) : (bw - 10) / 2;
-        g_texte(px + 5, y, t, bw - 10 - rw - 1, s ? C_WHITE : C_TEXT, AT_B);
-        g_rtext(px + bw - 4, y, right, rw, C_MUTED, 0);
+        if (ocq && s) g_ch(px + 3, y, '>', 0x0b0b0du, AT_B);
+        g_texte(px + 5, y, t, bw - 10 - rw - 1, ocq && s ? 0x0b0b0du : s ? C_WHITE : C_TEXT, AT_B);
+        g_rtext(px + bw - 4, y, right, rw, ocq && s ? 0x2a1c08u : C_MUTED, 0);
         hit_add(px + 2, y, bw - 4, 1, A_QS, 0, k, HV_PILL);
     }
     g_text(px + 3, py + bh - 2, U.fwd_msg ? TR("Up/Down выбор  Enter переслать  Esc отмена") : TR("Up/Down выбор  Enter открыть  Esc закрыть"), bw - 6, C_MUTED, 0);
@@ -9479,7 +9612,7 @@ static int draw_sidebar(int sx, int sw0, int H, const VoiceStatus *vs) {
             if (ids[i] == B_CAM && cu_on()) on = true;
 #endif
             g_pill(x, y + 2, bw, on ? C_ACC : C_BTN2);
-            g_ctext(x, y + 2, bw, ic[i], C_TEXT, AT_B);
+            g_ctext(x, y + 2, bw, ic[i], prefs()->opencode && on ? 0x0b0b0du : C_TEXT, AT_B);
             hit_add(x, y + 2, bw, 1, A_BTN, ids[i], 0, HV_PILL);
             U.hit[U.nhit - 1].tip = (u8)tips[i];
         }
@@ -9657,6 +9790,8 @@ static void wv_rbtn(int *right, const char *t, int style, int id, int tip) {   /
 }
 static void draw_watch(int x, int w, int H) {
     g_rect(x, 0, w, H, C_FEED);
+    bool ocw = prefs()->opencode;
+    if (ocw) g_rect(x, 0, w, 1, C_PANEL);
     WV.n = wv_sources(WV.su, WV.sk, 8);
     bool narrow = w < 72;
     u64 who = WV.cam ? WV.cam : WS.user;
@@ -9675,7 +9810,8 @@ static void draw_watch(int x, int w, int H) {
         wv_rbtn(&right, narrow ? "-" : "[-]", 0, B_WATCH_VDN, T_WVOL);
     }
     char *nm = san(wv_uname(who), true);
-    g_text(x + 1, 0, "[>]", 3, C_MUTED, AT_B);
+    if (ocw) oc_badge(x, 0, 4, "[>]");
+    else g_text(x + 1, 0, "[>]", 3, C_MUTED, AT_B);
     int px = x + 5;
     px += g_texte(px, 0, nm, right - px - 5, C_WHITE, AT_B) + 1;
     free(nm);
@@ -9781,8 +9917,14 @@ static void draw_main(int W, int H) {
                 if (oc) {
                     char lab[96];
                     chan_label(oc, lab, sizeof lab);
-                    g_text(px + 1, 0, oc->type == CH_DM ? "@" : "#", 1, C_MUTED, AT_B);
-                    g_texte(px + 3, 0, lab, chw - 8, C_WHITE, AT_B);
+                    if (prefs()->opencode) {
+                        g_rect(px, 0, chw, 1, C_PANEL);
+                        oc_badge(px + 1, 0, 4, oc->type == CH_DM ? "@" : "#");
+                        g_texte(px + 6, 0, lab, chw - 11, C_WHITE, AT_B);
+                    } else {
+                        g_text(px + 1, 0, oc->type == CH_DM ? "@" : "#", 1, C_MUTED, AT_B);
+                        g_texte(px + 3, 0, lab, chw - 8, C_WHITE, AT_B);
+                    }
                     g_icon_btn(px + chw - 3, 0, "x", C_TEXT, B_CHATX, T_CHATX);
                     g_uline(px, 0, chw);
                     draw_chat(px, chw, H, oc, true);
@@ -9822,8 +9964,15 @@ static void draw_main(int W, int H) {
         int vw0 = cw - chw;
         char lab[96];
         chan_label(oc, lab, sizeof lab);
-        g_text(cx + 1, 0, "<)", 2, C_MUTED, AT_B);
-        g_texte(cx + 4, 0, lab, vw0 - 12, C_WHITE, AT_B | (U.focus == F_MESSAGES ? AT_U : 0));
+        bool ocv = prefs()->opencode;
+        if (ocv) {
+            g_rect(cx, 0, vw0, 1, C_PANEL);
+            oc_badge(cx + 1, 0, 4, "<)");
+            g_texte(cx + 6, 0, lab, vw0 - 14, C_WHITE, AT_B | (U.focus == F_MESSAGES ? AT_U : 0));
+        } else {
+            g_text(cx + 1, 0, "<)", 2, C_MUTED, AT_B);
+            g_texte(cx + 4, 0, lab, vw0 - 12, C_WHITE, AT_B | (U.focus == F_MESSAGES ? AT_U : 0));
+        }
         if (!chw) { g_icon_btn(cx + vw0 - 4, 0, "[#]", C_TEXT, B_CHATX, T_CHATX); U.hit[U.nhit - 1].tip = T_NONE; }
         g_uline(cx, 0, vw0);
         draw_voice_view(cx, 1, vw0, chw ? H - 1 : H - 2, oc, &vs);
@@ -9832,8 +9981,14 @@ static void draw_main(int W, int H) {
             for (int y = 0; y < H; y++) g_ch(px, y, '|', C_LINE, 0);
             px++; chw--;
             g_rect(px, 0, chw, H, C_FEED);
-            g_text(px + 1, 0, "#", 1, C_MUTED, AT_B);
-            g_texte(px + 3, 0, lab, chw - 8, C_WHITE, AT_B);
+            if (ocv) {
+                g_rect(px, 0, chw, 1, C_PANEL);
+                oc_badge(px + 1, 0, 4, "#");
+                g_texte(px + 6, 0, lab, chw - 11, C_WHITE, AT_B);
+            } else {
+                g_text(px + 1, 0, "#", 1, C_MUTED, AT_B);
+                g_texte(px + 3, 0, lab, chw - 8, C_WHITE, AT_B);
+            }
             g_icon_btn(px + chw - 3, 0, "x", C_TEXT, B_CHATX, T_CHATX);
             g_uline(px, 0, chw);
             draw_chat(px, chw, H, oc, true);
@@ -9860,6 +10015,8 @@ static void draw_main(int W, int H) {
     {
         char rtag[240];
         u32 rfg;
+        bool och = prefs()->opencode;
+        if (och) g_rect(cx, 0, cw, 1, C_PANEL);
         net_tag(rtag, sizeof rtag, &rfg, cw < 60);
         int right = W - 1;
         right -= 3; g_icon_btn(right, 0, "(?)", C_TEXT, B_HELP, T_HELP);
@@ -9909,16 +10066,26 @@ static void draw_main(int W, int H) {
         else if (oc) {
             char lab[96];
             chan_label(oc, lab, sizeof lab);
-            if (!oc->guild_id && oc->type == CH_DM && oc->nrecip > 0) g_listav(cx + 1, 0, oc->recipients[0], lab, G_HDR);
-            else g_text(cx + 2, 0, chan_mark(oc), 2, prefs()->opencode ? C_ACC : C_MUTED, AT_B);
-            int nx0 = cx + 2 + vw(chan_mark(oc)) + 1;
-            if (!oc->guild_id && oc->type == CH_DM) nx0 = cx + 6;
+            int nx0;
+            if (!oc->guild_id && oc->type == CH_DM && oc->nrecip > 0) {
+                g_listav(cx + 1, 0, oc->recipients[0], lab, G_HDR);
+                nx0 = cx + 6;
+            } else if (och) {                    /* terminal opencode: чип-маркер канала акцентом */
+                oc_badge(cx + 1, 0, 4, chan_mark(oc));
+                nx0 = cx + 6;
+            } else {
+                g_text(cx + 2, 0, chan_mark(oc), 2, C_MUTED, AT_B);
+                nx0 = cx + 2 + vw(chan_mark(oc)) + 1;
+            }
             int nu = g_texte(nx0, 0, lab, right - nx0 - 2, C_WHITE, AT_B | (U.focus == F_MESSAGES ? AT_U : 0));
             /* тема канала после имени, через тонкую черту (как в Discord), сколько влезет до статуса сети */
             if (oc->topic && *oc->topic && rx - (nx0 + nu + 3) >= 8) {
-                g_ch(nx0 + nu + 1, 0, '|', C_LINE, 0);
+                g_ch(nx0 + nu + 1, 0, '|', och ? C_ACC : C_LINE, 0);
                 g_texte(nx0 + nu + 3, 0, oc->topic, rx - (nx0 + nu + 3) - 2, C_MUTED, 0);
             }
+        } else if (och) {
+            oc_badge(cx + 1, 0, 4, ">_");
+            g_text(cx + 6, 0, APP_NAME, cw - 7, C_WHITE, AT_B);
         } else g_text(cx + 2, 0, APP_NAME, cw - 3, C_WHITE, AT_B);
         g_uline(cx, 0, cw);
     }

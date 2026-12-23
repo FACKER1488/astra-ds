@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Сборка форка FACKER1488/astra-ds (Astra DS Video 1.0.4 Beta): Windows x64, Git Bash + WinLibs GCC (ucrt64).
+# Сборка форка FACKER1488/astra-ds (Astra DS Video 1.0.5 Beta): Windows x64, Git Bash + WinLibs GCC (ucrt64).
 # Сначала зависимости: bash deps/build-deps.sh
 #   ./build.sh               — Astra DS Video (build/astra-ds-video.exe), единственная сборка форка
 #   ./build.sh check         — только компиляция объектов
