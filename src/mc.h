@@ -358,6 +358,9 @@ void profile_close(void);
 enum { PS_INVISIBLE = 4 };
 void presence_set(u8 st);
 u8 presence_me(void);
+/* Смена аккаунта: статус (в сети/не активен/не беспокоить/невидимый), срок и текстовый статус —
+ * только текущего аккаунта; прежний аккаунт их не передаёт (при READY свои берутся из user_settings_proto). */
+void status_reset(void);
 /* Меню человека */
 void rel_block(u64 uid);                        /* PUT relationships {"type":2} */
 void rel_add(u64 uid);                          /* PUT relationships {} — заявка в друзья */
@@ -531,7 +534,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.0.5"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.0.6"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else

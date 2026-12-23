@@ -576,6 +576,7 @@ static void relogin_start(void) {
     if (!O.no_save && !O.demo) cred_delete();   /* в демо (проверка) хранилище не трогаем */
     secret_set("", 0);                          /* затереть токен в закреплённой памяти */
     store_reset();
+    status_reset();                             /* сессия прежнего аккаунта завершена: его статус не наследуем */
     g_auth_failed = false;
     if (!login_init()) { g_quit = true; return; }
     ui_login_begin(false);
@@ -599,6 +600,7 @@ static void relogin_step(void) {
         } else g_quit = true;
         return;
     }
+    if (add) status_reset();                              /* «Добавить аккаунт»: новый аккаунт — свой статус, не прежнего */
     if (!O.no_save) cred_save();                          /* активный токен — в "token" */
     gw_start();
     ui_dirty();
@@ -615,6 +617,7 @@ void account_switch(int i) {
     relog_on = false;
     relog_add = false;
     store_reset();
+    status_reset();                                       /* статус прежнего аккаунта на новый не переносится */
     ui_account_switched();
     gw_start();
     ui_dirty();

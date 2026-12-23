@@ -56,7 +56,9 @@ static Poll *poll_parse(const cJSON *po);
 static void poll_vote_ev(const cJSON *d, int delta);
 static void notify_msg(const cJSON *d, const Channel *c);
 static i64 status_next_wake(void);
-static void cst_from_proto(const u8 *p, size_t n);
+static void status_proto_clear(void);
+static void status_from_proto(const u8 *p, size_t n, bool ready);
+static void status_proto_sync(void);
 bool ignored(u64 uid);
 void vcs_clear_hook(void);
 static void vcs_event(const char *t, const cJSON *d);
@@ -885,7 +887,8 @@ static void ready_head(const cJSON *d) {
     /* Статусы — только друзей: merged_presences.friends (новый READY) или presences (старый). */
     cJSON_ArrayForEach(e, jget(jget(d, "merged_presences"), "friends")) presence_apply(e);
     cJSON_ArrayForEach(e, jget(d, "presences")) presence_apply(e);
-    folders_ready(d);                           /* №2 */
+    folders_ready(d);                           /* №2, №104: папки и свой статус из настроек аккаунта */
+    status_proto_sync();                        /* статус из READY разошёлся с IDENTIFY — дослать op 3 */
 }
 /* members — merged_members[i] (участники сервера guilds[i]); ищем себя */
 static void ready_guild(const cJSON *go, const cJSON *members) {
@@ -1801,6 +1804,7 @@ void mark_unread(u64 channel_id, u64 msg_id) {
 
 /* ---------- свой статус ---------- */
 static u8 my_ps = 255, ps_pend = 255;
+static bool proto_ps_sync;                      /* READY: статус из user_settings_proto разошёлся с IDENTIFY — дослать op 3 */
 static i64 ps_sent[5];                          /* время последних 5 отправок op 3 */
 u8 presence_me(void) { if (my_ps == 255) my_ps = O.invisible ? PS_INVISIBLE : PS_ONLINE; return my_ps; }
 static const char *ps_word(u8 st) {
@@ -4349,9 +4353,11 @@ static int b64v(char c) {
     if (c == '/' || c == '_') return 63;
     return -1;
 }
-/* user_settings_proto (base64 PreloadedUserSettings): поле 14 guild_folders -> поле 1 folders */
-static void folders_proto(const char *b64, size_t L) {
+/* user_settings_proto (base64 PreloadedUserSettings): поле 14 guild_folders -> поле 1 folders,
+ * поле 11 status -> свой статус и текст (ready: полные настройки аккаунта из READY — чего нет, того нет) */
+static void folders_proto(const char *b64, size_t L, bool ready) {
     if (!L || L > (512u << 10)) return;
+    status_proto_clear();                       /* полный proto: прежний текст без поля 11 не остаётся */
     u8 *p = xmalloc(L * 3 / 4 + 4);
     size_t n = 0;
     u32 acc = 0; int bits = 0;
@@ -4380,9 +4386,9 @@ static void folders_proto(const char *b64, size_t L) {
             i = e;
             continue;
         }
-        if ((key >> 3) == 11 && (key & 7) == 2) {     /* №104: status -> custom_status */
+        if ((key >> 3) == 11 && (key & 7) == 2) {     /* №104: StatusSettings — статус и custom_status */
             if (!pb_varint(p, n, &i, &l) || l > n - i) break;
-            cst_from_proto(p + i, (size_t)l);
+            status_from_proto(p + i, (size_t)l, ready);
             i += (size_t)l;
             continue;
         }
@@ -4395,20 +4401,21 @@ static void folders_ready(const cJSON *d) {
     /* обычно папки уже разобраны в ready_slim (folders_slim: protobuf не доходит до cJSON) */
     const char *pr = jstr(d, "user_settings_proto");
     const cJSON *uf = jget(jget(d, "user_settings"), "guild_folders");
-    if (pr) { folders_free(); folders_proto(pr, strlen(pr)); }
+    if (pr) { folders_free(); folders_proto(pr, strlen(pr), true); }
     if (!nfd && uf) { folders_free(); folders_json(uf); }
 }
 /* ready_slim: строка user_settings_proto [a, b) — разобрать папки и выбросить */
-static void folders_slim(const char *a, size_t n) { folders_free(); folders_proto(a, n); }
+static void folders_slim(const char *a, size_t n) { folders_free(); folders_proto(a, n, true); }
 static void folders_event(const cJSON *d) {   /* USER_SETTINGS_PROTO_UPDATE: settings {type 1, proto} */
     const cJSON *s = jget(d, "settings");
     if (jint(s, "type", 0) != 1 || !jstr(s, "proto")) return;
     folders_free();
-    folders_proto(jstr(s, "proto"), strlen(jstr(s, "proto")));
+    folders_proto(jstr(s, "proto"), strlen(jstr(s, "proto")), false);
+    status_proto_sync();
     ui_dirty();
 }
 void folders_test_proto(const char *b64);
-void folders_test_proto(const char *b64) { folders_free(); folders_proto(b64, strlen(b64)); }
+void folders_test_proto(const char *b64) { folders_free(); folders_proto(b64, strlen(b64), true); status_proto_sync(); }
 
 /* ---------- №119 слова-тревоги ---------- */
 static char aw_raw[16 * 33 + 16];               /* как ввели (для настроек) */
@@ -4885,6 +4892,17 @@ static void embeds_free(Message *m) {
 static i64 ps_until;                            /* unix-с: вернуться в «в сети» */
 static char cst_text[520];
 static i64 cst_until;
+/* Свой статус — только текущего аккаунта: при смене аккаунта main.c зовёт status_reset, а свои
+ * статус и текст новый аккаунт берёт из своего READY (user_settings_proto, поле 11). */
+void status_reset(void) {
+    my_ps = 255;                                /* как при старте: O.invisible ? PS_INVISIBLE : PS_ONLINE */
+    ps_pend = 255;
+    proto_ps_sync = false;
+    memset(ps_sent, 0, sizeof ps_sent);
+    ps_until = 0;
+    cst_text[0] = 0;
+    cst_until = 0;
+}
 void presence_set_for(u8 st, int minutes) {
     presence_set(st);
     ps_until = minutes > 0 ? wall_ms() / 1000 + (i64)(minutes > 7 * 24 * 60 ? 7 * 24 * 60 : minutes) * 60 : 0;
@@ -4931,13 +4949,43 @@ static i64 status_next_wake(void) {             /* сроки статуса и 
     }
     return t == INT64_MAX ? INT64_MAX : now_ms() + (t * 1000 - wall_ms()) + 50;
 }
-/* user_settings_proto: поле 11 (status) -> 2 (custom_status): 1 текст, 4 expires_at_ms (fixed64) */
-static void cst_from_proto(const u8 *p, size_t n) {
+/* user_settings_proto: поле 11 (StatusSettings):
+ *   1 StringValue status { 1 string }      — "online"/"idle"/"dnd"/"invisible" (из READY);
+ *   2 CustomStatus { 1 текст, 4 expires_at_ms } — текстовый статус (и из READY, и из UPD);
+ *   4 fixed64 status_expires_at_ms         — срок статуса (из READY). */
+static void status_proto_clear(void) {
+    cst_text[0] = 0;
+    cst_until = 0;
+}
+static void status_from_proto(const u8 *p, size_t n, bool ready) {
     size_t i = 0;
     while (i < n) {
         u64 key, l;
         if (!pb_varint(p, n, &i, &key)) return;
-        if ((key >> 3) == 2 && (key & 7) == 2) {
+        if ((key >> 3) == 1 && (key & 7) == 2 && ready) {
+            if (!pb_varint(p, n, &i, &l) || l > n - i) return;
+            const u8 *w = p + i;
+            size_t wn = (size_t)l, j = 0;
+            while (j < wn) {
+                u64 k2, l2;
+                if (!pb_varint(w, wn, &j, &k2)) break;
+                if ((k2 >> 3) == 1 && (k2 & 7) == 2) {
+                    if (!pb_varint(w, wn, &j, &l2) || l2 > wn - j) break;
+                    char st[16];
+                    size_t m = l2 < sizeof st - 1 ? (size_t)l2 : sizeof st - 1;
+                    for (size_t q = 0; q < m; q++) { char c = (char)w[j + q]; st[q] = c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c; }
+                    st[m] = 0;
+                    u8 ps = 0;
+                    if (!strcmp(st, "online")) ps = PS_ONLINE;
+                    else if (!strcmp(st, "idle")) ps = PS_IDLE;
+                    else if (!strcmp(st, "dnd")) ps = PS_DND;
+                    else if (!strcmp(st, "invisible")) ps = PS_INVISIBLE;
+                    if (ps && !O.invisible) { u8 cur = presence_me(); if (ps != cur) proto_ps_sync = true; my_ps = ps; }
+                    j += (size_t)l2;
+                } else if (!pb_skip(w, wn, &j, (int)(k2 & 7))) break;
+            }
+            i += (size_t)l;
+        } else if ((key >> 3) == 2 && (key & 7) == 2) {
             if (!pb_varint(p, n, &i, &l) || l > n - i) return;
             const u8 *c = p + i;
             size_t cn = (size_t)l, j = 0;
@@ -4963,8 +5011,23 @@ static void cst_from_proto(const u8 *p, size_t n) {
             free(t);
             cst_until = exp ? (i64)(exp / 1000) : 0;
             i += (size_t)l;
+        } else if ((key >> 3) == 4 && (key & 7) == 1 && ready) {
+            if (n - i < 8) return;
+            u64 exp = 0;
+            for (int b = 7; b >= 0; b--) exp = exp << 8 | p[i + (size_t)b];
+            i += 8;
+            if (exp) { i64 sec = (i64)(exp / 1000); ps_until = sec > wall_ms() / 1000 ? sec : 0; }
         } else if (!pb_skip(p, n, &i, (int)(key & 7))) return;
     }
+}
+/* READY: статус из настроек аккаунта мог разойтись с тем, что ушло в IDENTIFY (после смены аккаунта
+ * там «в сети»/невидимка) — досылаем op 3, чтобы на Discord у аккаунта был именно его статус. */
+static void status_proto_sync(void) {
+    if (!proto_ps_sync) return;
+    proto_ps_sync = false;
+    if (O.demo) return;
+    if (ps_allowed()) { ps_send(my_ps); ps_pend = 255; }
+    else ps_pend = my_ps;
 }
 
 /* ---------- №108 игнор (локально), №100 заметка ---------- */

@@ -2793,6 +2793,53 @@ static void t_packb3(void) {
     buf_free(&ids); buf_free(&f); buf_free(&w); buf_free(&fs); buf_free(&top); buf_free(&b64);
     check(f1 && f2, "№2 папки серверов: protobuf user_settings_proto (id, имя, цвет, серверы); испорченный — без папок");
 
+    {   /* смена аккаунта: статус, срок и текст — только своего аккаунта; из READY user_settings_proto (поле 11) */
+        char st_err[160] = "";
+        presence_set_for(PS_DND, 60);
+        custom_status_set("аккаунт 1", 30, st_err, sizeof st_err);
+        bool st_a0 = presence_me() == PS_DND && !strcmp(custom_status(), "аккаунт 1") && custom_status_until() > 0 && presence_until() > 0;
+        status_reset();
+        bool st_a1 = presence_me() == PS_ONLINE && !*custom_status() && !custom_status_until() && !presence_until();
+        Buf st_sv = {0}, st_stt = {0}, st_cs = {0}, st_ct = {0}, st_sd = {0}, st_pr = {0}, st_b64s = {0};
+        u64 st_exp = (u64)(wall_ms() / 1000 + 3600) * 1000;
+        u8 st_fx[8];
+        for (int st_k = 0; st_k < 8; st_k++) st_fx[st_k] = (u8)(st_exp >> (8 * st_k));
+        buf_puts(&st_stt, "dnd");
+        pb_len(&st_sv, 1, &st_stt);
+        pb_len(&st_sd, 1, &st_sv);                               /* StatusSettings.status = "dnd" */
+        buf_puts(&st_ct, "аккаунт 2");
+        pb_len(&st_cs, 1, &st_ct);
+        pb_vint(&st_cs, 4 << 3 | 1); buf_put(&st_cs, (const char *)st_fx, 8);   /* custom_status.expires_at_ms */
+        pb_len(&st_sd, 2, &st_cs);
+        pb_vint(&st_sd, 4 << 3 | 1); buf_put(&st_sd, (const char *)st_fx, 8);   /* status_expires_at_ms */
+        pb_len(&st_pr, 11, &st_sd);
+        base64_enc(st_pr.p, st_pr.len, &st_b64s);
+        buf_put(&st_b64s, "", 1);
+        folders_test_proto(st_b64s.p);
+        bool st_a2 = presence_me() == PS_DND && !strcmp(custom_status(), "аккаунт 2") && custom_status_until() > 0 && presence_until() > 0;
+        Buf st_pr2 = {0}, st_b642 = {0};
+        pb_vint(&st_pr2, 3 << 3 | 0); pb_vint(&st_pr2, 5);       /* полный proto без поля 11: текста нет */
+        base64_enc(st_pr2.p, st_pr2.len, &st_b642);
+        buf_put(&st_b642, "", 1);
+        folders_test_proto(st_b642.p);
+        bool st_a3 = !*custom_status() && !custom_status_until();
+        Buf st_st2 = {0}, st_sv2 = {0}, st_sd2 = {0}, st_pr3 = {0}, st_b643 = {0};
+        buf_puts(&st_st2, "idle");
+        pb_len(&st_sv2, 1, &st_st2);
+        pb_len(&st_sd2, 1, &st_sv2);
+        pb_len(&st_pr3, 11, &st_sd2);
+        base64_enc(st_pr3.p, st_pr3.len, &st_b643);
+        buf_put(&st_b643, "", 1);
+        folders_test_proto(st_b643.p);
+        bool st_a4 = presence_me() == PS_IDLE && !*custom_status();
+        status_reset();
+        bool st_a5 = presence_me() == PS_ONLINE && !presence_until() && !*custom_status();
+        buf_free(&st_sv); buf_free(&st_stt); buf_free(&st_cs); buf_free(&st_ct); buf_free(&st_sd); buf_free(&st_pr); buf_free(&st_b64s);
+        buf_free(&st_pr2); buf_free(&st_b642); buf_free(&st_st2); buf_free(&st_sv2); buf_free(&st_sd2); buf_free(&st_pr3); buf_free(&st_b643);
+        check(st_a0 && st_a1 && st_a2 && st_a3 && st_a4 && st_a5,
+              "статус аккаунта не переносится: status_reset сбрасывает статус/срок/текст; user_settings_proto (поле 11) даёт свой статус и текст, без поля 11 текст снят");
+    }
+
     /* №119 слова-тревоги */
     alert_words_set("Котик, релиз ,  ");
     Message am = {0};
