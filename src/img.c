@@ -845,8 +845,9 @@ static bool att_parse(const char *path, AttSig *a) {
  * И прокси чужой картинки: https://(media.discordapp.net|images-ext-N.discordapp.net)/external/
  * <подпись>/<оригинал> — оригинал лежит в пути, запрос идёт к Discord; там quality прокси отвергает
  * (400) — не даём. *key — от пути (подпись меняется со временем, картинка — нет).
- * gif — разрешить format=gif (настоящий GIF с кадрами): клеткам даём, растр класса BGRA (просмотр,
- * там JPEG-разбор) — нет, иначе на экране пусто. */
+ * gif — разрешить format=gif (настоящий GIF с кадрами): клеткам и растру анимации даём, растр класса
+ * BGRA (просмотр, там JPEG-разбор) — нет, иначе на экране пусто. Для GIF прокси получает и width/height:
+ * он ужимает кадры под размер клеток/слота (тяжёлая Klipy-гифка 498x337 вместо 9,2 МБ влезает в лимит). */
 static bool att_url(const char *u, int pw, int ph, bool gif, char *out, size_t outn, u64 *key) {
     size_t hostn;
     if (!img_host(u, &hostn)) return false;
@@ -862,8 +863,8 @@ static bool att_url(const char *u, int pw, int ph, bool gif, char *out, size_t o
         }
         bool gf = gif && (path_gif(path, opn) || mark_gifv(oq));   /* gifv-эмбед: путь .webp, но это GIF */
         int orr;
-        if (gf) orr = snprintf(out, outn, "%.*s%.*s%s%cformat=gif",
-                               (int)hostn, u, (int)opn, path, oq ? oq : "", oq ? '&' : '?');
+        if (gf) orr = snprintf(out, outn, "%.*s%.*s%s%cformat=gif&width=%d&height=%d",
+                               (int)hostn, u, (int)opn, path, oq ? oq : "", oq ? '&' : '?', pw, ph);
         else orr = snprintf(out, outn, "%.*s%.*s%s%cformat=jpeg&width=%d&height=%d",
                             (int)hostn, u, (int)opn, path, oq ? oq : "", oq ? '&' : '?', pw, ph);
         if (orr <= 0 || (size_t)orr >= outn) return false;
@@ -877,7 +878,7 @@ static bool att_url(const char *u, int pw, int ph, bool gif, char *out, size_t o
         if (a.sig[i][0]) r += snprintf(out + r, outn - (size_t)r, "%s=%s&", ATT_SK[i], a.sig[i]);
     if (r <= 0 || (size_t)r >= outn) return false;
     bool gf = gif && path_gif(path, a.pathn);
-    if (gf) r += snprintf(out + r, outn - (size_t)r, "format=gif");              /* настоящий GIF, без перекодировки */
+    if (gf) r += snprintf(out + r, outn - (size_t)r, "format=gif&width=%d&height=%d", pw, ph);   /* настоящий GIF под размер клеток/слота */
     else r += snprintf(out + r, outn - (size_t)r, "format=jpeg&width=%d&height=%d", pw, ph);   /* quality прокси отвергает (400) */
     if ((size_t)r >= outn) return false;
     *key = fnv(FNV0, path, a.pathn);
@@ -1048,8 +1049,9 @@ static void fail_add(u64 key, i64 until) {
 }
 /* Тяжёлые анимации (GIF-вложение, APNG/Lottie-стикер): при «Поддержке тяжёлых стикеров» качаем и играем
  * в безопасных потолках, при выключенной настройке — прежние жёсткие пределы (GIF_DL_MAX / 100 кадров).
- * 8 МБ на файл; Lottie .json — 4 МБ (разбор JSON дорогой по памяти); кадры — выборкой в те же бюджеты. */
-#define HEAVY_DL_MAX (8u << 20)
+ * 10 МБ на файл (Klipy-гифка 498x337 в GIF от прокси весит 9,2 МБ); Lottie .json — 4 МБ
+ * (разбор JSON дорогой по памяти); кадры — выборкой в те же бюджеты. */
+#define HEAVY_DL_MAX (10u << 20)
 #define LOTTIE_DL_MAX (4u << 20)
 
 /* Тяжёлые анимации (сотни кадров): не запускаем вовсе, интерфейс пишет об этом вместо картинки. */
@@ -2820,12 +2822,12 @@ typedef struct {
 } PixAnim;
 #define NPANIM 8
 #define PANIM_ONE (8u << 20)                    /* байт кадров одной анимации (гифка 352x396: все 14 кадров) */
-#define PANIM_STREAM_ONE (12u << 20)            /* ориентир памяти одной потоковой анимации: файл + декодер + кадр */
+#define PANIM_STREAM_ONE (14u << 20)            /* ориентир памяти одной потоковой анимации: файл (до 10 МБ) + декодер + кадр */
 #define PANIM_STREAM_FRAMES 1000                /* кадров в потоковой анимации не больше */
 #define PANIM_CANVAS_MAX (4u << 20)             /* холст потокового APNG/GIF — не больше 1 Мп пикселей */
-#define PANIM_TOTAL (20u << 20)                /* всех вместе: две гифки 44x22 клетки целиком (по ~8,3 МБ)
-                                                 * плюс стикеры; 12 МБ не хватало — вторая гифка
-                                                 * вытесняла первую, и обе замирали на середине */
+#define PANIM_TOTAL (28u << 20)                /* всех вместе: две потоковые гифки (до ~11,6 МБ каждая,
+                                                 * например тяжёлая Klipy на 150%) плюс стикеры; 12 МБ не
+                                                 * хватало — вторая гифка вытесняла первую, и обе замирали */
 static PixAnim s_pa[NPANIM];
 static size_t s_pabytes;
 static size_t pa_bytes(const PixAnim *p) { return (size_t)p->n * (size_t)p->w * (size_t)p->h * 4; }
@@ -2986,7 +2988,7 @@ static void pa_frame(void *ud, const u32 *pix, int sw, int sh, int delay_ms) {
     c->n++;
 }
 /* ---- потоковый путь (настройка «Поддержка тяжёлых стикеров и GIF») -------------------------
- * Файл до 8 МБ не раскадровывается целиком: в слоте лежат сжатые байты и декодер, кадр
+ * Файл до 10 МБ не раскадровывается целиком: в слоте лежат сжатые байты и декодер, кадр
  * декодируется и вписывается по требованию (см. pa_stream_frame). Память считается реальная:
  * файл + холст/снимок/индексы декодера + один выходной кадр; общий предел PANIM_TOTAL. */
 static bool pa_stream_init(Ent *e, int apng) {
@@ -3484,13 +3486,14 @@ static void dl_finish(CURLcode rc) {
             att_px(e->w, e->h, 0, 0, &pw, &ph);  /* тот же размер, что заказывали бы превью */
             char add[64];
             int an = snprintf(add, sizeof add, "format=jpeg&width=%d&height=%d", pw, ph);
-            size_t glen = strlen("format=gif"), tail = strlen(g + glen);
+            size_t glen = strlen("format=gif"), oldtail = strlen(g + glen);
+            size_t tail = !strncmp(g + glen, "&width=", 7) ? 0 : oldtail;   /* наш хвост размера заменяем целиком */
             char *nu = realloc(e->url, (size_t)(g - e->url) + (size_t)an + tail + 1);
             if (nu) {
                 e->url = nu;
                 g = strstr(e->url, "format=gif");   /* после realloc указатель мог сдвинуться */
                 memcpy(g, add, (size_t)an);
-                memmove(g + an, g + glen, tail + 1);
+                memmove(g + an, g + glen + (oldtail - tail), tail + 1);
                 e->state = ST_WANT;             /* повтор сразу, без памяти о неудаче */
                 win_log("img: gif отверг st=%ld -> jpeg-повтор url=%.170s", status, e->url);
                 return;
@@ -3999,9 +4002,9 @@ int img_selftest(void (*check)(bool ok, const char *what)) {
           !att_url("https://images-ext-1.discordapp.net.evil.com/external/AbC/https/x.gif", 8, 8, false, u, sizeof u, &k2) &&
           !att_url("https://images-ext-1.discordapp.net/external/AbC/https/../x.gif", 8, 8, false, u, sizeof u, &k2) &&
           !att_url("https://images-ext-1.discordapp.net/external/AbC/https/x.gif#z", 8, 8, false, u, sizeof u, &k2) &&
-          /* GIF: format=gif (настоящая анимация), ширина/высота не нужна; растр (просмотр) — по-прежнему JPEG */
+          /* GIF: format=gif (настоящая анимация) под размер клеток/слота; растр (просмотр) — по-прежнему JPEG */
           att_url("https://cdn.discordapp.com/attachments/1/2/anim.gif?ex=6a1&is=6b2&hm=ff00", 40, 24, true, u, sizeof u, &k2) &&
-          !strcmp(u, "https://media.discordapp.net/attachments/1/2/anim.gif?ex=6a1&is=6b2&hm=ff00&format=gif") &&
+          !strcmp(u, "https://media.discordapp.net/attachments/1/2/anim.gif?ex=6a1&is=6b2&hm=ff00&format=gif&width=40&height=24") &&
           img_url_gif("https://media.discordapp.net/external/AbC/https/x.gif") &&
           !img_url_gif("https://media.discordapp.net/attachments/1/2/x.jpg") &&
           !img_url_gif("https://evil.com/attachments/1/2/x.gif") &&
@@ -4010,7 +4013,7 @@ int img_selftest(void (*check)(bool ok, const char *what)) {
           !img_url_gif("https://images-ext-1.discordapp.net/external/AbC/https/s.klipy.com/a.webp") &&
           !img_url_gif("https://images-ext-1.discordapp.net/external/AbC/https/s.klipy.com/a.webp?x=astra_gifv=1") &&
           att_url("https://images-ext-1.discordapp.net/external/AbC/https/s.klipy.com/a.webp?astra_gifv=1", 40, 24, true, u, sizeof u, &k2) &&
-          !strcmp(u, "https://images-ext-1.discordapp.net/external/AbC/https/s.klipy.com/a.webp?astra_gifv=1&format=gif") &&
+          !strcmp(u, "https://images-ext-1.discordapp.net/external/AbC/https/s.klipy.com/a.webp?astra_gifv=1&format=gif&width=40&height=24") &&
           att_url("https://images-ext-1.discordapp.net/external/AbC/https/s.klipy.com/a.webp?astra_gifv=1", 40, 24, false, u, sizeof u, &k2) &&
           !strcmp(u, "https://images-ext-1.discordapp.net/external/AbC/https/s.klipy.com/a.webp?astra_gifv=1&format=jpeg&width=40&height=24");
     static const char *const BAD[] = {
