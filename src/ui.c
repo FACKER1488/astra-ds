@@ -372,6 +372,8 @@ void ui_notice(const char *fmt, ...) {
     U.notice_until = now_ms() + 6000;
     U.dirty = true;
 }
+/* Текст текущей плашки (selftest; в --cli плашка уходит в cli_notice и здесь пусто). */
+const char *ui_notice_text(void) { return U.notice; }
 /* Убрать уведомление сразу (selftest: подсказка внизу видна без ожидания 6 с). */
 void ui_notice_clear(void) { U.notice_until = 0; U.notice[0] = 0; U.dirty = true; }
 /* Плашка «сохранено» с путём: по щелчку по нему открывается папка с файлом. */

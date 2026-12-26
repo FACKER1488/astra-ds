@@ -836,14 +836,43 @@ static Channel *dm_with(u64 uid) {
 }
 static void on_dm_created(Resp *r, void *ctx) {
     (void)ctx;
-    if (r->status != 200 && r->status != 201) { ui_notice(ui_tr("беседа не создана: Discord ответил %ld"), r->status); return; }
-    cJSON *j = json_parse(r->body.p ? r->body.p : "", r->body.len);
-    u64 id = jid(j, "id");
-    int t = (int)jint(j, "type", -1);
-    if (id && (t == CH_DM || t == CH_GROUP)) { chan_upsert(j, 0); store_sort_dms(); }
-    json_done();
-    if (!id || !chan_find(id)) { ui_notice(ui_tr("беседа: неожиданный ответ Discord")); return; }
-    ui_open_dm(id);
+    if (r->status == 200 || r->status == 201) {
+        cJSON *j = json_parse(r->body.p ? r->body.p : "", r->body.len);
+        u64 id = jid(j, "id");
+        int t = (int)jint(j, "type", -1);
+        if (id && (t == CH_DM || t == CH_GROUP)) { chan_upsert(j, 0); store_sort_dms(); }
+        json_done();
+        if (!id || !chan_find(id)) { ui_notice(ui_tr("беседа: неожиданный ответ Discord")); return; }
+        ui_open_dm(id);
+        return;
+    }
+    /* как on_rel_done: причина и код Discord словами, управляющие символы заменяются пробелом */
+    const char *what = ui_tr("беседа не создана");
+    char m[120] = "";
+    long code = 0;
+    if (r->body.p && r->body.len) {
+        cJSON *j = json_parse(r->body.p, r->body.len);
+        const char *msg = jstr(j, "message");
+        code = (long)jint(j, "code", 0);
+        if (msg) {
+            snprintf(m, sizeof m, "%s", msg);
+            for (char *q = m; *q; q++) if ((unsigned char)*q < 0x20 || *q == 0x7F) *q = ' ';
+        }
+        json_done();
+    }
+    if (r->status == 0) ui_notice(ui_tr("%s: нет связи с Discord"), what);
+    else if (r->status == 429) ui_notice(ui_tr("%s: слишком часто, попробуйте позже"), what);
+    else if (code == 50007) ui_notice(ui_tr("%s: этому пользователю нельзя написать - закрыты ЛС или вы в блокировке (код %ld)"), what, code);
+    else if (m[0] && code) ui_notice(ui_tr("%s: Discord ответил %ld: %s (код %ld)"), what, r->status, m, code);
+    else if (m[0]) ui_notice(ui_tr("%s: Discord ответил %ld: %s"), what, r->status, m);
+    else ui_notice(ui_tr("%s: Discord ответил %ld"), what, r->status);
+}
+void dm_test_resp(long status, const char *body);   /* только для --selftest: подставной ответ Discord */
+void dm_test_resp(long status, const char *body) {
+    Resp r = { .status = status };
+    buf_puts(&r.body, body);
+    on_dm_created(&r, NULL);
+    buf_free(&r.body);
 }
 void dm_open(u64 uid) {
     if (!uid || uid == S.me_id) return;
@@ -861,9 +890,12 @@ void dm_open(u64 uid) {
         ui_open_dm(id);
         return;
     }
+    /* как официальный клиент (и discord.py-self, Phoenix, Rustcord и др.): тело {"recipients":["id"]}
+     * и X-Context-Properties: base64("{}") = e30=. Устаревшее {"recipient_id":...} без контекста
+     * Discord может отклонять с 403. */
     char body[64];
-    snprintf(body, sizeof body, "{\"recipient_id\":\"%llu\"}", (unsigned long long)uid);
-    http_async("POST", "/users/@me/channels", body, on_dm_created, NULL);
+    snprintf(body, sizeof body, "{\"recipients\":[\"%llu\"]}", (unsigned long long)uid);
+    http_async_hdr("POST", "/users/@me/channels", body, "X-Context-Properties: e30=", on_dm_created, NULL);
 }
 
 /* READY по частям: голова (я, пользователи, друзья), серверы по одному, хвост (ЛС, прочитанное, настройки).
@@ -3440,7 +3472,8 @@ static void send_post(int i) {
     char path[64];
     snprintf(path, sizeof path, "/channels/%llu/messages", (unsigned long long)PD[i].cid);
     PD[i].fly = true;
-    http_async("POST", path, b.p, on_send, (void *)(uintptr_t)PD[i].nonce);
+    /* как официальный клиент и discord.py-self: X-Context-Properties = base64({"location":"chat_input"}) */
+    http_async_hdr("POST", path, b.p, "X-Context-Properties: eyJsb2NhdGlvbiI6ImNoYXRfaW5wdXQifQ==", on_send, (void *)(uintptr_t)PD[i].nonce);
     buf_free(&b);
 }
 u64 msg_send(u64 cid, const char *text, u64 reply_to, int opts) {

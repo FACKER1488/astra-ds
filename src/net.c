@@ -394,9 +394,12 @@ bool g_readonly;
 bool (*g_http_guard)(const char *method, const char *path);
 void (*g_http_trace)(const char *method, const char *path, long status);
 long g_http_fake_status;                        /* selftest: отказ сторожа сразу отвечает этим кодом */
-static Req *req_new(const char *method, const char *path, const char *body, HttpCb cb, void *ctx) {
+/* selftest: перехват исходящего REST-запроса до сети (метод, путь, тело, доп. заголовок); NULL — выключено. */
+bool (*g_http_stub)(const char *method, const char *path, const char *body, const char *hdr);
+static Req *req_new(const char *method, const char *path, const char *body, const char *hdr, HttpCb cb, void *ctx) {
     if (O.demo || !path || path[0] != '/') return NULL;
     if (g_readonly && strcmp(method, "GET")) return NULL;   /* снимок живого аккаунта: ничего не меняем */
+    if (g_http_stub) { g_http_stub(method, path, body, hdr); return NULL; }
     if (g_http_guard && !g_http_guard(method, path)) {
         if (g_http_fake_status && cb) { Resp fr; memset(&fr, 0, sizeof fr); fr.status = g_http_fake_status; cb(&fr, ctx); }
         return NULL;
@@ -405,6 +408,7 @@ static Req *req_new(const char *method, const char *path, const char *body, Http
     snprintf(r->method, sizeof r->method, "%s", method);
     r->path = xstrdup(path);
     r->body = body ? xstrdup(body) : NULL;
+    r->xhdr = hdr ? xstrdup(hdr) : NULL;
     r->cb = cb;
     r->ctx = ctx;
     return r;
@@ -415,7 +419,7 @@ static void req_queue(Req *r) {
     q_tail = r;
 }
 void http_async(const char *method, const char *path, const char *body, HttpCb cb, void *ctx) {
-    Req *r = req_new(method, path, body, cb, ctx);
+    Req *r = req_new(method, path, body, NULL, cb, ctx);
     if (r) req_queue(r);
 }
 /* С доп. заголовком (готовая строка «Имя: значение», только [ -~]): так официальный клиент шлёт
@@ -427,13 +431,12 @@ void http_async_hdr(const char *method, const char *path, const char *body, cons
         for (const char *p = hdr; ok && *p; p++) ok = *p >= 0x20 && *p <= 0x7E;
         if (!ok) { ui_notice(ui_tr("запрос не отправлен: неверный заголовок")); return; }
     }
-    Req *r = req_new(method, path, body, cb, ctx);
+    Req *r = req_new(method, path, body, hdr, cb, ctx);
     if (!r) return;
-    if (hdr) r->xhdr = xstrdup(hdr);
     req_queue(r);
 }
 void http_async_delayed(const char *method, const char *path, const char *body, HttpCb cb, void *ctx, int delay_ms) {
-    Req *r = req_new(method, path, body, cb, ctx);
+    Req *r = req_new(method, path, body, NULL, cb, ctx);
     if (!r) return;
     r->not_before = now_ms() + (delay_ms > 0 ? delay_ms : 0);
     r->overtake = true;                         /* отложенный запрос не держит очередь: остальные идут вперёд */
@@ -734,7 +737,9 @@ bool net_captcha_test_solve(const char *answer, char *hdrs, size_t n) {
 }
 
 static char h_mp[96];                           /* Content-Type: multipart/form-data; boundary=... */
-static struct curl_slist n_auth_u, n_super_u, n_mp;
+static struct curl_slist n_auth_u, n_super_u, n_mp, n_ctx;
+/* X-Context-Properties сообщения как у официального клиента: base64({"location":"chat_input"}) */
+#define H_CTX_CHAT_INPUT "X-Context-Properties: eyJsb2NhdGlvbiI6ImNoYXRfaW5wdXQifQ=="
 
 static void start_req(Req *r, CURLM *multi) {
     /* Своя цепочка заголовков у запроса (запросы идут параллельно, общие узлы менять нельзя):
@@ -768,10 +773,11 @@ static void start_req(Req *r, CURLM *multi) {
     curl_easy_setopt(e, CURLOPT_WRITEDATA, &r->r.body);
     if (r->fp) {
         /* Отправка файла идёт отдельным multi (UP) и параллельно очереди REST; её заголовки —
-         * общие неизменные n_auth_u/n_super_u/n_mp (одна отправка за раз) с хвостом Origin... */
+         * общие неизменные n_auth_u/n_super_u/n_mp/n_ctx (одна отправка за раз) с хвостом Origin... */
         n_auth_u = (struct curl_slist){ (char *)secret_auth_header(), &n_super_u };
         n_super_u = (struct curl_slist){ h_super, &n_mp };
-        n_mp = (struct curl_slist){ h_mp, &n_origin };
+        n_mp = (struct curl_slist){ h_mp, &n_ctx };
+        n_ctx = (struct curl_slist){ (char *)H_CTX_CHAT_INPUT, &n_origin };
         r->hoff = r->toff = 0;
         r->fsent = 0;
         fseek(r->fp, 0, SEEK_SET);
@@ -1077,7 +1083,7 @@ bool send_file_ex(u64 channel_id, const char *path, const char *text, bool spoil
     if (g_readonly) { fclose(fp); free(name); free(desc); snprintf(err, errn, ui_tr("режим только чтения")); return false; }
     char path_api[64];
     snprintf(path_api, sizeof path_api, "/channels/%llu/messages", (unsigned long long)channel_id);
-    Req *r = req_new("POST", path_api, NULL, on_file_sent, NULL);
+    Req *r = req_new("POST", path_api, NULL, NULL, on_file_sent, NULL);
     if (!r) { fclose(fp); free(name); free(desc); snprintf(err, errn, ui_tr("не отправлено")); return false; }
     unsigned char rnd[12];
     if (!os_random(rnd, sizeof rnd)) { u64 t = (u64)now_ms(); memcpy(rnd, &t, 8); memcpy(rnd + 8, &r, 4); }

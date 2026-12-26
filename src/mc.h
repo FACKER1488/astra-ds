@@ -277,8 +277,9 @@ i64 rel_act_deadline(void);                     /* то же по друзьям
 const char *presence_name(u8 st);               /* "в сети" / "не активен" / "не беспокоить" / "не в сети" */
 void rel_accept(u64 uid);                       /* PUT /users/@me/relationships/uid {} — принять заявку */
 void rel_remove(u64 uid);                       /* DELETE: удалить друга / отклонить / отменить / разблокировать */
-/* Есть ЛС один на один — сразу ui_open_dm(id); нет — POST /users/@me/channels {recipient_id},
- * канал в store, затем ui_open_dm(id). Ошибка — ui_notice. */
+/* Есть ЛС один на один — сразу ui_open_dm(id); нет — POST /users/@me/channels {"recipients":["id"]}
+ * с X-Context-Properties: e30= (как официальный клиент), канал в store, затем ui_open_dm(id).
+ * Ошибка — ui_notice с причиной и кодом от Discord. */
 void dm_open(u64 uid);
 void ui_open_dm(u64 channel_id);                /* ui.c: открыть беседу (в --cli — cli.c через ui.c) */
 
@@ -534,7 +535,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.0.11"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.0.12"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
@@ -907,6 +908,7 @@ void ui_handle_input(void);
 void ui_dirty(void);
 void ui_dirty_anim(void);                        /* грязно только от анимации растра: без перестройки интерфейса */
 void ui_notice_clear(void);
+const char *ui_notice_text(void);                /* selftest: текст текущей плашки */
 void ui_render_if_dirty(void);
 void ui_notice(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Перевод видимой строки на язык интерфейса (ui.c, таблица ui_en.h); нет перевода — русская как есть.
@@ -962,6 +964,7 @@ void *secret_vless_area(size_t *cap);           /* secret.c: закреплён�
 extern bool g_readonly;                         /* net.c: только GET (скрытый снимок живого аккаунта) */
 extern bool (*g_http_guard)(const char *method, const char *path);          /* --livetest: false — запрос не ставится */
 extern void (*g_http_trace)(const char *method, const char *path, long status); /* --livetest: журнал ответов */
+extern bool (*g_http_stub)(const char *method, const char *path, const char *body, const char *hdr); /* selftest: перехват до сети */
 int selftest_live(void);                        /* --livetest: проверка записей на своём тестовом сервере */
 extern bool g_headless;                         /* ui.c: проверки без терминала */
 

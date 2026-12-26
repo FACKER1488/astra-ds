@@ -3293,6 +3293,17 @@ static void t_packa(void) {
           "ссылки CDN: истёкший ex= распознан, хосты — только cdn.discordapp.com / media.discordapp.net");
 }
 
+void dm_test_resp(long status, const char *body);
+static char dm_stub_method[8], dm_stub_path[96], dm_stub_body[160], dm_stub_hdr[96];
+static int dm_stub_n;
+static bool dm_stub(const char *method, const char *path, const char *body, const char *hdr) {
+    snprintf(dm_stub_method, sizeof dm_stub_method, "%s", method);
+    snprintf(dm_stub_path, sizeof dm_stub_path, "%s", path);
+    snprintf(dm_stub_body, sizeof dm_stub_body, "%s", body ? body : "");
+    snprintf(dm_stub_hdr, sizeof dm_stub_hdr, "%s", hdr ? hdr : "");
+    dm_stub_n++;
+    return true;
+}
 static void t_dm_open(void) {
     u64 was = S.open_ch;
     int nch = S.nchans;
@@ -3307,6 +3318,37 @@ static void t_dm_open(void) {
     check(S.open_ch == id && S.nchans == nch + 1, "dm_open повторно — та же беседа");
     dm_open(S.me_id);
     check(S.nchans == nch + 1, "dm_open с самим собой — ничего");
+    /* сеть (подставной перехват, без сети): запрос как у официального клиента — recipients + X-Context-Properties: e30= */
+    O.demo = false; g_http_stub = dm_stub;
+    dm_stub_n = 0;
+    dm_open(1097);
+    check(dm_stub_n == 1 && !strcmp(dm_stub_method, "POST") && !strcmp(dm_stub_path, "/users/@me/channels") &&
+          !strcmp(dm_stub_body, "{\"recipients\":[\"1097\"]}") && !strcmp(dm_stub_hdr, "X-Context-Properties: e30="),
+          "dm_open (сеть): POST /users/@me/channels {\"recipients\":[\"id\"]} + X-Context-Properties: e30=, как официальный клиент");
+    /* отправка сообщения тоже с X-Context-Properties: base64({"location":"chat_input"}) */
+    dm_stub_n = 0;
+    u64 nonce = msg_send(4000, "проверка", 0, 0);
+    check(nonce && dm_stub_n == 1 && !strcmp(dm_stub_method, "POST") && !strcmp(dm_stub_path, "/channels/4000/messages") &&
+          strstr(dm_stub_body, "\"content\":\"проверка\"") &&
+          !strcmp(dm_stub_hdr, "X-Context-Properties: eyJsb2NhdGlvbiI6ImNoYXRfaW5wdXQifQ=="),
+          "отправка (сеть): POST /channels/{id}/messages + X-Context-Properties chat_input, как официальный клиент");
+    if (nonce) msg_discard(nonce);
+    g_http_stub = NULL; O.demo = true;
+    /* ответы Discord на создание беседы: причина и код словами, управляющие символы вычищены */
+    ui_notice_clear();
+    dm_test_resp(403, "{\"message\":\"Cannot send messages to this user\",\"code\":50007}");
+    bool e1 = strstr(ui_notice_text(), "беседа не создана") && strstr(ui_notice_text(), "нельзя написать") && strstr(ui_notice_text(), "50007");
+    dm_test_resp(403, "{\"message\":\"Missing Access\\u001b[31m\",\"code\":50001}");
+    bool e2 = strstr(ui_notice_text(), "беседа не создана: Discord ответил 403: Missing Access") &&
+              strstr(ui_notice_text(), "код 50001") && !strchr(ui_notice_text(), 0x1b);
+    dm_test_resp(0, "");
+    bool e3 = strstr(ui_notice_text(), "беседа не создана: нет связи с Discord") != NULL;
+    dm_test_resp(429, "{\"message\":\"You are being rate limited.\",\"retry_after\":4.2}");
+    bool e4 = strstr(ui_notice_text(), "беседа не создана: слишком часто") != NULL;
+    dm_test_resp(400, "not json");
+    bool e5 = strstr(ui_notice_text(), "беседа не создана: Discord ответил 400") != NULL;
+    check(e1 && e2 && e3 && e4 && e5, "создание ЛС: ошибка Discord — текст, код (50007 — закрыты ЛС/блокировка), 0/429/400 понятно");
+    ui_notice_clear();
     S.open_ch = was;
 }
 
