@@ -4067,11 +4067,56 @@ static void t_gowatch(void) {
 }
 #endif
 
+/* Бокс GIF/превью при реальных пикселях клетки: на 100% (8x18) — прежние размеры, при
+ * масштабе/высоком DPI (12x26, 15x33...) — площадь кадра не больше IMG_ANIM_MAX_PX, иначе
+ * img_anim_bgra отказывает и GIF навсегда остаётся заглушкой. */
+static void ui_anim_box_checks(void) {
+    int was = prefs()->photo;
+    prefs()->photo = 1;
+    int pw = 0, ph = 0;
+    /* 100% (клетка 8x18): три GIF из coach — ровно прежние боксы */
+    ui_preview_box_test(61, 498, 332, 8, 18, &pw, &ph);
+    bool b1 = pw == 56 && ph == 17;
+    ui_preview_box_test(61, 498, 289, 8, 18, &pw, &ph);
+    bool b1b = pw == 56 && ph == 15;
+    ui_preview_box_test(61, 220, 164, 8, 18, &pw, &ph);
+    bool b1p = pw == 28 && ph == 10;
+    ui_preview_box_test(61, 0, 0, 8, 18, &pw, &ph);
+    bool b1f = pw == 56 && ph == 22;
+    bool allfit = true;
+    static const int cells[][2] = { {8,18}, {10,22}, {12,26}, {13,28}, {15,33}, {16,36}, {19,43} };
+    static const int dims[][2] = { {498,332}, {498,289}, {220,164}, {1200,900}, {3000,2000}, {0,0}, {500,400} };
+    for (size_t c = 0; c < sizeof cells / sizeof *cells; c++) {
+        for (size_t d = 0; d < sizeof dims / sizeof *dims; d++) {
+            int w = 0, h = 0;
+            ui_preview_box_test(61, dims[d][0], dims[d][1], cells[c][0], cells[c][1], &w, &h);
+            if (w < 1 || h < 1 || (i64)w * cells[c][0] * h * cells[c][1] > IMG_ANIM_MAX_PX) allfit = false;
+        }
+    }
+    ui_preview_box_test(61, 498, 332, 12, 26, &pw, &ph);
+    bool b150b = pw == 42 && ph == 13 && (i64)pw * 12 * ph * 26 <= IMG_ANIM_MAX_PX;
+    ui_preview_box_test(61, 498, 289, 12, 26, &pw, &ph);
+    bool b150 = pw == 42 && ph == 12 && (i64)pw * 12 * ph * 26 <= IMG_ANIM_MAX_PX;
+    ui_preview_box_test(61, 220, 164, 12, 26, &pw, &ph);
+    bool b150p = pw == 19 && ph == 7 && (i64)pw * 12 * ph * 26 <= IMG_ANIM_MAX_PX;
+    ui_preview_box_test(61, 0, 0, 12, 26, &pw, &ph);
+    bool bfix = (i64)pw * 12 * ph * 26 <= IMG_ANIM_MAX_PX;
+    ui_preview_box_test(61, 1200, 900, 12, 26, &pw, &ph);
+    bool bbig = (i64)pw * 12 * ph * 26 <= IMG_ANIM_MAX_PX;
+    prefs()->photo = was;
+    check(b1 && b1b && b1p && b1f,
+          "картинки: 100% (клетка 8x18) — прежние боксы 498x332=56x17, 498x289=56x15, 220x164=28x10, фикс=56x22");
+    check(allfit, "картинки: бокс превью при масштабе/высоком DPI влезает в IMG_ANIM_MAX_PX");
+    check(b150b && b150 && b150p && bfix && bbig,
+          "картинки: 150% (клетка 12x26) — 498x332=42x13, 498x289=42x12, 220x164=19x7, фикс-бокс и крупный кадр ограничены");
+}
 /* --imgtest: только жёсткие пределы анимаций в памяти (без окна, звука и сети). */
 int selftest_img_limits(void) {
     term_puts("Astra DS --imgtest\n");
     term_puts("\n  пределы анимаций:\n");
     img_limits_selftest(check);
+    term_puts("\n  бокс картинок при масштабе/DPI:\n");
+    ui_anim_box_checks();
     say("\nИтог: %d ok, %d FAIL, %d ДЕФЕКТ\n", passes, fails, defects);
     return fails ? 1 : 0;
 }

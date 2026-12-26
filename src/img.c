@@ -3202,7 +3202,7 @@ static i64 pa_deadline(void) {
  * IMG_BG_KEEP — dst заполнен, IMG_BG_NONE — ещё качается/нет места (рисовать клетками). */
 int img_anim_bgra(const char *url, int aw, int ah, u32 bar, u32 *dst) {
     if (!s_on || !url || !dst || aw < 1 || ah < 1 || aw > BG_REQ_SIDE || ah > BG_REQ_SIDE) return IMG_BG_NONE;
-    if ((i64)aw * ah > (256 << 10)) return IMG_BG_NONE;   /* крупно (просмотр) — клетками: память того не стоит */
+    if ((i64)aw * ah > IMG_ANIM_MAX_PX) return IMG_BG_NONE;   /* крупно (просмотр) — клетками: память того не стоит */
     { static int calls; if ((calls++ % 120) == 0) win_log("anim bgra: call %dx%d", aw, ah); }
     char u[700];
     u64 key;

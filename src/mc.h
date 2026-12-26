@@ -534,7 +534,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.0.9"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.0.10"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
@@ -921,6 +921,7 @@ void ui_on_message(u64 channel_id, bool mention);
 void ui_tick(void);
 i64 ui_next_wake(void);
 void ui_snapshot(int w, int h, Buf *out);
+void ui_preview_box_test(int tw, int dw, int dh, int cwp, int chp, int *pw, int *ph);   /* --imgtest: бокс превью при клетке cwp x chp */
 void ui_feed_key(const Key *k);
 /* Окно входа (ui.c рисует, движок — login.c/login.h). vless_step — первым шагом спросить ссылку VLESS. */
 void ui_login_begin(bool vless_step);

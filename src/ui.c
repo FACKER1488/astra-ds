@@ -1915,24 +1915,87 @@ static void preview_size(int tw, int *pw, int *ph) {
     if (*ph > (big ? 22 : 15)) *ph = big ? 22 : 15;
     if (*ph < 3) *ph = 3;
 }
-/* Прямоугольник превью при известных натуральных размерах (dw x dh, из API): показ в натуральную
- * величину — 1 пиксель картинки = 1 пиксель экрана, с округлением вверх до целых клеток (8x18 px),
- * но не крупнее бокса preview_size. Без размеров (dw/dh = 0) — прежний фикс-бокс. */
-static void preview_rect(int tw, int dw, int dh, int *pw, int *ph) {
+/* Пиксели клетки окна: при мелкой сетке реальные (зависят от DPI и масштаба Ctrl+/-), вне окна —
+ * прежние 8x18. Раньше preview_rect считал бокс жёстко по 8x18: на 150% клетка 12x26, бокс GIF
+ * 56x17 превращался в 672x442 = 297 Кпикс и не влезал в предел img_anim_bgra (IMG_ANIM_MAX_PX,
+ * 256 Кпикс); клеточный путь для тяжёлых GIF выключен (anim_raster_only) — гифка навсегда
+ * оставалась заглушкой. */
+static void preview_cell_px(int *cw, int *ch) {
+    *cw = 8;
+    *ch = 18;
+#ifdef ASTRA_VIDEO
+    if (giv_ok()) {
+        int a = 0, b = 0;
+        giv_px_size(1, 1, &a, &b);
+        if (a > 0 && b > 0) { *cw = a; *ch = b; }
+    }
+#endif
+}
+/* Ужать бокс в клетках под предел площади кадра анимации при клетке cwp x chp (пропорционально,
+ * как preview_rect_big). */
+static void preview_clamp_anim(int cwp, int chp, int *pw, int *ph) {
+    if (cwp < 1) cwp = 8;
+    if (chp < 1) chp = 18;
+    i64 maxc = IMG_ANIM_MAX_PX / ((i64)cwp * chp);
+    if (maxc < 1) maxc = 1;
+    int mw = *pw > 0 ? *pw : 1, mh = *ph > 0 ? *ph : 1;
+    if ((i64)mw * mh <= maxc) return;
+    int lo = 1, hi = 256;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        i64 a = (i64)mw * mid >> 8, b = (i64)mh * mid >> 8;
+        if (a < 1) a = 1;
+        if (b < 1) b = 1;
+        if (a * b <= maxc) lo = mid; else hi = mid - 1;
+    }
+    mw = (int)((i64)mw * lo >> 8);
+    mh = (int)((i64)mh * lo >> 8);
+    if (mw < 1) mw = 1;
+    if (mh < 1) mh = 1;
+    while ((i64)mw * mh > maxc && mh > 1) mh--;
+    while ((i64)mw * mh > maxc && mw > 1) mw--;
+    *pw = mw;
+    *ph = mh;
+}
+/* Прямоугольник превью (tw — ширина ленты в клетках; cwp x chp — пиксели клетки): при известных
+ * натуральных размерах dw x dh — показ в натуральную величину (1 пиксель картинки = 1 пиксель
+ * экрана) с округлением вверх до целых клеток и не крупнее бокса preview_size; бокс дополнительно
+ * ужимается под IMG_ANIM_MAX_PX, чтобы кадр анимации (GIF/эмбед) гарантированно поместился в
+ * img_anim_bgra. Без размеров (dw/dh = 0) — фикс-бокс preview_size (тоже в пределах предела). */
+static void preview_rect_px(int tw, int dw, int dh, int cwp, int chp, int *pw, int *ph) {
     preview_size(tw, pw, ph);
+    if (cwp < 1) cwp = 8;
+    if (chp < 1) chp = 18;
+    preview_clamp_anim(cwp, chp, pw, ph);
     if (dw < 1 || dh < 1) return;
-    int mw = *pw * 8, mh = *ph * 18;             /* предел бокса в пикселях */
-    int k = 256;                                 /* масштаб (8.8): вписать в бокс, не увеличивая */
+    i64 mw = (i64)*pw * cwp, mh = (i64)*ph * chp;   /* предел бокса в пикселях */
+    i64 k = 256;                                 /* масштаб (8.8): вписать в бокс, не увеличивая */
     if (dw > mw) k = mw * 256 / dw;
-    if ((i64)dh * k > (i64)mh * 256) k = (int)((i64)mh * 256 / dh);
+    if ((i64)dh * k > mh * 256) k = mh * 256 / dh;
     int w = (int)(((i64)dw * k + 128) >> 8), h = (int)(((i64)dh * k + 128) >> 8);
     if (w < 1) w = 1;
     if (h < 1) h = 1;
-    int cw = (w + 7) / 8, ch = (h + 17) / 18;
+    int cw = (w + cwp - 1) / cwp, ch = (h + chp - 1) / chp;
     if (cw > *pw) cw = *pw;
     if (ch > *ph) ch = *ph;
+    if (cw < 1) cw = 1;
+    if (ch < 1) ch = 1;
+    /* округление вверх до целой клетки могло вывести площадь за предел кадра анимации */
+    i64 maxc = IMG_ANIM_MAX_PX / ((i64)cwp * chp);
+    if (maxc < 1) maxc = 1;
+    while ((i64)cw * ch > maxc && ch > 1) ch--;
+    while ((i64)cw * ch > maxc && cw > 1) cw--;
     *pw = cw;
     *ph = ch;
+}
+static void preview_rect(int tw, int dw, int dh, int *pw, int *ph) {
+    int cwp, chp;
+    preview_cell_px(&cwp, &chp);
+    preview_rect_px(tw, dw, dh, cwp, chp, pw, ph);
+}
+/* Для --imgtest (selftest.c): бокс превью при заданной клетке cwp x chp — без окна и настроек. */
+void ui_preview_box_test(int tw, int dw, int dh, int cwp, int chp, int *pw, int *ph) {
+    preview_rect_px(tw, dw, dh, cwp, chp, pw, ph);
 }
 #ifdef ASTRA_VIDEO
 /* «Загружать картинки в чате (бета)»: статическим картинкам ленты даём бокс побольше прежнего —
@@ -3060,7 +3123,14 @@ static void emb_imgsize(const Embed *e, int cw, int *pw, int *ph, const char **u
      * 44x22, иначе гифка 498x289 висела в квадратной серой области с полосами и обрезалась. Для
      * превью-картинки (thumbnail без image) store.c кладёт в iw/ih её размеры — берём и их. Статичные
      * картинки эмбедов остаются в прежнем боксе (их размер — не жалоба владельца, риск регрессии). */
-    if (img_url_gif(*url) && e->iw > 0 && e->ih > 0) preview_rect(bw, e->iw, e->ih, pw, ph);
+    if (img_url_gif(*url)) {
+        if (e->iw > 0 && e->ih > 0) preview_rect(bw, e->iw, e->ih, pw, ph);
+        else {                                     /* без размеров — тот же фикс-бокс, но в пределах кадра анимации */
+            int cwp, chp;
+            preview_cell_px(&cwp, &chp);
+            preview_clamp_anim(cwp, chp, pw, ph);
+        }
+    }
 }
 /* Строки поля (имя, затем значение) в колонке ширины w. */
 static int ef_rows(const Embed *e, int i, int w) {
