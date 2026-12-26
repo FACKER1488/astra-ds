@@ -109,7 +109,7 @@ int g_gw_ping = -1;
 
 /* Заголовки: узлы curl_slist собраны вручную, чтобы токен не копировался в кучу curl. */
 static char h_super[1400];
-static struct curl_slist n_auth, n_super, n_ct, n_origin, n_ref, n_locale, n_lang, n_debug, n_tz;
+static struct curl_slist n_origin, n_ref, n_locale, n_lang, n_debug, n_tz;
 static char h_tz[96];                           /* X-Discord-Timezone: Европа/... (как шлёт любой клиент), "" — не определён */
 /* Часовой пояс IANA: Windows — ICU из системы (icu.dll, Windows 10 1903+), Linux — /etc/localtime -> zoneinfo/.
  * Только символы [A-Za-z0-9_/+-]; не определили — заголовок не шлём. */
@@ -163,7 +163,7 @@ static void tz_detect(void) {
     for (const char *p = z; ok && *p; p++) ok = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || strchr("_/+-", *p);
     if (ok) snprintf(h_tz, sizeof h_tz, "X-Discord-Timezone: %s", z);
 }
-static struct curl_slist *hdr_json, *hdr_plain;
+
 
 /* Временно здесь, до переноса в mc.h координатором: */
 void net_curl_common(CURL *e);                  /* общие настройки — и для проверки туннеля в vless.c */
@@ -341,17 +341,13 @@ bool net_init(void) {
     base64_enc(PROPS, strlen(PROPS), &b);
     snprintf(h_super, sizeof h_super, "X-Super-Properties: %s", b.p);
     buf_free(&b);
-    /* Порядок: Authorization, X-Super-Properties, [Content-Type], Origin, ... */
-    n_auth.data = (char *)secret_auth_header();
-    n_super.data = h_super;
-    n_ct.data = "Content-Type: application/json";
+    /* Неизменный хвост заголовков (общий): Origin, Referer, ... Остальные звенья —
+     * свои у каждого запроса (Req.hn_*): запросы идут параллельно. */
     n_origin.data = "Origin: https://discord.com";
     n_ref.data = "Referer: https://discord.com/channels/@me";
     n_locale.data = h_locale;
     n_lang.data = h_lang;
     n_debug.data = "X-Debug-Options: bugReporterEnabled";
-    n_auth.next = &n_super;
-    n_ct.next = &n_origin;
     n_origin.next = &n_ref;
     n_ref.next = &n_locale;
     tz_detect();
@@ -360,8 +356,6 @@ bool net_init(void) {
     n_locale.next = h_tz[0] ? &n_tz : &n_lang;
     n_lang.next = &n_debug;
     n_debug.next = NULL;
-    hdr_json = &n_auth;
-    hdr_plain = &n_auth;
     return true;
 }
 
@@ -381,6 +375,8 @@ typedef struct Req {
     CURL *e;
     bool via_vless;
     Resp r;
+    /* свои звенья заголовков: у параллельных запросов они не должны быть общими */
+    struct curl_slist hn_auth, hn_super, hn_ct, hn_xh, hn_ck, hn_crt, hn_cses;
     /* отправка файла: тело multipart = head + файл (потоком, кусками) + tail */
     FILE *fp;
     i64 fsize, fsent;
@@ -388,8 +384,9 @@ typedef struct Req {
     size_t hoff, toff;
 } Req;
 
+#define Q_PAR 4                                 /* сколько GET-запросов может идти одновременно */
 static CURLM *g_multi;
-static Req *q_head, *q_tail, *q_active;
+static Req *q_head, *q_tail, *q_act;            /* q_act — цепочка активных (через next) */
 static i64 g_rate_until;
 
 bool g_readonly;
@@ -412,8 +409,8 @@ static Req *req_new(const char *method, const char *path, const char *body, Http
     r->ctx = ctx;
     return r;
 }
-static struct curl_slist n_xh;                  /* доп. заголовок текущего запроса — перед Origin */
 static void req_queue(Req *r) {
+    r->next = NULL;
     if (q_tail) q_tail->next = r; else q_head = r;
     q_tail = r;
 }
@@ -442,23 +439,33 @@ void http_async_delayed(const char *method, const char *path, const char *body, 
     r->overtake = true;                         /* отложенный запрос не держит очередь: остальные идут вперёд */
     req_queue(r);
 }
-/* Первый запрос, который можно запускать сейчас: идём с головы; ждущий 429 держит очередь
- * (порядок сообщений), отложенный (overtake) — пропускается. *wake — когда проснуться, если никого. */
+/* Чтения (GET/HEAD) могут идти параллельно (до Q_PAR); изменяющие запросы (POST/PUT/PATCH/DELETE
+ * и т. п.) — строго по одному и только когда других активных нет, чтобы порядок отправки
+ * сообщений и правок сохранялся. */
 static bool is_send(const Req *r);
 static bool cap_holds_sends(void);
-static Req **q_pick(i64 now, i64 *wake) {
+static bool req_is_read(const Req *r) { return !strcmp(r->method, "GET") || !strcmp(r->method, "HEAD"); }
+/* Первый запрос, который можно запускать сейчас, при данных правах: идём с головы; ждущий 429
+ * держит очередь (порядок сообщений), отложенный (overtake) — пропускается. *wake — когда
+ * проснуться, если никого. */
+static Req **q_pick(i64 now, i64 *wake, bool allow_read, bool allow_write) {
     *wake = INT64_MAX;
     for (Req **pp = &q_head; *pp; pp = &(*pp)->next) {
         Req *r = *pp;
         if (cap_holds_sends() && is_send(r)) continue;   /* ревью 6 М2: сообщение за капчей — следующие ждут за ним */
         i64 t = r->not_before > g_rate_until ? r->not_before : g_rate_until;
-        if (now >= t) return pp;
-        if (t < *wake) *wake = t;
-        if (!r->overtake) return NULL;
+        if (now < t) {
+            if (t < *wake) *wake = t;
+            if (!r->overtake) return NULL;
+            continue;
+        }
+        if (req_is_read(r) ? allow_read : allow_write) return pp;
+        if (r->overtake) continue;
+        return NULL;
     }
     return NULL;
 }
-bool http_busy(void) { return q_active || q_head; }
+bool http_busy(void) { return q_act || q_head; }
 
 static size_t write_cb(char *p, size_t sz, size_t n, void *ud) {
     Buf *b = ud;
@@ -730,17 +737,22 @@ static char h_mp[96];                           /* Content-Type: multipart/form-
 static struct curl_slist n_auth_u, n_super_u, n_mp;
 
 static void start_req(Req *r, CURLM *multi) {
-    /* Цепочка заголовков: с телом нужен Content-Type между X-Super-Properties и Origin. */
+    /* Своя цепочка заголовков у запроса (запросы идут параллельно, общие узлы менять нельзя):
+     * Authorization, X-Super-Properties, [Content-Type], [X-Context-Properties], [капча], Origin, ... */
     if (!r->fp) {
         struct curl_slist *tail = &n_origin;
-        if (r->xhdr) { n_xh = (struct curl_slist){ r->xhdr, &n_origin }; tail = &n_xh; }
-        struct curl_slist *after = cap_headers(r, tail) ? &n_ck : tail;
-        n_ct.next = after;
-        n_super.next = r->body ? &n_ct : after;
+        if (r->xhdr) { r->hn_xh = (struct curl_slist){ r->xhdr, &n_origin }; tail = &r->hn_xh; }
+        struct curl_slist *after = tail;
+        if (r->cap_round && CP.h_key && CP.r == r) {   /* заголовки повтора после капчи */
+            r->hn_ck = (struct curl_slist){ CP.h_key, CP.h_rqt ? &r->hn_crt : CP.h_sess ? &r->hn_cses : tail };
+            r->hn_crt = (struct curl_slist){ CP.h_rqt, CP.h_sess ? &r->hn_cses : tail };
+            r->hn_cses = (struct curl_slist){ CP.h_sess, tail };
+            after = &r->hn_ck;
+        }
+        r->hn_ct = (struct curl_slist){ "Content-Type: application/json", after };
+        r->hn_super = (struct curl_slist){ h_super, r->body ? &r->hn_ct : after };
+        r->hn_auth = (struct curl_slist){ (char *)secret_auth_header(), &r->hn_super };
     }
-    n_auth_u = (struct curl_slist){ (char *)secret_auth_header(), &n_super_u };
-    n_super_u = (struct curl_slist){ h_super, &n_mp };
-    n_mp = (struct curl_slist){ h_mp, &n_origin };
     CURL *e = curl_easy_init();
     if (!e) { r->e = NULL; return; }
     char url[512];
@@ -748,13 +760,18 @@ static void start_req(Req *r, CURLM *multi) {
     net_curl_common(e);
     if (!set_route(e, &r->via_vless)) { curl_easy_cleanup(e); r->e = NULL; return; }
     curl_easy_setopt(e, CURLOPT_URL, url);
-    curl_easy_setopt(e, CURLOPT_HTTPHEADER, r->body ? hdr_json : hdr_plain);
+    curl_easy_setopt(e, CURLOPT_HTTPHEADER, &r->hn_auth);
     curl_easy_setopt(e, CURLOPT_CUSTOMREQUEST, r->method);
     curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(e, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, &r->r.body);
     if (r->fp) {
+        /* Отправка файла идёт отдельным multi (UP) и параллельно очереди REST; её заголовки —
+         * общие неизменные n_auth_u/n_super_u/n_mp (одна отправка за раз) с хвостом Origin... */
+        n_auth_u = (struct curl_slist){ (char *)secret_auth_header(), &n_super_u };
+        n_super_u = (struct curl_slist){ h_super, &n_mp };
+        n_mp = (struct curl_slist){ h_mp, &n_origin };
         r->hoff = r->toff = 0;
         r->fsent = 0;
         fseek(r->fp, 0, SEEK_SET);
@@ -1083,49 +1100,78 @@ bool send_file_ex(u64 channel_id, const char *path, const char *text, bool spoil
     return true;
 }
 
+/* Вынуть выбранный запрос из очереди (q_tail — последний в очереди). */
+static Req *q_take(Req **pp) {
+    Req *r = *pp;
+    *pp = r->next;
+    if (q_tail == r) {
+        q_tail = q_head;
+        while (q_tail && q_tail->next) q_tail = q_tail->next;
+    }
+    r->next = NULL;
+    return r;
+}
+static void q_act_del(Req *r) {
+    for (Req **pp = &q_act; *pp; pp = &(*pp)->next) {
+        if (*pp == r) { *pp = r->next; r->next = NULL; return; }
+    }
+}
+static void q_act_state(int *nread, bool *writer) {
+    *nread = 0;
+    *writer = false;
+    for (const Req *a = q_act; a; a = a->next) {
+        if (req_is_read(a)) (*nread)++;
+        else *writer = true;
+    }
+}
 void http_service(void) {
     if (!g_multi) g_multi = curl_multi_init();
     up_service();
     cap_service();
     i64 now = now_ms();
-    /* VLESS включён, но не работает: очередь ждёт (интерфейс предложит выбор), напрямую не идём */
-    i64 wk;
-    Req **pp = !q_active && q_head && route_ok() ? q_pick(now, &wk) : NULL;
-    if (pp) {
-        q_active = *pp;
-        *pp = q_active->next;
-        if (q_tail == q_active) {                /* хвост — последний оставшийся */
-            q_tail = q_head;
-            while (q_tail && q_tail->next) q_tail = q_tail->next;
-        }
-        q_active->next = NULL;
-        buf_free(&q_active->r.body);
-        q_active->attempts++;
-        start_req(q_active, g_multi);
-        if (!q_active->e) {                      /* curl не создал запрос: ответ «нет связи», очередь идёт дальше */
-            Req *r = q_active;
-            q_active = NULL;
+    /* VLESS включён, но не работает: очередь ждёт (интерфейс предложит выбор), напрямую не идём.
+     * GET/HEAD идут параллельно (до Q_PAR), изменяющие — по одному и только без других активных. */
+    while (q_head && route_ok()) {
+        int nread;
+        bool writer;
+        q_act_state(&nread, &writer);
+        bool allow_read = !writer && nread < Q_PAR;
+        bool allow_write = q_act == NULL;
+        if (!allow_read && !allow_write) break;
+        i64 wk;
+        Req **pp = q_pick(now, &wk, allow_read, allow_write);
+        if (!pp) break;
+        Req *r = q_take(pp);
+        r->next = q_act;
+        q_act = r;
+        buf_free(&r->r.body);
+        r->attempts++;
+        start_req(r, g_multi);
+        if (!r->e) {                             /* curl не создал запрос: ответ «нет связи», очередь идёт дальше */
+            q_act_del(r);
             r->r.status = 0;
             if (r->cb) r->cb(&r->r, r->ctx);
             free_req(r);
-            return;
+            continue;
         }
     }
-    if (!q_active) return;
+    if (!q_act) return;
     int running = 0;
     curl_multi_perform(g_multi, &running);
     CURLMsg *m;
     int left;
     while ((m = curl_multi_info_read(g_multi, &left))) {
-        if (m->msg != CURLMSG_DONE || !q_active || m->easy_handle != q_active->e) continue;
-        Req *r = q_active;
+        if (m->msg != CURLMSG_DONE) continue;
+        Req *r = NULL;
+        for (Req *a = q_act; a; a = a->next) if (a->e == m->easy_handle) { r = a; break; }
+        if (!r) continue;
         long status = 0;
         if (m->data.result == CURLE_OK) curl_easy_getinfo(r->e, CURLINFO_RESPONSE_CODE, &status);
         if (r->via_vless) vless_report_failure(status > 0 ? NULL : path_error(m->data.result) ? "REST" : NULL);
         curl_multi_remove_handle(g_multi, r->e);
         curl_easy_cleanup(r->e);
         r->e = NULL;
-        q_active = NULL;
+        q_act_del(r);
         r->r.status = status;
         if (status == 429 && r->attempts < 3) {
             double after = 1.0;
@@ -1157,11 +1203,11 @@ void http_service(void) {
 }
 
 static i64 q_next_wake(void) {
-    if (q_active) return now_ms() + 10;         /* опрос только пока идёт запрос */
+    if (q_act) return now_ms() + 10;            /* опрос только пока идёт запрос */
     if (q_head) {
         if (!route_ok()) return INT64_MAX;       /* разбудит vless (wake_signal) при смене состояния */
         i64 now = now_ms(), wk;
-        if (q_pick(now, &wk)) return now;
+        if (q_pick(now, &wk, true, true)) return now;
         return wk;
     }
     return INT64_MAX;
@@ -1643,7 +1689,13 @@ void gw_voice_state(u64 guild, u64 channel, bool mute, bool deaf) {
 void net_cleanup(void) {
     gw_stop();
     while (q_head) { Req *r = q_head; q_head = r->next; free_req(r); }
-    if (q_active) { curl_multi_remove_handle(g_multi, q_active->e); curl_easy_cleanup(q_active->e); free_req(q_active); q_active = NULL; }
+    while (q_act) {
+        Req *r = q_act;
+        q_act = r->next;
+        if (r->e) { curl_multi_remove_handle(g_multi, r->e); curl_easy_cleanup(r->e); }
+        free_req(r);
+    }
+    q_tail = NULL;
     if (UP.r) { UP.r->cb = NULL; up_finish(0); }   /* выход: без уведомлений */
     if (CP.r) { Req *r = CP.r; cap_clear(); free_req(r); }
     if (UP.m) { curl_multi_cleanup(UP.m); UP.m = NULL; }

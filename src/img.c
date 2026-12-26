@@ -944,8 +944,10 @@ static char *bg_proxy_url(const char *o, int rw, int rh) {
  * лимит (AV_BG_N штук, AV_BG_BYTES байт) - строгий контроль памяти, лента не съедает просмотр.
  * Только в памяти (на диск ничего), при освобождении — затирание; превью вложений (K_PV) — как раньше.
  * Чтобы не долбить CDN при прокрутке, загрузка начинается, только если картинка видна не меньше
- * LOAD_DELAY_MS подряд; одновременно — не больше одной загрузки. Неудачи помнятся только ключом
- * (64 бита, без данных картинки), чтобы не повторять их по кругу. */
+ * LOAD_DELAY_MS подряд; одновременно — до DL_PAR мелких загрузок (клетки, аватары/значки/эмодзи,
+ * мелкие растры) и до DL_HEAVY_PAR тяжёлых (GIF/Lottie/APNG и крупные растры; через VLESS — одна,
+ * чтобы не забивать общий туннель). Неудачи помнятся только ключом (64 бита, без данных картинки),
+ * чтобы не повторять их по кругу. */
 #define NENT 192                                /* картинок на экране одновременно, не больше */
 #define FRAME_MAX_BYTES (512u << 10)            /* жёсткий предел клеток видимого кадра */
 #define LOAD_DELAY_MS 150                       /* картинка должна быть видна столько, прежде чем качать */
@@ -996,7 +998,7 @@ static size_t s_bgbytes;                        /* декодированные 
 static struct { u64 key; i64 until; } s_fail[NFAIL];
 static int s_nfail;
 static void dl_end(void);
-static Ent *dl_ent(void);
+static void dl_abort(Ent *e);
 static bool dl_heavy(const char *u);            /* GIF/Lottie: файл нужен целиком (предел ответа выше) */
 static void lrun_cancel(Ent *e);                /* отмена пошаговой раскадровки Lottie для записи */
 static int stick_max(void);
@@ -1024,7 +1026,7 @@ static void ent_free(Ent *e) {
         e->lframes = NULL;
     }
     if (e->lrun) { lottie_run_end(e->lrun); e->lrun = NULL; }
-    if (e->state == ST_LOAD && dl_ent() == e) dl_end();
+    if (e->state == ST_LOAD) dl_abort(e);
     if (e->cells) { s_bytes -= ent_bytes(e); wipe(e->cells, ent_bytes(e)); free(e->cells); }
     if (e->anim) { s_anbytes -= anim_bytes(e); wipe(e->anim, anim_bytes(e)); free(e->anim); }
     if (e->adel) { wipe(e->adel, (size_t)e->animn * sizeof(u16)); free(e->adel); }
@@ -2142,57 +2144,68 @@ static void live_tick(void) {
 }
 
 /* ======================= загрузка ======================= */
-static struct {
-    CURLM *m;
+#define DL_PAR 6                                /* слотов загрузки: мелкие (клетки, аватары/значки/эмодзи/превью) — до 6 параллельно */
+#define DL_HEAVY_PAR 2                          /* тяжёлых (GIF/Lottie/APNG, крупный растр) одновременно напрямую; через VLESS — 1 */
+typedef struct {
     CURL *e;
     Ent *ent;
     u8 *buf;
     size_t len, cap;
     bool over;
     bool size_checked;
+} DlSlot;
+static struct {
+    CURLM *m;
+    DlSlot sl[DL_PAR];
+    /* рабочая копия завершённой загрузки: слот переносится сюда, пока dl_finish разбирает байты */
+    CURL *e;
+    Ent *ent;
+    u8 *buf;
+    size_t len, cap;
+    bool over;
 } D;
 
 static size_t dl_write(char *p, size_t sz, size_t n, void *ud) {
-    (void)ud;
+    DlSlot *s = ud;
     size_t t = sz * n;
-    if (D.ent && !D.size_checked) {              /* один раз: по длине ответа отсечь слишком тяжёлую анимацию целиком */
-        D.size_checked = true;
+    if (s->ent && !s->size_checked) {            /* один раз: по длине ответа отсечь слишком тяжёлую анимацию целиком */
+        s->size_checked = true;
         curl_off_t cl = -1;
-        if (curl_easy_getinfo(D.e, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl) == CURLE_OK && cl > 0) {
-            const char *u = D.ent->url;
+        if (curl_easy_getinfo(s->e, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl) == CURLE_OK && cl > 0) {
+            const char *u = s->ent->url;
             if (u && heavy_url(u) && cl > (curl_off_t)anim_dl_max(u)) {   /* тяжелее предела — целиком не качаем: плашка */
-                heavy_add_ent(D.ent, D.ent->key);
-                D.over = true;
+                heavy_add_ent(s->ent, s->ent->key);
+                s->over = true;
                 win_log("img: heavy %lldКБ -> не запускается url=%.80s", (long long)(cl >> 10), u);
                 return 0;
             }
         }
     }
-    size_t lim = D.ent ? dl_cap(D.ent->url, D.ent->kind) : DL_MAX;   /* предел по классу запроса */
-    if (D.ent && D.ent->txt && lim > TXT_MAX) lim = TXT_MAX;   /* тексту на превью хватает первых КБ */
-    if (D.len + t > lim) {
+    size_t lim = s->ent ? dl_cap(s->ent->url, s->ent->kind) : DL_MAX;   /* предел по классу запроса */
+    if (s->ent && s->ent->txt && lim > TXT_MAX) lim = TXT_MAX;   /* тексту на превью хватает первых КБ */
+    if (s->len + t > lim) {
         /* нет Content-Length: тяжёлую анимацию ловим по факту переполнения — так же помечаем
          * «не запускается», иначе лента осталась бы на вечной «загрузке» и качала бы заново */
-        if (D.ent && D.ent->url && heavy_url(D.ent->url)) {
-            heavy_add_ent(D.ent, D.ent->key);
-            win_log("img: heavy >%lldКБ (нет длины ответа) -> не скачивается url=%.80s", (long long)(lim >> 10), D.ent->url);
+        if (s->ent && s->ent->url && heavy_url(s->ent->url)) {
+            heavy_add_ent(s->ent, s->ent->key);
+            win_log("img: heavy >%lldКБ (нет длины ответа) -> не скачивается url=%.80s", (long long)(lim >> 10), s->ent->url);
         }
-        D.over = true;
+        s->over = true;
         return 0;
     }
-    if (D.len + t > D.cap) {                    /* рост с затиранием старого блока */
-        size_t c = D.cap ? D.cap : 4096;
-        while (c < D.len + t) c *= 2;
+    if (s->len + t > s->cap) {                   /* рост с затиранием старого блока */
+        size_t c = s->cap ? s->cap : 4096;
+        while (c < s->len + t) c *= 2;
         if (c > lim) c = lim;
         u8 *nb = malloc(c);
         if (!nb) return 0;
-        if (D.len) memcpy(nb, D.buf, D.len);
-        if (D.buf) { wipe(D.buf, D.cap); free(D.buf); }
-        D.buf = nb;
-        D.cap = c;
+        if (s->len) memcpy(nb, s->buf, s->len);
+        if (s->buf) { wipe(s->buf, s->cap); free(s->buf); }
+        s->buf = nb;
+        s->cap = c;
     }
-    memcpy(D.buf + D.len, p, t);
-    D.len += t;
+    memcpy(s->buf + s->len, p, t);
+    s->len += t;
     return t;
 }
 
@@ -2202,6 +2215,7 @@ static void dl_drop_buf(void) {
     D.len = D.cap = 0;
     D.over = false;
 }
+/* Конец разбора завершённой загрузки: закрыть её easy-хэндл и стереть рабочую копию байтов. Слот уже свободен. */
 static void dl_end(void) {
     if (D.e) {
         if (D.m) curl_multi_remove_handle(D.m, D.e);
@@ -2211,12 +2225,29 @@ static void dl_end(void) {
     D.ent = NULL;
     dl_drop_buf();
 }
+/* Прервать загрузку записи (ушла с экрана/вытеснена): освободить только её слот, остальные не трогать. */
+static void dl_abort(Ent *e) {
+    if (!e) return;
+    for (int i = 0; i < DL_PAR; i++) {
+        DlSlot *s = &D.sl[i];
+        if (s->ent != e) continue;
+        if (s->e) {
+            if (D.m) curl_multi_remove_handle(D.m, s->e);
+            curl_easy_cleanup(s->e);
+        }
+        if (s->buf) { wipe(s->buf, s->cap); free(s->buf); }
+        memset(s, 0, sizeof *s);
+    }
+}
+static int dl_active(void) {
+    int n = 0;
+    for (int i = 0; i < DL_PAR; i++) if (D.sl[i].ent) n++;
+    return n;
+}
 
 /* Маршрут как у всего трафика (net.c): VLESS выключен — напрямую; включён — только через его SOCKS5;
  * включён, но не работает — NULL: ждём, напрямую не идём. */
 static const char *route(void) { return vless_state() == VL_OFF ? "" : vless_proxy_url(); }
-
-static Ent *dl_ent(void) { return D.ent; }
 
 /* Файл, который нужен целиком ради кадров: GIF (обычно 50 КБ - 2 МБ), Lottie-стикер (.json до
  * сотен КБ) и APNG-стикер (.png). Первый кадр JPEG весил бы 3 КБ — анимации не было бы. */
@@ -2257,65 +2288,88 @@ void img_scroll_hold(int ms) {
 }
 static bool scroll_waiting(i64 now) { return s_scroll_pend && now < s_scroll_until; }
 
+/* Тяжёлая загрузка: анимация целиком (GIF/Lottie/APNG) или крупный растр (просмотр/фото во весь
+ * экран). Мелкие растры (аватары, значки, эмодзи, превью в ленте) — не тяжёлые: идут параллельно. */
+static bool is_heavy(const Ent *e) {
+    if (dl_heavy(e->url)) return true;
+    return e->kind == K_BG && (i64)e->w * e->h > (256 * 256);
+}
+
 static void dl_start(void) {
-    Ent *best = NULL;
-    bool waiting = false;
     i64 now = now_ms();
     if (scroll_waiting(now)) return;             /* листают: ни одной новой загрузки */
-    for (int i = 0; i < NENT; i++) {
-        Ent *e = &s_e[i];
-        if (e->state == ST_WANT && visible(e)) waiting = true;
-        if (eligible(e, now) && (!best || e->seen_at < best->seen_at)) best = e;   /* дольше всех видна */
+    for (;;) {
+        int active = 0, heavy = 0;
+        DlSlot *sl = NULL;
+        for (int i = 0; i < DL_PAR; i++) {
+            if (!D.sl[i].ent) { if (!sl) sl = &D.sl[i]; continue; }
+            active++;
+            if (is_heavy(D.sl[i].ent)) heavy++;
+        }
+        if (!sl) break;                          /* все слоты заняты */
+        /* Тяжёлые через VLESS — по одной (общий туннель: голос/WS не должны ждать), напрямую — до DL_HEAVY_PAR */
+        const char *rt = route();
+        int heavy_max = rt && rt[0] ? 1 : DL_HEAVY_PAR;
+        Ent *best = NULL;
+        bool waiting = false;
+        for (int i = 0; i < NENT; i++) {
+            Ent *e = &s_e[i];
+            if (e->state == ST_WANT && visible(e)) waiting = true;
+            if (!eligible(e, now)) continue;
+            if (is_heavy(e) && heavy >= heavy_max) continue;   /* тяжёлые — не больше heavy_max одновременно */
+            if (!best || e->seen_at < best->seen_at) best = e;   /* дольше всех видна */
+        }
+        if (!best) {                             /* очередь пуста: соединение и multi не держим */
+            if (!waiting && active == 0 && D.m) { curl_multi_cleanup(D.m); D.m = NULL; }
+            return;
+        }
+        const char *proxy = route();
+        if (!proxy) {
+            static i64 lt; if (now_ms() - lt >= 5000) { lt = now_ms(); win_log("img: dl start kind=%d -> no route", best->kind); }
+            return;
+        }
+        /* последняя линия обороны: только хосты Discord и только https */
+        if (!cdn_host_ok(best->url)) {
+            ent_free(best);
+            continue;
+        }
+        if (!D.m) D.m = curl_multi_init();
+        CURL *h = D.m ? curl_easy_init() : NULL;
+        if (!h) { dl_fail(best, 30000); continue; }
+        static struct curl_slist acc = { "Accept: image/jpeg", NULL };
+        net_curl_common(h);
+        curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "https");
+        curl_easy_setopt(h, CURLOPT_PROXY, proxy);
+        curl_easy_setopt(h, CURLOPT_NOPROXY, "");
+        if (proxy[0]) curl_easy_setopt(h, CURLOPT_SOCKS5_AUTH, (long)CURLAUTH_BASIC);
+        curl_easy_setopt(h, CURLOPT_URL, best->url);
+        curl_easy_setopt(h, CURLOPT_HTTPHEADER, &acc);
+        curl_easy_setopt(h, CURLOPT_HTTPGET, 1L);
+        curl_easy_setopt(h, CURLOPT_TIMEOUT, is_heavy(best) ? 60L : 15L);   /* растр — файлы по 1-3 МБ через туннель: не гнать */
+        curl_easy_setopt(h, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)dl_cap(best->url, best->kind));
+        /* предел скорости приёма: туннель один на всех (голосовой WS - его RTT и есть показанный пинг,
+         * UDP голоса/видео, REST). Через VLESS вспышка 1-3 МБ на полной скорости забивала VLESS-TCP -
+         * heartbeat стоял в очереди за загрузкой, пинг 400-7000 мс, поэтому через туннель режем до
+         * 384 КБ/с (мелкие — 128 КБ/с). Без VLESS (напрямую) туннеля нет: тяжёлые анимации и растровые
+         * загрузки не душим — GIF на 4-5 МБ должен скачиваться за секунды, а не 13 с. */
+        if (proxy[0]) {
+            curl_off_t rate = is_heavy(best) ? (curl_off_t)(384 << 10) : (curl_off_t)(128 << 10);
+            curl_easy_setopt(h, CURLOPT_MAX_RECV_SPEED_LARGE, rate);
+        }
+        memset(sl, 0, sizeof *sl);
+        sl->e = h;
+        sl->ent = best;
+        curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, dl_write);
+        curl_easy_setopt(h, CURLOPT_WRITEDATA, sl);
+        if (curl_multi_add_handle(D.m, h) != CURLM_OK) {
+            curl_easy_cleanup(h);
+            memset(sl, 0, sizeof *sl);
+            dl_fail(best, 30000);
+            continue;
+        }
+        best->state = ST_LOAD;
+        win_log("img: dl start kind=%d %dx%d px=%d url=%.110s", best->kind, best->w, best->h, (int)best->px, best->url ? best->url : "-");
     }
-    if (!best) {                                /* очередь пуста: соединение и multi не держим */
-        if (!waiting && D.m) { curl_multi_cleanup(D.m); D.m = NULL; }
-        return;
-    }
-    const char *proxy = route();
-    if (!proxy) {
-        static i64 lt; if (now_ms() - lt >= 5000) { lt = now_ms(); win_log("img: dl start kind=%d -> no route", best->kind); }
-        return;
-    }
-    /* последняя линия обороны: только хосты Discord и только https */
-    if (!cdn_host_ok(best->url)) {
-        ent_free(best);
-        return;
-    }
-    if (!D.m) D.m = curl_multi_init();
-    D.e = D.m ? curl_easy_init() : NULL;
-    if (!D.e) { dl_fail(best, 30000); return; }
-    static struct curl_slist acc = { "Accept: image/jpeg", NULL };
-    net_curl_common(D.e);
-    curl_easy_setopt(D.e, CURLOPT_PROTOCOLS_STR, "https");
-    curl_easy_setopt(D.e, CURLOPT_PROXY, proxy);
-    curl_easy_setopt(D.e, CURLOPT_NOPROXY, "");
-    if (proxy[0]) curl_easy_setopt(D.e, CURLOPT_SOCKS5_AUTH, (long)CURLAUTH_BASIC);
-    curl_easy_setopt(D.e, CURLOPT_URL, best->url);
-    curl_easy_setopt(D.e, CURLOPT_HTTPHEADER, &acc);
-    curl_easy_setopt(D.e, CURLOPT_HTTPGET, 1L);
-    curl_easy_setopt(D.e, CURLOPT_TIMEOUT, best->kind == K_BG ? 60L : dl_heavy(best->url) ? 60L : 15L);   /* растр — файлы по 1-3 МБ через туннель: не гнать */
-    curl_easy_setopt(D.e, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)dl_cap(best->url, best->kind));
-    /* предел скорости приёма: туннель один на всех (голосовой WS - его RTT и есть показанный пинг,
-     * UDP голоса/видео, REST). Через VLESS вспышка 1-3 МБ на полной скорости забивала VLESS-TCP -
-     * heartbeat стоял в очереди за загрузкой, пинг 400-7000 мс, поэтому через туннель режем до
-     * 384 КБ/с (мелкие — 128 КБ/с). Без VLESS (напрямую) туннеля нет: тяжёлые анимации и растровые
-     * загрузки не душим — GIF на 4-5 МБ должен скачиваться за секунды, а не 13 с. */
-    if (proxy[0]) {
-        curl_off_t rate = (best->kind == K_BG || dl_heavy(best->url)) ? (curl_off_t)(384 << 10) : (curl_off_t)(128 << 10);
-        curl_easy_setopt(D.e, CURLOPT_MAX_RECV_SPEED_LARGE, rate);
-    }
-    curl_easy_setopt(D.e, CURLOPT_WRITEFUNCTION, dl_write);
-    curl_easy_setopt(D.e, CURLOPT_WRITEDATA, NULL);
-    if (curl_multi_add_handle(D.m, D.e) != CURLM_OK) {
-        curl_easy_cleanup(D.e);
-        D.e = NULL;
-        dl_fail(best, 30000);
-        return;
-    }
-    best->state = ST_LOAD;
-    D.ent = best;
-    D.size_checked = false;
-    win_log("img: dl start kind=%d %dx%d px=%d url=%.110s", best->kind, best->w, best->h, (int)best->px, best->url ? best->url : "-");
 }
 
 /* ======================= кадры анимации: GIF и Lottie =======================
@@ -3403,9 +3457,9 @@ void img_service(void) {
         s_scroll_pend = false;
         ui_dirty();
     }
-    if (!D.e) dl_start();
-    if (!D.e) {                                 /* простаивающий multi не держим: с ним img_next_wake
-                                                 * возвращал now_ms() и главный цикл жёг ядро вхолостую */
+    dl_start();                                  /* занять свободные слоты */
+    if (!D.m || dl_active() == 0) {              /* простаивающий multi не держим: с ним img_next_wake
+                                                  * возвращал now_ms() и главный цикл жёг ядро вхолостую */
         if (D.m) { curl_multi_cleanup(D.m); D.m = NULL; }
         return;
     }
@@ -3413,8 +3467,22 @@ void img_service(void) {
     curl_multi_perform(D.m, &running);
     CURLMsg *m;
     int left;
-    while ((m = curl_multi_info_read(D.m, &left)))
-        if (m->msg == CURLMSG_DONE && m->easy_handle == D.e) { dl_finish(m->data.result); break; }
+    while ((m = curl_multi_info_read(D.m, &left))) {
+        if (m->msg != CURLMSG_DONE) continue;
+        DlSlot *s = NULL;
+        for (int i = 0; i < DL_PAR; i++) if (D.sl[i].ent && D.sl[i].e == m->easy_handle) { s = &D.sl[i]; break; }
+        if (!s) continue;
+        /* разобрать завершённую загрузку из рабочей копии D; её слот свободен сразу (dl_end закроет хэндл) */
+        D.e = s->e;
+        D.ent = s->ent;
+        D.buf = s->buf;
+        D.len = s->len;
+        D.cap = s->cap;
+        D.over = s->over;
+        memset(s, 0, sizeof *s);
+        dl_finish(m->data.result);
+    }
+    dl_start();                                  /* освободившиеся слоты — следующую загрузку сразу */
 }
 
 int img_waitables(Waitable *out, int max) { (void)out; (void)max; return 0; }
@@ -3423,7 +3491,7 @@ i64 img_next_wake(void) {
     if (!s_on) return INT64_MAX;
 #ifndef ASTRA_DIAG_PREFIX
     if (gb_hidden()) {                           /* скрыто/свёрнуто: анимации не нужны, только докачка */
-        if (D.e) return now_ms() + 40;
+        if (dl_active()) return now_ms() + 40;
         return INT64_MAX;
     }
     bool act = gb_active();                      /* не в фокусе: Lottie не будим, GIF/стикеры живут */
@@ -3439,7 +3507,7 @@ i64 img_next_wake(void) {
     i64 pt = pa_deadline();                      /* растровые кадры APNG/GIF: следующая смена */
     if (pt < t) t = pt;
     if (s_scroll_pend && s_scroll_until < t) t = s_scroll_until;   /* разбудить цикл к концу листания */
-    if (D.e) { i64 a = now_ms() + 40; return a < t ? a : t; }   /* опрос только пока идёт загрузка: реже будить цикл */
+    if (dl_active()) { i64 a = now_ms() + 40; return a < t ? a : t; }   /* опрос только пока идёт загрузка: реже будить цикл */
     if (!route()) return t;                      /* ждём VLESS (он разбудит цикл) */
     /* Листание: загрузки придерживаются (dl_start), поэтому сроки «пора начинать» — не повод
      * крутить цикл с нулевым таймаутом. Разбудит конец удержания (s_scroll_until выше). */
@@ -3452,6 +3520,15 @@ i64 img_next_wake(void) {
 }
 
 void img_forget(void) {
+    for (int i = 0; i < DL_PAR; i++) {
+        DlSlot *s = &D.sl[i];
+        if (s->e) {
+            if (D.m) curl_multi_remove_handle(D.m, s->e);
+            curl_easy_cleanup(s->e);
+        }
+        if (s->buf) { wipe(s->buf, s->cap); free(s->buf); }
+        memset(s, 0, sizeof *s);
+    }
     dl_end();
     if (D.m) { curl_multi_cleanup(D.m); D.m = NULL; }
     for (int i = 0; i < NENT; i++) if (s_e[i].state != ST_FREE) ent_free(&s_e[i]);
@@ -3681,6 +3758,21 @@ int img_limits_selftest(void (*check)(bool ok, const char *what)) {
         check(no, "анимации: put_anim не принимает третью GIF при двух в памяти");
         free(blk);
         free(del);
+    }
+    {   /* классификация тяжести: аватары/значки/мелкие растры и клетки — лёгкие (идут параллельно),
+         * анимации целиком и крупный растр — тяжёлые (отдельный предел одновременности) */
+        Ent t;
+        memset(&t, 0, sizeof t);
+        t.kind = K_BG; t.w = 128; t.h = 128; t.url = "https://cdn.discordapp.com/avatars/1/x.jpg?size=128";
+        bool small_bg = !is_heavy(&t);
+        t.w = 640; t.h = 480;
+        bool big_bg = is_heavy(&t);
+        t.kind = K_AV; t.w = 16; t.h = 8; t.url = "https://cdn.discordapp.com/attachments/1/2/a.gif?format=gif";
+        bool gif = is_heavy(&t);
+        t.url = "https://cdn.discordapp.com/attachments/1/2/a.png?format=jpeg";
+        bool cell_small = !is_heavy(&t);
+        check(small_bg && big_bg && gif && cell_small && DL_PAR >= 4 && DL_HEAVY_PAR >= 1,
+              "загрузки: мелкие растры и клетки — лёгкие (параллельно), GIF и крупный растр — тяжёлые");
     }
     for (int i = 0; i < NENT; i++) ent_free(&s_e[i]);
     memset(s_pa, 0, sizeof s_pa);
