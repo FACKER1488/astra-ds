@@ -2175,7 +2175,9 @@ static struct {
 
 static void dl_fd_drop(int i) {
 #ifdef _WIN32
-    WSAEventSelect(D.fd[i].s, NULL, 0);
+    /* Сокет мог быть уже закрыт curl (обрыв/вытеснение соединения): WSAEventSelect по
+     * невалидному хэндлу при ProcessStrictHandleCheckPolicy даёт STATUS_INVALID_HANDLE.
+     * Достаточно закрыть объект события — ядро само отпустит привязку при закрытии сокета. */
     WSACloseEvent((WSAEVENT)D.fd[i].wev);
 #endif
     D.fd[i] = D.fd[--D.nfd];
@@ -2291,7 +2293,10 @@ static void dl_fds_refresh(void) {
 #ifdef _WIN32
             WSAEVENT ev = WSACreateEvent();
             if (ev == WSA_INVALID_EVENT) continue;
-            WSAEventSelect(w[k].fd, ev, FD_READ | FD_WRITE | FD_CLOSE | FD_CONNECT);
+            if (WSAEventSelect(w[k].fd, ev, FD_READ | FD_WRITE | FD_CLOSE | FD_CONNECT) == SOCKET_ERROR) {
+                WSACloseEvent(ev);
+                continue;
+            }
             D.fd[i].wev = ev;
 #endif
             D.nfd++;
