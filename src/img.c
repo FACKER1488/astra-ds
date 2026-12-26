@@ -999,6 +999,7 @@ static struct { u64 key; i64 until; } s_fail[NFAIL];
 static int s_nfail;
 static void dl_end(void);
 static void dl_abort(Ent *e);
+static void dl_fds_refresh(void);                /* сокеты многозапросника — главному циклу (как UP.fd в net.c) */
 static bool dl_heavy(const char *u);            /* GIF/Lottie: файл нужен целиком (предел ответа выше) */
 static void lrun_cancel(Ent *e);                /* отмена пошаговой раскадровки Lottie для записи */
 static int stick_max(void);
@@ -2146,6 +2147,8 @@ static void live_tick(void) {
 /* ======================= загрузка ======================= */
 #define DL_PAR 6                                /* слотов загрузки: мелкие (клетки, аватары/значки/эмодзи/превью) — до 6 параллельно */
 #define DL_HEAVY_PAR 2                          /* тяжёлых (GIF/Lottie/APNG, крупный растр) одновременно напрямую; через VLESS — 1 */
+#define DL_IDLE_KEEP_MS 45000                   /* простаивающий multi с кэшем соединений (keep-alive/DNS/TLS) живёт 45 с */
+#define DL_FDS (DL_PAR + 2)                     /* сокетов в ожидании главного цикла (curl_multi_waitfds) */
 typedef struct {
     CURL *e;
     Ent *ent;
@@ -2153,6 +2156,7 @@ typedef struct {
     size_t len, cap;
     bool over;
     bool size_checked;
+    i64 t0;                                     /* начало загрузки — для лога времени */
 } DlSlot;
 static struct {
     CURLM *m;
@@ -2163,7 +2167,27 @@ static struct {
     u8 *buf;
     size_t len, cap;
     bool over;
+    i64 idle_at;                                /* когда закрыть простаивающий multi (0 — не назначен) */
+    char route[128];                            /* маршрут (proxy), с которым создан multi */
+    int nfd;                                    /* сокеты для главного цикла */
+    struct { curl_socket_t s; short ev; void *wev; } fd[DL_FDS];
 } D;
+
+static void dl_fd_drop(int i) {
+#ifdef _WIN32
+    WSAEventSelect(D.fd[i].s, NULL, 0);
+    WSACloseEvent((WSAEVENT)D.fd[i].wev);
+#endif
+    D.fd[i] = D.fd[--D.nfd];
+}
+static void dl_fds_drop_all(void) { while (D.nfd > 0) dl_fd_drop(D.nfd - 1); }
+/* Закрыть multi с кэшем соединений и его ожидаемые сокеты. */
+static void dl_multi_close(void) {
+    dl_fds_drop_all();
+    if (D.m) { curl_multi_cleanup(D.m); D.m = NULL; }
+    D.idle_at = 0;
+    D.route[0] = 0;
+}
 
 static size_t dl_write(char *p, size_t sz, size_t n, void *ud) {
     DlSlot *s = ud;
@@ -2221,6 +2245,7 @@ static void dl_end(void) {
         if (D.m) curl_multi_remove_handle(D.m, D.e);
         curl_easy_cleanup(D.e);
         D.e = NULL;
+        if (D.m) dl_fds_refresh();              /* закрытый хэндл — из ожидания сразу */
     }
     D.ent = NULL;
     dl_drop_buf();
@@ -2237,6 +2262,7 @@ static void dl_abort(Ent *e) {
         }
         if (s->buf) { wipe(s->buf, s->cap); free(s->buf); }
         memset(s, 0, sizeof *s);
+        if (D.m) dl_fds_refresh();
     }
 }
 static int dl_active(void) {
@@ -2244,10 +2270,60 @@ static int dl_active(void) {
     for (int i = 0; i < DL_PAR; i++) if (D.sl[i].ent) n++;
     return n;
 }
-
+/* Сокеты, которых ждёт curl (curl_multi_waitfds): главный цикл ждёт их напрямую, как отправку файла
+ * в net.c, — завершение загрузки видно сразу, без опроса раз в 40 мс. На Windows — WSAEventSelect. */
+static void dl_fds_refresh(void) {
+    struct curl_waitfd w[DL_FDS];
+    unsigned n = 0;
+    if (!D.m || dl_active() == 0 || curl_multi_waitfds(D.m, w, DL_FDS, &n) != CURLM_OK || n > DL_FDS) n = 0;
+    for (int i = D.nfd - 1; i >= 0; i--) {
+        bool keep = false;
+        for (unsigned k = 0; k < n; k++) if (w[k].fd == D.fd[i].s) keep = true;
+        if (!keep) dl_fd_drop(i);
+    }
+    for (unsigned k = 0; k < n; k++) {
+        int i;
+        for (i = 0; i < D.nfd && D.fd[i].s != w[k].fd; i++) {}
+        if (i == D.nfd) {
+            if (D.nfd == DL_FDS) continue;
+            D.fd[i].s = w[k].fd;
+            D.fd[i].wev = NULL;
+#ifdef _WIN32
+            WSAEVENT ev = WSACreateEvent();
+            if (ev == WSA_INVALID_EVENT) continue;
+            WSAEventSelect(w[k].fd, ev, FD_READ | FD_WRITE | FD_CLOSE | FD_CONNECT);
+            D.fd[i].wev = ev;
+#endif
+            D.nfd++;
+        }
+#ifdef _WIN32
+        /* Каждый раз — по маске curl: номер сокета мог достаться новому сокету. FD_WRITE — по фронту:
+         * повторная регистрация сразу отмечает событие, если сокет готов к записи; поэтому FD_WRITE —
+         * только пока curl ждёт записи (иначе пустые пробуждения). */
+        else WSAEventSelect(w[k].fd, (WSAEVENT)D.fd[i].wev,
+                            FD_READ | FD_CLOSE | (w[k].events & CURL_WAIT_POLLOUT ? FD_WRITE | FD_CONNECT : 0));
+#endif
+        D.fd[i].ev = (short)((w[k].events & CURL_WAIT_POLLIN ? W_IN : 0) | (w[k].events & CURL_WAIT_POLLOUT ? W_OUT : 0));
+    }
+}
+/* Multi с кэшем соединений: до 24 соединений (оба CDN-хоста), чтобы простаивающие не вытеснялись. */
+static CURLM *dl_multi_new(const char *rt) {
+    CURLM *m = curl_multi_init();
+    if (!m) return NULL;
+    curl_multi_setopt(m, CURLMOPT_MAXCONNECTS, (long)(DL_PAR * 4));
+    D.idle_at = 0;
+    snprintf(D.route, sizeof D.route, "%s", rt ? rt : "");
+    return m;
+}
 /* Маршрут как у всего трафика (net.c): VLESS выключен — напрямую; включён — только через его SOCKS5;
  * включён, но не работает — NULL: ждём, напрямую не идём. */
 static const char *route(void) { return vless_state() == VL_OFF ? "" : vless_proxy_url(); }
+/* Смена маршрута (прямо/VLESS) у простаивающего multi: соединения старого маршрута не переиспользуем. */
+static void dl_route_check(void) {
+    if (!D.m || dl_active() != 0) return;
+    const char *rt = route();
+    if (!rt || strcmp(rt, D.route)) dl_multi_close();   /* туннель пропал — старые соединения тоже вон */
+}
 
 /* Файл, который нужен целиком ради кадров: GIF (обычно 50 КБ - 2 МБ), Lottie-стикер (.json до
  * сотен КБ) и APNG-стикер (.png). Первый кадр JPEG весил бы 3 КБ — анимации не было бы. */
@@ -2299,11 +2375,10 @@ static void dl_start(void) {
     i64 now = now_ms();
     if (scroll_waiting(now)) return;             /* листают: ни одной новой загрузки */
     for (;;) {
-        int active = 0, heavy = 0;
+        int heavy = 0;
         DlSlot *sl = NULL;
         for (int i = 0; i < DL_PAR; i++) {
             if (!D.sl[i].ent) { if (!sl) sl = &D.sl[i]; continue; }
-            active++;
             if (is_heavy(D.sl[i].ent)) heavy++;
         }
         if (!sl) break;                          /* все слоты заняты */
@@ -2311,18 +2386,13 @@ static void dl_start(void) {
         const char *rt = route();
         int heavy_max = rt && rt[0] ? 1 : DL_HEAVY_PAR;
         Ent *best = NULL;
-        bool waiting = false;
         for (int i = 0; i < NENT; i++) {
             Ent *e = &s_e[i];
-            if (e->state == ST_WANT && visible(e)) waiting = true;
             if (!eligible(e, now)) continue;
             if (is_heavy(e) && heavy >= heavy_max) continue;   /* тяжёлые — не больше heavy_max одновременно */
             if (!best || e->seen_at < best->seen_at) best = e;   /* дольше всех видна */
         }
-        if (!best) {                             /* очередь пуста: соединение и multi не держим */
-            if (!waiting && active == 0 && D.m) { curl_multi_cleanup(D.m); D.m = NULL; }
-            return;
-        }
+        if (!best) return;                       /* очередь пуста: multi ещё держим (см. img_service) */
         const char *proxy = route();
         if (!proxy) {
             static i64 lt; if (now_ms() - lt >= 5000) { lt = now_ms(); win_log("img: dl start kind=%d -> no route", best->kind); }
@@ -2333,7 +2403,7 @@ static void dl_start(void) {
             ent_free(best);
             continue;
         }
-        if (!D.m) D.m = curl_multi_init();
+        if (!D.m) D.m = dl_multi_new(proxy);
         CURL *h = D.m ? curl_easy_init() : NULL;
         if (!h) { dl_fail(best, 30000); continue; }
         static struct curl_slist acc = { "Accept: image/jpeg", NULL };
@@ -2359,6 +2429,8 @@ static void dl_start(void) {
         memset(sl, 0, sizeof *sl);
         sl->e = h;
         sl->ent = best;
+        sl->t0 = now_ms();
+        D.idle_at = 0;
         curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, dl_write);
         curl_easy_setopt(h, CURLOPT_WRITEDATA, sl);
         if (curl_multi_add_handle(D.m, h) != CURLM_OK) {
@@ -3438,6 +3510,19 @@ static void dl_finish(CURLcode rc) {
     dl_fail(e, fail_penalty(e, status));
 }
 
+/* Ближайший срок пробуждения по таймерам curl (не позже 1 с — страховка), не позже t. */
+static i64 dl_wake_at(i64 t) {
+    long ms = -1;
+    if (D.m) curl_multi_timeout(D.m, &ms);
+    if (ms < 0 || ms > 1000) ms = 1000;
+    i64 a = now_ms() + ms;
+    return a < t ? a : t;
+}
+/* Ближайший срок закрытия простаивающего multi, если он раньше t. */
+static i64 dl_idle_at(i64 t) {
+    return D.m && D.idle_at && D.idle_at < t ? D.idle_at : t;
+}
+
 void img_service(void) {
     if (!s_on) return;
 #ifndef ASTRA_DIAG_PREFIX
@@ -3457,12 +3542,21 @@ void img_service(void) {
         s_scroll_pend = false;
         ui_dirty();
     }
+    dl_route_check();                            /* смена маршрута: кэш соединений старого не держим */
     dl_start();                                  /* занять свободные слоты */
-    if (!D.m || dl_active() == 0) {              /* простаивающий multi не держим: с ним img_next_wake
-                                                  * возвращал now_ms() и главный цикл жёг ядро вхолостую */
-        if (D.m) { curl_multi_cleanup(D.m); D.m = NULL; }
+    if (!D.m) return;
+    if (dl_active() == 0) {                      /* простаивающий multi с кэшем соединений (keep-alive/DNS/TLS)
+                                                  * держим DL_IDLE_KEEP_MS — новые загрузки идут по готовым соединениям */
+        dl_fds_drop_all();
+        i64 now = now_ms();
+        if (!D.idle_at) D.idle_at = now + DL_IDLE_KEEP_MS;
+        else if (now >= D.idle_at) dl_multi_close();
         return;
     }
+    D.idle_at = 0;
+#ifdef _WIN32
+    for (int i = 0; i < D.nfd; i++) WSAResetEvent((WSAEVENT)D.fd[i].wev);
+#endif
     int running = 0;
     curl_multi_perform(D.m, &running);
     CURLMsg *m;
@@ -3472,6 +3566,12 @@ void img_service(void) {
         DlSlot *s = NULL;
         for (int i = 0; i < DL_PAR; i++) if (D.sl[i].ent && D.sl[i].e == m->easy_handle) { s = &D.sl[i]; break; }
         if (!s) continue;
+        long st = 0, nc = -1;
+        curl_easy_getinfo(s->e, CURLINFO_RESPONSE_CODE, &st);
+        curl_easy_getinfo(s->e, CURLINFO_NUM_CONNECTS, &nc);   /* 0 — соединение взято из кэша multi */
+        win_log("img: dl done kind=%d %dx%d dt=%lldms bytes=%zu st=%ld nc=%ld rc=%d url=%.110s",
+                s->ent->kind, s->ent->w, s->ent->h, (long long)(now_ms() - s->t0), s->len, st, nc,
+                (int)m->data.result, s->ent->url ? s->ent->url : "-");
         /* разобрать завершённую загрузку из рабочей копии D; её слот свободен сразу (dl_end закроет хэндл) */
         D.e = s->e;
         D.ent = s->ent;
@@ -3483,16 +3583,32 @@ void img_service(void) {
         dl_finish(m->data.result);
     }
     dl_start();                                  /* освободившиеся слоты — следующую загрузку сразу */
+    if (dl_active() == 0) {                      /* всё закончилось в этом обороте: таймер простоя — сейчас */
+        dl_fds_drop_all();
+        if (!D.idle_at) D.idle_at = now_ms() + DL_IDLE_KEEP_MS;
+    } else {
+        dl_fds_refresh();
+    }
 }
 
-int img_waitables(Waitable *out, int max) { (void)out; (void)max; return 0; }
+int img_waitables(Waitable *out, int max) {
+    int n = 0;
+    for (int i = 0; i < D.nfd && n < max; i++) {
+#ifdef _WIN32
+        out[n++] = (Waitable){ (intptr_t)D.fd[i].wev, W_IN };
+#else
+        out[n++] = (Waitable){ (intptr_t)D.fd[i].s, D.fd[i].ev };
+#endif
+    }
+    return n;
+}
 
 i64 img_next_wake(void) {
     if (!s_on) return INT64_MAX;
 #ifndef ASTRA_DIAG_PREFIX
     if (gb_hidden()) {                           /* скрыто/свёрнуто: анимации не нужны, только докачка */
-        if (dl_active()) return now_ms() + 40;
-        return INT64_MAX;
+        if (dl_active()) return dl_wake_at(INT64_MAX);
+        return dl_idle_at(INT64_MAX);
     }
     bool act = gb_active();                      /* не в фокусе: Lottie не будим, GIF/стикеры живут */
 #else
@@ -3507,7 +3623,8 @@ i64 img_next_wake(void) {
     i64 pt = pa_deadline();                      /* растровые кадры APNG/GIF: следующая смена */
     if (pt < t) t = pt;
     if (s_scroll_pend && s_scroll_until < t) t = s_scroll_until;   /* разбудить цикл к концу листания */
-    if (dl_active()) { i64 a = now_ms() + 40; return a < t ? a : t; }   /* опрос только пока идёт загрузка: реже будить цикл */
+    if (dl_active()) return dl_wake_at(t);       /* сокеты ждём напрямую (img_waitables), таймеры curl — сроком */
+    t = dl_idle_at(t);                           /* срок закрытия простаивающего multi */
     if (!route()) return t;                      /* ждём VLESS (он разбудит цикл) */
     /* Листание: загрузки придерживаются (dl_start), поэтому сроки «пора начинать» — не повод
      * крутить цикл с нулевым таймаутом. Разбудит конец удержания (s_scroll_until выше). */
@@ -3515,11 +3632,11 @@ i64 img_next_wake(void) {
     for (int i = 0; i < NENT; i++)              /* ближайший конец паузы видимой картинки */
         if (s_e[i].state == ST_WANT && visible(&s_e[i]) && s_e[i].seen_at + LOAD_DELAY_MS < t)
             t = s_e[i].seen_at + LOAD_DELAY_MS;
-    return t;                                   /* INT64_MAX: будить нечем; простаивающий multi
-                                                 * закроет ближайший img_tick, а не холостой цикл */
+    return t;                                   /* INT64_MAX: будить нечем (срок простоя учтён выше) */
 }
 
 void img_forget(void) {
+    dl_fds_drop_all();                           /* сокеты — из ожидания до закрытия хэндлов */
     for (int i = 0; i < DL_PAR; i++) {
         DlSlot *s = &D.sl[i];
         if (s->e) {
@@ -3530,7 +3647,7 @@ void img_forget(void) {
         memset(s, 0, sizeof *s);
     }
     dl_end();
-    if (D.m) { curl_multi_cleanup(D.m); D.m = NULL; }
+    dl_multi_close();
     for (int i = 0; i < NENT; i++) if (s_e[i].state != ST_FREE) ent_free(&s_e[i]);
     for (int i = 0; i < NPANIM; i++) if (s_pa[i].frames) pa_drop(&s_pa[i]);
     s_bytes = 0;
