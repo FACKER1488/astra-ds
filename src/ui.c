@@ -168,8 +168,8 @@ enum { B_VP_VDN = B_CHATIMG + 1, B_VP_VUP, B_VP_VMUTE };   /* громкость
 _Static_assert(B_VP_VMUTE <= 255, "B_ ids must fit u8 (Hit.sub)");
 enum { B_ACC_ADD = B_VP_VMUTE + 1, B_ACC_SW, B_ACC_DEL };   /* несколько аккаунтов: добавить / переключить / удалить (arg — номер в списке) */
 _Static_assert(B_ACC_DEL <= 255, "B_ ids must fit u8 (Hit.sub)");
-enum { B_OPENC = B_ACC_DEL + 1, B_AUTOUPD };      /* интерфейс terminal opencode: вкл/выкл; автообновление: вкл/выкл */
-_Static_assert(B_AUTOUPD <= 255, "B_ ids must fit u8 (Hit.sub)");
+enum { B_OPENC = B_ACC_DEL + 1, B_AUTOUPD, B_TABS };   /* интерфейс terminal opencode: вкл/выкл; автообновление: вкл/выкл; вкладки каналов: вкл/выкл */
+_Static_assert(B_TABS <= 255, "B_ ids must fit u8 (Hit.sub)");
 enum { MI_REPLY = 1, MI_EDIT, MI_DELETE, MI_REACT, MI_COPY,
        MI_FX, MI_VADDN, MI_VADUP, MI_HELP, MI_QUIT,             /* меню сообщения и меню настроек */
        MI_FR_MSG, MI_FR_DEL, MI_FR_UNBLOCK,                      /* меню «...» друга */
@@ -631,10 +631,12 @@ bool ui_draft_restore(u64 ch, const char *text) {
 static struct { int sel, top; } FV;              /* №95: выбранный и первый видимый пост форума */
 static u64 arch_view;                            /* №93: открыт архив веток этого канала (лента скрыта) */
 /* №9 вкладки каналов (не Discord): открытые каналы и беседы, до 9; Ctrl+Tab / Ctrl+Shift+Tab, Alt+1..9,
- * Ctrl+W — закрыть, средний щелчок по вкладке — закрыть. Только в памяти. */
+ * Ctrl+W — закрыть, средний щелчок по вкладке — закрыть. Только в памяти. Выключаются в настройках
+ * («Вкладки чатов и каналов сверху», prefs()->tabs): тогда полосы и сочетаний нет. */
 static struct { u64 id[9]; int n; } TB;
 static struct { int side, memb, drag; i64 last; int last_arg; } PW;   /* №11: ширины панелей (0 — по умолчанию) */
 static void tab_add(u64 id) {
+    if (!prefs()->tabs) return;
     for (int i = 0; i < TB.n; i++) if (TB.id[i] == id) return;
     if (TB.n == 9) { memmove(TB.id, TB.id + 1, 8 * sizeof(u64)); TB.n = 8; }   /* самая старая уходит */
     TB.id[TB.n++] = id;
@@ -5620,6 +5622,11 @@ static void draw_settings(int W, int H) {
         g_text(x, y + 2, prefs()->opencode ? TR("включён новый: тёмный terminal, оранжевый акцент") : TR("включён старый: тёмный Discord-стиль"),
                w, C_MUTED, 0);
         y += 4;
+        g_button(x, y, prefs()->tabs ? TR("[x] Вкладки чатов и каналов сверху") : TR("[ ] Вкладки чатов и каналов сверху"),
+                 w, prefs()->tabs ? 1 : 0, B_TABS);
+        g_text(x, y + 1, prefs()->tabs ? TR("открытые каналы и беседы - полосой в шапке") : TR("выключены: в шапке только название канала"),
+               w, C_MUTED, 0);
+        y += 3;
         y += set_row(x, y, w, TR("ТЕМА"), TR("тёмная"), C_TEXT);
         g_text(x, y, TR("КАРТИНКИ"), w, C_MUTED, AT_B);   /* №71 */
         g_button(x, y + 1, img_click ? TR("[x] Загружать только по щелчку") : TR("[ ] Загружать только по щелчку"), w, img_click ? 1 : 0, B_IMGCLICK);
@@ -10144,9 +10151,10 @@ static void draw_main(int W, int H) {
         if (dm) { right -= 5; g_icon_btn(right, 0, "(~)", C_TEXT, B_CALL, T_CALL); }
         int lw = oc ? vw(oc->name ? oc->name : "") + 6 : 8;
         int room = right - 2 - (cx + lw + 2), rx = right - 2;
-        if (oc && TB.n >= 2) room = 0;           /* №9: вкладкам — вся шапка (состояние сети — в строке статуса) */
+        bool tabbar = oc && prefs()->tabs && TB.n >= 2;   /* №9: вкладки можно выключить в настройках */
+        if (tabbar) room = 0;                    /* №9: вкладкам — вся шапка (состояние сети — в строке статуса) */
         if (room >= 8) rx = g_rtext(right - 2, 0, rtag, room, rfg, 0);
-        if (oc && TB.n >= 2) draw_tabs(cx + 1, rx - 1);   /* №9 */
+        if (tabbar) draw_tabs(cx + 1, rx - 1);   /* №9 */
         else if (oc) {
             char lab[96];
             chan_label(oc, lab, sizeof lab);
@@ -13307,6 +13315,14 @@ static void button(int id, int x, int y) {
         ui_notice("%s", prefs()->autoupdate ? TR("автообновление включено") : TR("автообновление выключено"));
         if (prefs()->autoupdate) update_check(false);
         break;
+    case B_TABS:                                     /* вкладки чатов и каналов сверху: вкл/выкл */
+        prefs()->tabs = !prefs()->tabs;
+        prefs_save();
+        TB.n = 0;
+        if (prefs()->tabs && S.open_ch) tab_add(S.open_ch);
+        U.dirty = true;
+        ui_notice("%s", TR(prefs()->tabs ? "вкладки каналов включены" : "вкладки каналов выключены"));
+        break;
     case B_SAVEPATH: if (s_save_path[0]) open_path_location(s_save_path); break;   /* папка сохранённого файла */
     case B_TM_X: tm_on = false; thread_members_close(); break;
     case B_RAMBAR: show_ram = !show_ram; break;
@@ -13902,11 +13918,11 @@ static void handle_key(const Key *k) {
         return;
     }
     if (hk_match(HK_FULL, k) && full_toggle()) return;
-    if (!LG.on && k->code == K_CHAR && k->alt && !k->ctrl && k->ch >= '1' && k->ch <= '9' && (int)(k->ch - '1') < TB.n) { tab_go((int)(k->ch - '1')); return; }
+    if (!LG.on && k->code == K_CHAR && k->alt && !k->ctrl && prefs()->tabs && k->ch >= '1' && k->ch <= '9' && (int)(k->ch - '1') < TB.n) { tab_go((int)(k->ch - '1')); return; }
 #ifdef ASTRA_VIDEO
     if (!LG.on && !U.help && !U.settings && wv_on() && wv_key(k)) return;   /* просмотр трансляции: Alt+W, Alt+F, Alt+стрелки, Esc */
 #endif
-    if (!LG.on && k->code == K_CHAR && k->ctrl && !k->alt && (k->ch == 'w' || k->ch == 'W' || k->ch == 0x446 || k->ch == 0x426) && TB.n && !(U.focus == F_INPUT && U.in.len)) { tab_close(tab_pos(S.open_ch)); return; }   /* в поле с текстом Ctrl+W стирает слово */   /* №16; в консоли Alt+Enter — перенос строки */
+    if (!LG.on && k->code == K_CHAR && k->ctrl && !k->alt && (k->ch == 'w' || k->ch == 'W' || k->ch == 0x446 || k->ch == 0x426) && prefs()->tabs && TB.n && !(U.focus == F_INPUT && U.in.len)) { tab_close(tab_pos(S.open_ch)); return; }   /* в поле с текстом Ctrl+W стирает слово */   /* №16; в консоли Alt+Enter — перенос строки */
     if (k->code == K_CHAR && k->ctrl && !k->alt && (k->ch == '=' || k->ch == '+' || k->ch == '-' || k->ch == '_' || k->ch == '0')) {
         zoom_step(k->ch == '0' ? 0 : k->ch == '-' || k->ch == '_' ? -1 : 1);
         return;
@@ -14172,7 +14188,7 @@ static void handle_key(const Key *k) {
     }
     if (sl_key(k)) { U.dirty = true; return; }   /* №57 */
     if (k->code == K_TAB && U.focus == F_INPUT) { AcState a; if (ac_token(&a)) { ac_accept(U.ac_sel); return; } }
-    if ((k->code == K_TAB || k->code == K_BTAB) && k->ctrl && TB.n >= 2) {   /* №9: Ctrl+Tab / Ctrl+Shift+Tab */
+    if ((k->code == K_TAB || k->code == K_BTAB) && k->ctrl && prefs()->tabs && TB.n >= 2) {   /* №9: Ctrl+Tab / Ctrl+Shift+Tab */
         int p0 = tab_pos(S.open_ch), d = k->code == K_BTAB || k->shift ? -1 : 1;
         tab_go(((p0 < 0 ? 0 : p0) + d + TB.n) % TB.n);
         return;

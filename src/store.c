@@ -5125,6 +5125,7 @@ void guild_rules_close(void) {
     for (int i = 0; i < RU.n; i++) free(RU.rules[i]);
     free(RU.rules);
     free(RU.version);
+    free(RU.form);
     memset(&RU, 0, sizeof RU);
     ru_gen++;
 }
@@ -5142,6 +5143,25 @@ static void rules_fill(const cJSON *j) {
             char *t = san(v->valuestring, true);
             utf8_trunc(t, 600);
             RU.rules[RU.n++] = t;
+        }
+    }
+    /* Тело PUT /guilds/{id}/requests/@me: все поля формы из GET без изменений (field_type, label,
+     * values, required, ...); у TERMS response:true. Раньше отправлялось одно TERMS-поле с пустым
+     * label и без остальных полей — Discord отвечал 403 (нужны все поля формы). */
+    const cJSON *ff = jget(j, "form_fields");
+    if (ff && cJSON_IsArray(ff)) {
+        cJSON *arr = cJSON_Duplicate(ff, 1);
+        if (arr) {
+            cJSON *it;
+            cJSON_ArrayForEach(it, arr) {
+                if (!cJSON_IsObject(it)) continue;
+                if (!strcmp(jstr(it, "field_type") ? jstr(it, "field_type") : "", "TERMS")) {
+                    cJSON_DeleteItemFromObjectCaseSensitive(it, "response");   /* заменить или добавить */
+                    cJSON_AddBoolToObject(it, "response", 1);
+                }
+            }
+            char *txt = cJSON_PrintUnformatted(arr);
+            if (txt) RU.form = xstrdup(txt);
         }
     }
 }
@@ -5174,17 +5194,29 @@ static void on_rules_ok(Resp *r, void *ctx) {
     if (r->status >= 200 && r->status < 300) { Guild *g = guild_find(gid); if (g) g->pending = false; ui_notice(ui_tr("правила приняты")); ui_dirty(); return; }
     char e[160];
     http_err(e, sizeof e, ui_tr("правила не приняты"), r->status);
+    if (r->body.p && r->body.len) {              /* причина от Discord (message) — словами, без управляющих символов */
+        cJSON *j = json_parse(r->body.p, r->body.len);
+        const char *m = j ? jstr(j, "message") : NULL;
+        if (m && *m) {
+            char *ms = san(m, true);
+            if (ms && *ms) snprintf(e, sizeof e, "%s: %s", ui_tr("правила не приняты"), ms);
+            free(ms);
+        }
+        json_done();
+    }
+    utf8_cut(e, sizeof e - 1);
     ui_notice("%s", e);
+    ui_dirty();
 }
 bool guild_rules_accept(u64 gid, char *err, size_t errn) {
-    if (RU.gid != gid || !RU.version) { snprintf(err, errn, ui_tr("сначала откройте правила")); return false; }
+    if (RU.gid != gid || !RU.version || !RU.form) { snprintf(err, errn, ui_tr("сначала откройте правила")); return false; }
     if (O.demo) { Guild *g = guild_find(gid); if (g) g->pending = false; ui_dirty(); return true; }
     Buf b = {0};
     buf_puts(&b, "{\"version\":");
     buf_json_str(&b, RU.version);
-    buf_puts(&b, ",\"form_fields\":[{\"field_type\":\"TERMS\",\"label\":\"\",\"values\":[");
-    for (int i = 0; i < RU.n; i++) { if (i) buf_puts(&b, ","); buf_json_str(&b, RU.rules[i]); }
-    buf_puts(&b, "],\"required\":true,\"response\":true}]}");
+    buf_puts(&b, ",\"form_fields\":");
+    buf_puts(&b, RU.form);
+    buf_puts(&b, "}");
     char path[80];
     snprintf(path, sizeof path, "/guilds/%llu/requests/@me", (unsigned long long)gid);
     http_async("PUT", path, b.p, on_rules_ok, (void *)(uintptr_t)gid);

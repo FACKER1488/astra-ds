@@ -538,7 +538,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.0.13"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.0.14"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
@@ -587,8 +587,10 @@ void note_close(void);
 const NoteState *note_state(void);
 bool note_set(u64 uid, const char *text, char *err, size_t errn);
 /* №128 правила сервера и вступление: Guild.pending — я ещё не принял правила (писать нельзя). guild_rules_open —
- * GET /guilds/{id}/member-verification; guild_rules_accept — PUT /guilds/{id}/requests/@me (принять). */
-typedef struct { u64 gid; bool busy; char err[120]; char *desc; int n; char **rules; char *version; } RulesState;
+ * GET /guilds/{id}/member-verification; guild_rules_accept — PUT /guilds/{id}/requests/@me (принять).
+ * form — массив form_fields из GET как есть (label/values/required/...), у TERMS проставлен response:true:
+ * Discord требует прислать все поля формы, иначе 403. */
+typedef struct { u64 gid; bool busy; char err[120]; char *desc; int n; char **rules; char *version; char *form; } RulesState;
 void guild_rules_open(u64 gid);
 void guild_rules_close(void);
 const RulesState *guild_rules_state(void);
@@ -1057,6 +1059,8 @@ typedef struct {
                          * false — старый интерфейс. По умолчанию выкл. */
     bool autoupdate;    /* автообновление: проверка обновлений при запуске (не чаще раза в сутки);
                          * установка — только по кнопке «Обновить». По умолчанию вкл. */
+    bool tabs;          /* вкладки чатов и каналов в шапке (Ctrl+Tab, Alt+1..9, Ctrl+W): true — полоса
+                         * открытых каналов и бесед; false — в шапке только текущий канал. По умолчанию вкл. */
 } AppPrefs;
 AppPrefs *prefs(void);
 void prefs_load(void);

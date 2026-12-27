@@ -2302,6 +2302,15 @@ static void t_rv_fwd(void) {
     ui_open_channel(was);
 }
 void chan_remove_test(u64 id);
+/* №128: перехват PUT /guilds/{id}/requests/@me — тело должно нести всю форму из GET (label/values/...). */
+static char rl_stub_method[8], rl_stub_path[96], rl_stub_body[4096];
+static bool rl_stub(const char *method, const char *path, const char *body, const char *hdr) {
+    (void)hdr;
+    snprintf(rl_stub_method, sizeof rl_stub_method, "%s", method);
+    snprintf(rl_stub_path, sizeof rl_stub_path, "%s", path);
+    snprintf(rl_stub_body, sizeof rl_stub_body, "%s", body ? body : "");
+    return true;
+}
 /* Очередь 1: статус со сроком, текстовый статус, игнор, заметка, правила сервера (демо) */
 static void t_queue1(void) {
     bool was_demo = O.demo;
@@ -2342,11 +2351,18 @@ static void t_queue1(void) {
     bool r2 = S.nmsgs == nb;                    /* не ушло: правила не приняты */
     guild_rules_open(2500);
     bool r3 = guild_rules_state()->n == 3 && guild_rules_state()->version && guild_rules_state()->version[0];
+    O.demo = false; g_http_stub = rl_stub;      /* тело PUT: вся форма из GET, не одно пустое TERMS-поле */
+    bool r5 = guild_rules_accept(2500, err, sizeof err) && !strcmp(rl_stub_method, "PUT") &&
+              !strcmp(rl_stub_path, "/guilds/2500/requests/@me") &&
+              strstr(rl_stub_body, "\"version\":") && strstr(rl_stub_body, "\"field_type\":\"TERMS\"") &&
+              strstr(rl_stub_body, "\"label\":\"Прочитайте правила\"") && strstr(rl_stub_body, "\"values\":[\"") &&
+              strstr(rl_stub_body, "\"response\":true") && !strstr(rl_stub_body, "\"label\":\"\"");
+    g_http_stub = NULL; O.demo = true;
     bool r4 = guild_rules_accept(2500, err, sizeof err) && !guild_find(2500)->pending;
     guild_rules_close();
     guild_find(2500)->pending = true;           /* вернуть демо как было (для снимков) */
     ui_open_channel(was);
-    check(r1 && r2 && r3 && r4, "№128 правила сервера: pending из READY, писать нельзя, правила (TERMS), принять — снимает");
+    check(r1 && r2 && r3 && r4 && r5, "№128 правила сервера: pending из READY, писать нельзя, правила (TERMS), PUT с полной формой (label/values/response:true), принять — снимает");
     O.demo = was_demo;
 }
 /* №65/67 отправка файла со спойлером и описанием (демо: в ленту) */
