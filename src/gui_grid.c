@@ -1258,7 +1258,7 @@ static struct {
 } GIV;
 static void giv_frame_begin(void) { GIV.pend_set = false; }
 static void giv_drop_buf(void) {                /* под mu */
-    if (GIV.buf) { wipe(GIV.buf, GIV.bcap); free(GIV.buf); }
+    if (GIV.buf) { wipe(GIV.buf, GIV.bcap); free(GIV.buf); mem_trim_note(GIV.bcap); }
     GIV.buf = NULL;
     GIV.bw = GIV.bh = 0;
     GIV.bcap = 0;
@@ -1393,7 +1393,7 @@ static void gpic_frame_begin(void) {
     for (int i = 0; i < GIV_PICS; i++) GP.s[i].want = false;   /* want выставит giv_pic этого кадра */
 }
 static void gpic_drop(GpSlot *t) {                /* под mu */
-    if (t->buf) { wipe(t->buf, t->bcap); free(t->buf); }
+    if (t->buf) { wipe(t->buf, t->bcap); free(t->buf); mem_trim_note(t->bcap); }
     t->buf = NULL;
     t->bw = t->bh = 0;
     t->bcap = 0;

@@ -35,6 +35,9 @@ void *xmalloc(size_t n);
 void *xcalloc(size_t n, size_t sz);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
+void mem_trim_note(size_t freed);               /* учесть крупное освобождение (вернёт mem_trim_tick) */
+void mem_trim_tick(void);                       /* вернуть системе накопленное (не в звонке, не чаще раза в 5 с) */
+void mem_trim_force(void);                      /* вернуть сразу (после закрытия трансляции/плеера/скрытия окна) */
 i64 now_ms(void);                               /* монотонные миллисекунды */
 extern i64 g_clock_skew;                        /* selftest: сдвиг now_ms */
 extern long g_http_fake_status;                 /* selftest: ответ на запрос, отклонённый g_http_guard */
@@ -535,7 +538,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.0.12"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.0.13"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else

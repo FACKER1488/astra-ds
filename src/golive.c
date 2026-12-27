@@ -739,7 +739,7 @@ static size_t dp_frame(u8 *f, u8 *norm, size_t *nn, const u8 *const *nal, const 
     return n;
 }
 int h264_depacketize_selftest(void (*check)(bool ok, const char *what)) {
-    static u8 f[12000], norm[12000], idr[5000], pf[3000];
+    u8 f[12000] = {0}, norm[12000] = {0}, idr[5000] = {0}, pf[3000] = {0};   /* стек: проверка, не BSS */
     static const u8 sps[] = { 0x67, 0x42, 0xC0, 0x1F, 0xDA, 0x01, 0x40, 0x16, 0xE8, 0x40 }, pps[] = { 0x68, 0xCE, 0x3C, 0x80 };
     idr[0] = 0x65; for (size_t i = 1; i < sizeof idr; i++) idr[i] = (u8)((i * 7 + 3) | 1);
     pf[0] = 0x41; for (size_t i = 1; i < sizeof pf; i++) pf[i] = (u8)((i * 13 + 5) | 1);
@@ -826,7 +826,7 @@ static bool vt_same(H264Asm *a, const u8 *want, size_t wn, bool key) {
     return n == wn && !memcmp(o, want, wn) && idr == key;
 }
 int vid_depacketize_selftest(void (*check)(bool ok, const char *what)) {
-    static u8 pk[4][1300], want[4000], body[2600];
+    u8 pk[4][1300] = {{0}}, want[4000] = {0}, body[2600] = {0};   /* стек: проверка, не BSS */
     size_t pn[4], wn;
     u16 seq = 40000;
     for (size_t i = 0; i < sizeof body; i++) body[i] = (u8)(i * 29 + 7);
@@ -987,7 +987,7 @@ static void pk_emit(void *u, const u8 *p, size_t len, bool marker) {
 }
 int golive_selftest(void (*check)(bool ok, const char *what)) {
     /* кадр: SPS (10), PPS (4), IDR (5000) — старт-коды 4 и 3 байта */
-    static u8 f[6000];
+    u8 f[6000] = {0};                              /* стек: проверка, не BSS */
     size_t n = 0;
     static const u8 sps[] = { 0x67, 0x42, 0xC0, 0x1F, 0xDA, 0x01, 0x40, 0x16, 0xE8, 0x40 }, pps[] = { 0x68, 0xCE, 0x3C, 0x80 };
     memcpy(f + n, "\0\0\0\1", 4); n += 4; memcpy(f + n, sps, sizeof sps); n += sizeof sps;

@@ -1010,6 +1010,7 @@ static void cam_join(void) {
     thread_join(C.thr);
     C.thr = NULL;
     atomic_store(&C.ended, false);
+    mem_trim_force();                            /* камера/кодер/буферы потока освобождены — вернуть куче системе */
 }
 bool cam_start(char *err, size_t errn) {
     if (atomic_load(&C.running)) return true;

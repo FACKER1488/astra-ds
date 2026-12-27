@@ -925,8 +925,10 @@ static i64 vp_dur_file(const wchar_t *path) {
     _fseeki64(f, 0, SEEK_END);
     long long fsz = _ftelli64(f);
     _fseeki64(f, 0, SEEK_SET);
-    static u8 head[64 * 1024];
-    size_t n = fread(head, 1, sizeof head, f);
+    size_t hmax = fsz > 0 && fsz < (long long)(64 * 1024) ? (size_t)fsz : (64 * 1024);
+    u8 *head = (u8 *)malloc(hmax ? hmax : 1);   /* на время проверки, не BSS: после free/trim — системе */
+    if (!head) { fclose(f); return 0; }
+    size_t n = fread(head, 1, hmax, f);
     i64 dur = 0;
     if (n >= 12 && !memcmp(head + 4, "ftyp", 4)) {
         dur = dur_mp4(head, n);
@@ -945,12 +947,17 @@ static i64 vp_dur_file(const wchar_t *path) {
     } else if (n >= 12 && !memcmp(head, "RIFF", 4)) dur = dur_wav(head, n);
     else if (n >= 4 && !memcmp(head, "fLaC", 4)) dur = dur_flac(head, n);
     else if (n >= 4 && !memcmp(head, "OggS", 4)) {
-        static u8 tail[64 * 1024];
-        long long tp = fsz > (long long)sizeof tail ? fsz - (long long)sizeof tail : 0;
-        _fseeki64(f, tp, SEEK_SET);
-        size_t tn = fread(tail, 1, sizeof tail, f);
-        dur = dur_ogg(head, n, tail, tn);
+        size_t tmax = fsz > 0 && fsz < (long long)(64 * 1024) ? (size_t)fsz : (64 * 1024);
+        u8 *tail = (u8 *)malloc(tmax ? tmax : 1);
+        if (tail) {
+            long long tp = fsz > (long long)tmax ? fsz - (long long)tmax : 0;
+            _fseeki64(f, tp, SEEK_SET);
+            size_t tn = fread(tail, 1, tmax, f);
+            dur = dur_ogg(head, n, tail, tn);
+            free(tail);
+        }
     }
+    free(head);
     fclose(f);
     return dur;
 }
@@ -1555,7 +1562,10 @@ void vplay_close(void) {
         VP.cache[0] = 0;
         VP.wcache[0] = 0;
     }
+    if (VP.disp) { wipe(VP.disp, VP.dcap * 4); free(VP.disp); VP.disp = NULL; }   /* последний кадр плеера закрыт — не держим */
+    VP.dw = VP.dh = 0; VP.dcap = 0; VP.seq = 0;
     mutex_unlock(VP.mu);
+    mem_trim_force();                            /* декодер/звук/кадр воркера освобождены — вернуть куче системе */
     if (g_wake) wake_signal(g_wake);
 }
 /* «Сохранить в файл» из плеера (клип или песня): файл уже в кэше — копия, иначе скачать. */

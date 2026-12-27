@@ -49,8 +49,9 @@ static bool vs_remb_parse(const u8 *p, int len, long long *bps) {
  * пока не получит его. Считать каждый повтор отдельной потерей нельзя: один пакет за секунду
  * давал 30-50 «потерь», доля переваливала за 12 %, лестница падала на дно (2 Мбит/с) и там
  * залипала — отсюда «сыплющиеся пиксели». Считаем уникальные пакеты за скользящую секунду. */
-static struct { u16 seq; i64 at; } vs_nack_seen[2048];
+static struct { u16 seq; i64 at; } *vs_nack_seen;      /* куча, только на время эфира (не BSS) */
 static bool vs_nack_new(u16 seq) {
+    if (!vs_nack_seen) vs_nack_seen = xcalloc(2048, sizeof *vs_nack_seen);
     i64 now = now_ms();
     int i = seq & 2047;
     if (vs_nack_seen[i].at && vs_nack_seen[i].seq == seq && now - vs_nack_seen[i].at < 1000) return false;
@@ -408,7 +409,7 @@ static void vs_send_frame(VW *w, const u8 *f0, size_t n0, u32 ts, bool key) {
  * поток трансляции: DAVE (ssrc звука назначен на OPUS) -> RTP PT 120 на audio_ssrc, как голос звонка (rtp_send).
  * Видео-путь не затронут. Только под DAVE (send_opus сам не шлёт без dave_on). */
 #define VS_AQ 16
-static struct { u8 p[1276]; u16 n; u32 ts; } vs_aq[VS_AQ];   /* 1276 — наибольший кадр Opus */
+static struct { u8 p[1276]; u16 n; u32 ts; } *vs_aq;   /* 1276 — наибольший кадр Opus; куча, только на время эфира (не BSS) */
 static int vs_aqn;
 static long long vs_asent;
 static void vs_send_audio(VW *w, const u8 *p, int n, u32 ts) {
@@ -420,6 +421,7 @@ static void vs_send_audio(VW *w, const u8 *p, int n, u32 ts) {
 void voice_stream_audio(const u8 *opus, size_t n, u32 ts48k) {
     if (!VSt.thr || !n || n > sizeof vs_aq[0].p) return;
     mutex_lock(VSt.mu);
+    if (!vs_aq) vs_aq = xcalloc(VS_AQ, sizeof *vs_aq);
     if (vs_aqn == VS_AQ) {                       /* поток трансляции не успевает — старый кадр звука выбросить */
         memmove(vs_aq, vs_aq + 1, (size_t)(VS_AQ - 1) * sizeof vs_aq[0]);
         vs_aqn--;
@@ -482,7 +484,7 @@ static int stream_thread(void *arg) {
     memset(&vs_press_st, 0, sizeof vs_press_st); /* лестница с нуля на каждый эфир */
     atomic_store(&vs_press_lvl, 0);
     atomic_store(&vs_remb_bps, 0);               /* чужой REMB прошлого эфира не должен резать новый */
-    memset(vs_nack_seen, 0, sizeof vs_nack_seen); /* повторы NACK прошлого эфира не считаем новыми */
+    if (vs_nack_seen) memset(vs_nack_seen, 0, 2048 * sizeof *vs_nack_seen);   /* повторы NACK прошлого эфира не считаем новыми */
     VSt.need_key = false;
     vs_key_at = 0;                               /* самоповтор IDR - только в этом эфире */
     w->udp = -1;
@@ -679,12 +681,27 @@ void voice_stream_stop(void) {
     thread_join(VSt.thr);
     VSt.thr = NULL;
     if (VSt.w) { wipe(VSt.w, sizeof *VSt.w); free(VSt.w); VSt.w = NULL; }
+    if (vs_hist) {                               /* история RTP/RTX (~335 КБ) — только на время эфира */
+        wipe(vs_hist, VS_HIST * sizeof *vs_hist);
+        free(vs_hist);
+        vs_hist = NULL;
+    }
+    if (vs_nack_seen) {                          /* журнал NACK (~32 КБ) — только на время эфира */
+        wipe(vs_nack_seen, 2048 * sizeof *vs_nack_seen);
+        free(vs_nack_seen);
+        vs_nack_seen = NULL;
+    }
     mutex_lock(VSt.mu);
     for (int i = 0; i < VSt.qn; i++) free(VSt.q[i].p);
     VSt.qn = 0;
-    wipe(vs_aq, sizeof vs_aq);                   /* звук трансляции — затереть */
+    if (vs_aq) {                                 /* звук трансляции (~20 КБ) — затереть и освободить */
+        wipe(vs_aq, VS_AQ * sizeof *vs_aq);
+        free(vs_aq);
+        vs_aq = NULL;
+    }
     vs_aqn = 0;
     mutex_unlock(VSt.mu);
+    mem_trim_force();                            /* буферы потока, DAVE и кодеры освобождены — вернуть системе */
 }
 
 /* STREAM_SERVER_UPDATE: подключиться к серверу трансляции (главный поток) */
@@ -2186,6 +2203,7 @@ void voice_watch_stop(void) {
     if (VWa.w) { wipe(VWa.w, sizeof *VWa.w); free(VWa.w); VWa.w = NULL; }
     gvid_close();                                /* растр окна — затереть и освободить */
     vidgpu_close();                              /* swapchain/визуал GPU-показа — освободить */
+    mem_trim_force();                            /* декодер/DAVE/растр окна освобождены — вернуть куче системе */
     win_log("watch: stopped");
 }
 

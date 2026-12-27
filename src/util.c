@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <time.h>
+#include <stdatomic.h>
 #include "mc.h"
 #include "plat.h"
 
@@ -22,6 +23,34 @@ char *xstrdup(const char *s) {
     memcpy(p, s, n);
     return p;
 }
+/* Возврат освобождённой кучи системе: копим байты крупных освобождений и отдаём их plat_trim()
+ * не чаще раза в 5 с и после 3 МБ (mem_trim_tick зовётся из ui_tick главного потока).
+ * В звонке (g_audio_busy) кучу не трогаем: HeapCompact/_heapmin может задержать поток,
+ * пишущий звук, — треск (audio_wasapi.c). */
+static _Atomic size_t s_trim_pend;
+static i64 s_trim_at;
+void mem_trim_note(size_t freed) {
+    if (freed < (64u << 10)) return;
+    size_t add = freed > (16u << 20) ? (16u << 20) : freed;
+    atomic_fetch_add_explicit(&s_trim_pend, add, memory_order_relaxed);
+}
+void mem_trim_tick(void) {
+    if (atomic_load_explicit(&s_trim_pend, memory_order_relaxed) < (3u << 20) || g_audio_busy) return;
+    i64 now = now_ms();
+    if (s_trim_at && now - s_trim_at < 5000) return;
+    s_trim_at = now;
+    atomic_store_explicit(&s_trim_pend, 0, memory_order_relaxed);
+    plat_trim();
+}
+void mem_trim_force(void) {
+    if (g_audio_busy) {                         /* звонок: отложить до конца звонка (mem_trim_tick) */
+        atomic_store_explicit(&s_trim_pend, 3u << 20, memory_order_relaxed);
+        return;
+    }
+    atomic_store_explicit(&s_trim_pend, 0, memory_order_relaxed);
+    s_trim_at = now_ms();
+    plat_trim();
+}
 void wipe(void *p, size_t n) { plat_wipe(p, n); }
 
 /* ---------- Buf ---------- */
@@ -33,9 +62,11 @@ void buf_put(Buf *b, const void *s, size_t n) {
          * копируем, затираем и только потом освобождаем (SECURITY.md Б1) */
         char *q = xmalloc(c);
         if (b->p) {
+            size_t old = b->cap;
             memcpy(q, b->p, b->len + 1);
             wipe(b->p, b->cap);
             free(b->p);
+            mem_trim_note(old);                  /* старый крупный блок освобождён */
         }
         b->p = q;
         b->cap = c;
@@ -77,7 +108,7 @@ void buf_json_str(Buf *b, const char *s) {
     }
     buf_put(b, "\"", 1);
 }
-void buf_free(Buf *b) { free(b->p); b->p = NULL; b->len = b->cap = 0; }
+void buf_free(Buf *b) { size_t c = b->cap; free(b->p); b->p = NULL; b->len = b->cap = 0; mem_trim_note(c); }
 void buf_wipe(Buf *b) { wipe(b->p, b->cap); buf_free(b); }
 
 /* ---------- время ---------- */

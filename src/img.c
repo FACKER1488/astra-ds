@@ -1020,21 +1020,24 @@ static const ImgCell *ent_cells(const Ent *e) {
     return e->cells;
 }
 static void ent_free(Ent *e) {
+    size_t fr = 0;
     lrun_cancel(e);
     if (e->lframes) {
         size_t nb = e->lrun ? (size_t)lottie_run_count(e->lrun) * (size_t)e->lfw * (size_t)e->lfh * 4 : 0;
         wipe(e->lframes, nb);
         free(e->lframes);
+        fr += nb;
         e->lframes = NULL;
     }
     if (e->lrun) { lottie_run_end(e->lrun); e->lrun = NULL; }
     if (e->state == ST_LOAD) dl_abort(e);
-    if (e->cells) { s_bytes -= ent_bytes(e); wipe(e->cells, ent_bytes(e)); free(e->cells); }
-    if (e->anim) { s_anbytes -= anim_bytes(e); wipe(e->anim, anim_bytes(e)); free(e->anim); }
+    if (e->cells) { size_t nb = ent_bytes(e); s_bytes -= nb; wipe(e->cells, nb); free(e->cells); fr += nb; }
+    if (e->anim) { size_t nb = anim_bytes(e); s_anbytes -= nb; wipe(e->anim, nb); free(e->anim); fr += nb; }
     if (e->adel) { wipe(e->adel, (size_t)e->animn * sizeof(u16)); free(e->adel); }
-    if (e->pix) { s_bgbytes -= ent_bytes(e); wipe(e->pix, ent_bytes(e)); free(e->pix); }
+    if (e->pix) { size_t nb = ent_bytes(e); s_bgbytes -= nb; wipe(e->pix, nb); free(e->pix); fr += nb; }
     free(e->url);
     memset(e, 0, sizeof *e);
+    mem_trim_note(fr);                           /* крупные растры/кадры — вернуть системе (mem_trim_tick) */
 }
 static int count_used(void) {
     int n = 0;
@@ -2833,19 +2836,21 @@ static size_t s_pabytes;
 static size_t pa_bytes(const PixAnim *p) { return (size_t)p->n * (size_t)p->w * (size_t)p->h * 4; }
 static void pa_drop(PixAnim *p) {
     bool wasstream = p->stream != 0;
-    size_t sub = 0;
+    size_t sub = 0, fr = 0;
     if (p->gif) { gif_close(p->gif); p->gif = NULL; }
     if (p->apngd) { apng_close(p->apngd); p->apngd = NULL; }
-    if (p->src) { wipe(p->src, p->srccap); free(p->src); p->src = NULL; }
+    if (p->src) { wipe(p->src, p->srccap); free(p->src); p->src = NULL; fr += p->srccap; }
     if (p->frames) {
         size_t nb = wasstream ? (size_t)p->w * (size_t)p->h * 4 : pa_bytes(p);
         wipe(p->frames, nb);
         free(p->frames);
         sub = wasstream ? p->mem : nb;
+        fr += nb;
     }
     if (sub) s_pabytes = s_pabytes > sub ? s_pabytes - sub : 0;
     free(p->del);
     memset(p, 0, sizeof *p);
+    mem_trim_note(fr);                           /* файл/кадры анимации — вернуть системе (mem_trim_tick) */
 }
 static PixAnim *pa_find(u64 key, int w, int h) {
     for (int k = 0; k < NPANIM; k++)

@@ -1047,10 +1047,18 @@ typedef struct {
     u16 dw, dh;                                  /* OV_ATT: натуральные размеры вложения (0 — неизвестны) */
     u8 rast;                                     /* OV_ATT: лента разрешает растр (не просмотр/аватар крупно) */
     u8 ro;                                       /* OV_ATT: только растр (статика при «картинки в чате»): без клеточного fallback */
-    int np; Part p[MAX_PART];                    /* OV_STRIP */
+    int np; Part *p;                             /* OV_STRIP: части группы (куча, MAX_PART — только у STRIP-слоёв) */
 } Ovl;
 static Ovl ovl[MAX_OVL];
 static int novl;
+static void ovl_release(void) {                  /* освободить url/части всех слоёв кадра */
+    for (int i = 0; i < novl; i++) {
+        free(ovl[i].url); ovl[i].url = NULL;
+        free(ovl[i].p); ovl[i].p = NULL;
+        ovl[i].np = 0;
+    }
+    novl = 0;
+}
 static u32 ovl_sent[MAX_SEND];                   /* подписи слоёв, отправленных в прошлом кадре */
 static int nsent;
 static u8 row_emitted[512];                      /* бит s — участок s строки выведен в этом кадре */
@@ -1109,6 +1117,7 @@ static void strip_part(int grp, int x, int y, int w, int ih, int r, int kind, u6
         o->kind = OV_STRIP;
         o->group = grp;
         o->prio = G_PRIO[grp];
+        o->p = xmalloc(sizeof(Part) * MAX_PART);
     }
     for (int q = o->np - 1; q >= 0 && q >= o->np - 8; q--) {   /* следующая строка уже начатой картинки */
         Part *pt = &o->p[q];
@@ -1151,8 +1160,7 @@ static void ovl_cut(int x, int y, int w, int h) {
  * В отличие от ovl_cut на весь экран — освобождает места (строки просмотра сами станут слоями). */
 static void ovl_clear(void) {
     giv_pics_free_all();                          /* растр-слоты нижнего экрана не должны светиться под просмотром */
-    for (int i = 0; i < novl; i++) { free(ovl[i].url); ovl[i].url = NULL; }
-    novl = 0;
+    ovl_release();
 }
 /* Масштаб слоя для крупного превью/просмотра — тот же выбор, что в emit_fine (Cand.k): запросы
  * draw-функции и слоя обязаны попасть в одну запись кэша img.c (одна загрузка, одна видимость). */
@@ -2500,11 +2508,13 @@ static struct { u64 uid; ImgCell *buf; size_t cap; u32 *bbuf; size_t bcap; } AVB
 #define AVB_SIDE_MAX 512                     /* сторона растра аватара в окне крупного: AV_BG_BYTES (2 МБ) — 512x512 = 1 МБ */
 static void avb_close(void) {
     AVB.uid = 0;
+    size_t fr = AVB.cap * sizeof(ImgCell) + AVB.bcap * 4;
     free(AVB.buf);
     AVB.buf = NULL; AVB.cap = 0;
-    if (AVB.bbuf) { wipe(AVB.bbuf, AVB.bcap); free(AVB.bbuf); AVB.bbuf = NULL; AVB.bcap = 0; }
+    if (AVB.bbuf) { wipe(AVB.bbuf, AVB.bcap * 4); free(AVB.bbuf); AVB.bbuf = NULL; AVB.bcap = 0; }
     img_bg_inval();                             /* адрес буфера ушёл — кэш вписывания недействителен */
     giv_drop();                                  /* растр окна — затереть и освободить */
+    mem_trim_note(fr);
     U.full = U.dirty = true;
 }
 static void draw_avbig(int W, int H) {
@@ -2543,7 +2553,7 @@ static void draw_avbig(int W, int H) {
         giv_px_size(aw, ah, &pw, &ph);
         size_t need = (size_t)pw * (size_t)ph;
         if (need > AVB.bcap) {
-            if (AVB.bbuf) { wipe(AVB.bbuf, AVB.bcap); free(AVB.bbuf); }
+            if (AVB.bbuf) { wipe(AVB.bbuf, AVB.bcap * 4); free(AVB.bbuf); mem_trim_note(AVB.bcap * 4); }
             img_bg_inval();                     /* перевыделение: recycled-адрес мог совпасть со старым */
             AVB.bbuf = xmalloc(need * 4);
             AVB.bcap = need;
@@ -2576,11 +2586,13 @@ static void iv_close(void) {
     IV.zoom = 0;
     IV.px = IV.py = -1;
     IV.pw = IV.ph = 0;
+    size_t fr = IV.cap * sizeof(ImgCell) + IV.bcap * 4;
     free(IV.buf);
     IV.buf = NULL; IV.cap = 0;
-    if (IV.bbuf) { wipe(IV.bbuf, IV.bcap); free(IV.bbuf); IV.bbuf = NULL; IV.bcap = 0; }
+    if (IV.bbuf) { wipe(IV.bbuf, IV.bcap * 4); free(IV.bbuf); IV.bbuf = NULL; IV.bcap = 0; }
     img_bg_inval();                             /* адрес буфера ушёл — кэш вписывания недействителен */
     giv_drop();                                  /* растр окна — затереть и освободить */
+    mem_trim_note(fr);
     U.full = U.dirty = true;
 }
 static bool spoil_open(u64 id);
@@ -2840,7 +2852,7 @@ static void draw_iv(int W, int H) {
             }
             size_t need = (size_t)pw * (size_t)ph;
             if (need > IV.bcap) {
-                if (IV.bbuf) { wipe(IV.bbuf, IV.bcap); free(IV.bbuf); }
+                if (IV.bbuf) { wipe(IV.bbuf, IV.bcap * 4); free(IV.bbuf); mem_trim_note(IV.bcap * 4); }
                 img_bg_inval();                 /* перевыделение: recycled-адрес мог совпасть со старым */
                 IV.bbuf = xmalloc(need * 4);
                 IV.bcap = need;
@@ -11160,14 +11172,15 @@ static bool menu_olap(int x, int y, int w, int h) {
  * чужой картинке тот же буфер не отдаётся — свежий указатель гарантирует честную пересборку. */
 #define PIC_POOL 48                              /* как GIV_PICS в gui_grid.c (превью + аватары ленты и списков) */
 #define PIC_BYTES (24u << 20)                    /* суммарный предел буферов пула: строгий контроль памяти при большом числе растров */
-static struct { u32 *buf; size_t cap; char url[2048]; int dw, dh; u32 bar; unsigned used; } picpool[PIC_POOL];
+static struct { u32 *buf; size_t cap; char *url; int dw, dh; u32 bar; unsigned used; } picpool[PIC_POOL];
 static size_t s_pic_bytes;
 static void picpool_drop(void) {
     for (int i = 0; i < PIC_POOL; i++) {
         if (picpool[i].buf) { wipe(picpool[i].buf, picpool[i].cap); free(picpool[i].buf); }
         picpool[i].buf = NULL;
         picpool[i].cap = 0;
-        picpool[i].url[0] = 0;
+        free(picpool[i].url);
+        picpool[i].url = NULL;
         picpool[i].dw = picpool[i].dh = 0;
         picpool[i].bar = 0;
         picpool[i].used = 0;
@@ -11204,7 +11217,8 @@ static bool pic_demo_bgra(const char *url, int pw, int ph, u32 *dst) {
 static int pic_buf(const char *tag, int pw, int ph, u32 bar) {
     int pi = -1, fi = -1, lu = -1;
     for (int i = 0; i < PIC_POOL; i++) {
-        if (picpool[i].buf && picpool[i].dw == pw && picpool[i].dh == ph && picpool[i].bar == bar && !strcmp(picpool[i].url, tag)) {
+        if (picpool[i].buf && picpool[i].dw == pw && picpool[i].dh == ph && picpool[i].bar == bar &&
+            picpool[i].url && !strcmp(picpool[i].url, tag)) {
             picpool[i].used = frame_no;
             return i;
         }
@@ -11215,32 +11229,38 @@ static int pic_buf(const char *tag, int pw, int ph, u32 bar) {
     if (pi == lu && picpool[lu].used == frame_no) return -1;   /* все слоты заявлены в этом кадре — клетки */
     size_t need = (size_t)pw * (size_t)ph * 4;
     size_t have = s_pic_bytes - (picpool[pi].buf ? picpool[pi].cap : 0);
+    size_t freed = 0;
     if (have + need > PIC_BYTES) {              /* не влезает: высвободить не заявленное в этом кадре */
         for (int i = 0; i < PIC_POOL && have + need > PIC_BYTES; i++) {
             if (i == pi || !picpool[i].buf || picpool[i].used == frame_no) continue;
             wipe(picpool[i].buf, picpool[i].cap); free(picpool[i].buf);
+            freed += picpool[i].cap;
             have -= picpool[i].cap;
-            picpool[i].buf = NULL; picpool[i].cap = 0; picpool[i].url[0] = 0;
+            picpool[i].buf = NULL; picpool[i].cap = 0;
+            free(picpool[i].url); picpool[i].url = NULL;
             picpool[i].dw = picpool[i].dh = 0; picpool[i].bar = 0; picpool[i].used = 0;
         }
-        if (have + need > PIC_BYTES) return -1; /* и после чистки не влезает — клетки (слой), как раньше */
+        if (have + need > PIC_BYTES) { mem_trim_note(freed); return -1; } /* и после чистки не влезает — клетки (слой), как раньше */
     }
     if (picpool[pi].buf) {
         wipe(picpool[pi].buf, picpool[pi].cap); free(picpool[pi].buf);
+        freed += picpool[pi].cap;
         picpool[pi].buf = NULL;
         picpool[pi].cap = 0;
     }
+    free(picpool[pi].url); picpool[pi].url = NULL;
     s_pic_bytes = have;
     img_bg_inval();                             /* перевыделение: recycled-адрес мог совпасть со старым */
     picpool[pi].buf = xmalloc(need);
-    if (!picpool[pi].buf) { picpool[pi].cap = 0; picpool[pi].dw = picpool[pi].dh = 0; return -1; }
+    if (!picpool[pi].buf) { picpool[pi].cap = 0; picpool[pi].dw = picpool[pi].dh = 0; mem_trim_note(freed); return -1; }
     picpool[pi].cap = need;
-    snprintf(picpool[pi].url, sizeof picpool[pi].url, "%s", tag);
+    picpool[pi].url = xstrdup(tag);
     picpool[pi].dw = pw;
     picpool[pi].dh = ph;
     picpool[pi].bar = bar;
     picpool[pi].used = frame_no;
     s_pic_bytes += need;
+    mem_trim_note(freed);
     return pi;
 }
 /* Диагностика: почему картинка пошла мелкой сеткой, а не пикселями (причины отказа раstra). */
@@ -11340,22 +11360,26 @@ static bool att_raster_partial(Ovl *o, int w, int h) {
  * (giv_pic) и заявляем их области: без draw_main и без потока мелкой сетки. Реестр
  * пересобирается на каждом полном кадре; если слот пула успели вытеснить, честно
  * откатываемся к полной перерисовке. */
-typedef struct { char url[2048]; int x, y, w, h, pw, ph, pi; int fpw, fph, cy, cpi; } AnimSlot;   /* url целиком: подписанные ссылки Discord длиннее 95 символов */
+typedef struct { char *url; int x, y, w, h, pw, ph, pi; int fpw, fph, cy, cpi; } AnimSlot;   /* url целиком (куча): подписанные ссылки Discord длиннее 95 символов */
 #define ANIM_SLOTS 16
 static AnimSlot s_as[ANIM_SLOTS];
 static int s_nas;
+static void anim_slots_reset(void) {
+    for (int i = 0; i < s_nas; i++) { free(s_as[i].url); s_as[i].url = NULL; }
+    s_nas = 0;
+}
 static void anim_slot_note(const char *url, int x, int y, int w, int h, int pw, int ph, int pi) {
     if (s_nas >= ANIM_SLOTS) return;
     AnimSlot *a = &s_as[s_nas++];
     memset(a, 0, sizeof *a);
-    snprintf(a->url, sizeof a->url, "%s", url ? url : "");
+    a->url = xstrdup(url);
     a->x = x; a->y = y; a->w = w; a->h = h; a->pw = pw; a->ph = ph; a->pi = pi;
 }
 static void anim_slot_note_partial(const char *url, int x, int y, int w, int h, int pw, int ph, int pi, int cpi, int fpw, int fph, int cy) {
     if (s_nas >= ANIM_SLOTS) return;
     AnimSlot *a = &s_as[s_nas++];
     memset(a, 0, sizeof *a);
-    snprintf(a->url, sizeof a->url, "%s", url ? url : "");
+    a->url = xstrdup(url);
     a->x = x; a->y = y; a->w = w; a->h = h; a->pw = pw; a->ph = ph; a->pi = pi;
     a->fpw = fpw; a->fph = fph; a->cy = cy; a->cpi = cpi;
 }
@@ -11373,7 +11397,7 @@ static bool ui_anim_refresh(void) {
         if (a->pi < 0 || a->pi >= PIC_POOL) { s_afr = 1; return false; }
         int edw = a->fpw > 0 ? a->fpw : a->pw;
         int edh = a->fph > 0 ? a->fph : a->ph;
-        if (strcmp(picpool[a->pi].url, a->url) || picpool[a->pi].dw != edw ||
+        if (!picpool[a->pi].url || strcmp(picpool[a->pi].url, a->url) || picpool[a->pi].dw != edw ||
             picpool[a->pi].dh != edh || picpool[a->pi].bar != C_FEED) {
             /* слот пула вытеснили/перевыделили — заново берём буфер по тэгу, без полного кадра */
             int np = pic_buf(a->url, edw, edh, C_FEED);
@@ -11399,7 +11423,7 @@ static bool ui_anim_refresh(void) {
         if (a->fpw > 0) {                         /* частично видимый слой: вырезать видимую полосу строк */
             char ctag[2100];
             snprintf(ctag, sizeof ctag, "cp:%d:%d:%s", a->cy, a->ph, a->url);
-            if (a->cpi < 0 || a->cpi >= PIC_POOL || strcmp(picpool[a->cpi].url, ctag) ||
+            if (a->cpi < 0 || a->cpi >= PIC_POOL || !picpool[a->cpi].url || strcmp(picpool[a->cpi].url, ctag) ||
                 picpool[a->cpi].dw != a->pw || picpool[a->cpi].dh != a->ph || picpool[a->cpi].bar != C_FEED) {
                 int np = pic_buf(ctag, a->pw, a->ph, C_FEED);
                 if (np < 0) { s_afr = 5; return false; }
@@ -11796,7 +11820,7 @@ static void render(void) {
     s_scr.ok = false;
     grid_ensure(W, H);
     U.nhit = 0;
-    novl = 0;
+    ovl_release();                               /* пусто (прошлый кадр/ovl_clear уже освободили), но части — на всякий случай */
     for (int i = 0; i < n_lkt; i++) free(lkt[i].url);
     n_ivh = n_cbt = n_lkt = n_vph = n_aph = 0;
     MDC.s = NULL;
@@ -11961,8 +11985,7 @@ static void render(void) {
         if (!was_full && s_scr.ok && s_scr_n == 1) s_scr_pv = s_scr;
         else s_scr_pv.ok = false;
     }
-    for (int i = 0; i < novl; i++) { free(ovl[i].url); ovl[i].url = NULL; }
-    novl = 0;
+    ovl_release();
     i64 t_end = now_ms();
     ui_last_render_ms = t_end - t_render;           /* диагностика главного цикла */
     if (s_perf) {                                   /* ASTRA_PERF=1: куда уходит кадр (среднее за 2 с) */
@@ -12020,7 +12043,7 @@ void ui_render_if_dirty(void) {
     if (!U.dirty) return;
     U.dirty = false;
 #ifdef ASTRA_VIDEO
-    s_nas = 0;                                   /* реестр слотов пересобирается этим кадром */
+    anim_slots_reset();                          /* реестр слотов пересобирается этим кадром (старые url — free) */
 #endif
 #ifdef ASTRA_DIAG
     i64 t0 = now_ms();
@@ -14346,7 +14369,7 @@ static void ui_mem_shrink(bool all) {
 #endif
     giv_pics_free_all();
     fine_cache_drop();                           /* буферы слоёв окна: пересоберутся сами (в трее — безвредно, на экране — один тяжёлый кадр) */
-    if (!g_audio_busy) plat_trim();              /* вернуть системе освободившиеся страницы кучи; в звонке кучу не трогаем: пауза потока = треск (audio_wasapi.c) */
+    mem_trim_force();                            /* вернуть системе освободившиеся страницы кучи; в звонке отложится до его конца (mem_trim_tick) */
 }
 void ui_tick(void) {
     i64 now = now_ms();
@@ -14474,6 +14497,7 @@ void ui_tick(void) {
         else if (!hid && now >= mem_next) { ui_mem_shrink(false); mem_next = now + 10 * 60 * 1000; }
         if (hid) mem_next = now + 10 * 60 * 1000;
         if (!hid) img_expire();                  /* растры старше 2-3 мин — вон; кадры могли не идти (окно простаивает) */
+        mem_trim_tick();                         /* вернуть куче освобождённое крупными порциями (не чаще раза в 5 с, не в звонке) */
         hid_was = hid;
     }
     {   /* заголовок окна: сколько всего непрочитанных упоминаний (ЛС и @) — видно на панели задач */
