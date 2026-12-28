@@ -2311,6 +2311,7 @@ static bool rl_stub(const char *method, const char *path, const char *body, cons
     snprintf(rl_stub_body, sizeof rl_stub_body, "%s", body ? body : "");
     return true;
 }
+static bool rl_guard(const char *method, const char *path) { (void)method; (void)path; return false; }   /* ответ сразу: g_http_fake_status */
 /* Очередь 1: статус со сроком, текстовый статус, игнор, заметка, правила сервера (демо) */
 static void t_queue1(void) {
     bool was_demo = O.demo;
@@ -2341,7 +2342,7 @@ static void t_queue1(void) {
     bool n3 = !note_set(1001, n300, err, sizeof err);
     note_close();
     check(n1 && n2 && n3, "№100 заметка: чтение, запись (очищена, <= 256), не о себе");
-    /* №128 правила */
+    /* №128 правила: все типы полей, проверка обязательных, тело PUT, ошибка сервера, демо-принятие */
     Guild *pg = guild_find(2500);
     bool r1 = pg && pg->pending;
     u64 was = S.open_ch;
@@ -2350,20 +2351,323 @@ static void t_queue1(void) {
     msg_send(3500, "привет", 0, 0);
     bool r2 = S.nmsgs == nb;                    /* не ушло: правила не приняты */
     guild_rules_open(2500);
-    bool r3 = guild_rules_state()->n == 3 && guild_rules_state()->version && guild_rules_state()->version[0];
-    O.demo = false; g_http_stub = rl_stub;      /* тело PUT: вся форма из GET, не одно пустое TERMS-поле */
-    bool r5 = guild_rules_accept(2500, err, sizeof err) && !strcmp(rl_stub_method, "PUT") &&
-              !strcmp(rl_stub_path, "/guilds/2500/requests/@me") &&
-              strstr(rl_stub_body, "\"version\":") && strstr(rl_stub_body, "\"field_type\":\"TERMS\"") &&
-              strstr(rl_stub_body, "\"label\":\"Прочитайте правила\"") && strstr(rl_stub_body, "\"values\":[\"") &&
-              strstr(rl_stub_body, "\"response\":true") && !strstr(rl_stub_body, "\"label\":\"\"");
-    g_http_stub = NULL; O.demo = true;
-    bool r4 = guild_rules_accept(2500, err, sizeof err) && !guild_find(2500)->pending;
+    const RulesState *rs = guild_rules_state();
+    bool r3 = rs->nf == 6 && rs->n == 3 && rs->version && rs->version[0] && !rs->busy && rs->err[0] == 0 &&
+              rs->desc && strstr(rs->desc, "Уютный");
+    RuleField *f0 = guild_rules_field(0), *f1 = guild_rules_field(1), *f2 = guild_rules_field(2),
+              *f3 = guild_rules_field(3), *f4 = guild_rules_field(4), *f5 = guild_rules_field(5);
+    bool ftypes = f0 && f0->type == RF_TERMS && f1 && f1->type == RF_TEXT && f2 && f2->type == RF_PARA &&
+                  f3 && f3->type == RF_CHOICE && f4 && f4->type == RF_CHOICE && f5 && f5->type == RF_OTHER;
+    bool fvals = f3 && f3->nvals == 3 && !strcmp(f3->vals[0], "От друзей") && !strcmp(f3->vals[1], "Из поиска") &&
+                 !strcmp(f3->vals[2], "Случайно") && f4 && f4->nvals == 3 && !strcmp(f4->vals[2], "Кино") &&
+                 f5 && !strcmp(f5->ftype, "FILE_UPLOAD") && !strcmp(f5->label, "Аватар");
+    bool flim = f1 && f1->required && f1->minlen == 2 && f1->maxlen == 40 && !strcmp(f1->placeholder, "Имя") &&
+                !strcmp(f1->descr, "Коротко, до 40 символов") &&
+                f2 && !f2->required && f2->maxlen == 300 && !strcmp(f2->placeholder, "Пара слов о себе") &&
+                f3 && !strcmp(f3->ftype, "MULTIPLE_CHOICE") && f3->required && f3->sel == -1 &&
+                f4 && !strcmp(f4->ftype, "MULTIPLE_CHOICE") && !f4->required && f4->sel == -1;
+    /* форма по умолчанию: все поля + TERMS:true, без ответов на остальные */
+    int fr = 0;
+    for (const char *p = rs->form ? rs->form : ""; (p = strstr(p, "\"response\":")); p++) fr++;
+    bool form0 = rs->form && fr == 1 && strstr(rs->form, "\"response\":true") &&
+                 strstr(rs->form, "\"field_type\":\"FILE_UPLOAD\"") && strstr(rs->form, "\"choices\":[\"Игры\",\"Музыка\",\"Кино\"]") &&
+                 strstr(rs->form, "\"field_type\":\"PARAGRAPH\"") && strstr(rs->form, "\"field_type\":\"TEXT_INPUT\"");
+    /* проверка обязательных полей */
+    int bad = -9;
+    char e2[160] = "";
+    bool v0 = f1 && f3 && !guild_rules_valid(&bad, e2, sizeof e2) && bad == 1 && strstr(e2, "заполните обязательные поля");
+    strcpy(f1->ans, "   ");
+    bool v1 = !guild_rules_valid(&bad, e2, sizeof e2) && bad == 1;
+    strcpy(f1->ans, "А");
+    bool v2 = !guild_rules_valid(&bad, e2, sizeof e2) && bad == 1;
+    char long41[64];
+    memset(long41, 'a', 41); long41[41] = 0;
+    strcpy(f1->ans, long41);
+    bool v3 = !guild_rules_valid(&bad, e2, sizeof e2) && bad == 1;
+    strcpy(f1->ans, "Аня");
+    bool v4 = !guild_rules_valid(&bad, e2, sizeof e2) && bad == 3;   /* обязательный выбор без ответа */
+    f3->sel = 0;
+    bad = -9;
+    bool v5 = guild_rules_valid(&bad, e2, sizeof e2) && bad == -1 && e2[0] == 0;   /* необязательные пустые — можно */
+    f5->required = true;
+    bool v6 = !guild_rules_valid(&bad, e2, sizeof e2) && bad == 5;   /* неизвестный обязательный тип */
+    f5->required = false;
+    f4->sel = 2;                                /* необязательный выбор отвечен (2) */
+    O.demo = false; g_http_stub = rl_stub;      /* тело PUT: вся форма из GET + ответы */
+    bool r5 = guild_rules_accept(2500, e2, sizeof e2);
+    int nr = 0;
+    for (const char *p = rl_stub_body; (p = strstr(p, "\"response\":")); p++) nr++;
+    bool put = r5 && !strcmp(rl_stub_method, "PUT") && !strcmp(rl_stub_path, "/guilds/2500/requests/@me") &&
+               strstr(rl_stub_body, "\"version\":\"2026-11-01T00:00:00.000000+00:00\"") &&
+               strstr(rl_stub_body, "\"field_type\":\"TERMS\"") && strstr(rl_stub_body, "\"label\":\"Прочитайте правила\"") &&
+               strstr(rl_stub_body, "\"values\":[\"Будьте вежливы\",\"Без спама и рекламы\",\"Спойлеры — под ||спойлер||\"]") &&
+               strstr(rl_stub_body, "\"response\":true") &&
+               strstr(rl_stub_body, "\"field_type\":\"TEXT_INPUT\"") && strstr(rl_stub_body, "\"label\":\"Как вас называть?\"") &&
+               strstr(rl_stub_body, "\"placeholder\":\"Имя\"") && strstr(rl_stub_body, "\"min_length\":2") &&
+               strstr(rl_stub_body, "\"max_length\":40") && strstr(rl_stub_body, "\"required\":true") &&
+               strstr(rl_stub_body, "\"response\":\"Аня\"") &&
+               strstr(rl_stub_body, "\"field_type\":\"PARAGRAPH\"") && strstr(rl_stub_body, "\"required\":false") &&
+               strstr(rl_stub_body, "\"values\":[\"От друзей\",\"Из поиска\",\"Случайно\"]") &&
+               strstr(rl_stub_body, "\"response\":0") &&
+               strstr(rl_stub_body, "\"choices\":[\"Игры\",\"Музыка\",\"Кино\"]") && strstr(rl_stub_body, "\"response\":2") &&
+               strstr(rl_stub_body, "\"field_type\":\"FILE_UPLOAD\"") && strstr(rl_stub_body, "\"label\":\"Аватар\"") &&
+               nr == 4 && !strstr(rl_stub_body, "\"response\":null") && !strstr(rl_stub_body, "\"response\":\"\"");
+    bool busy = guild_rules_state()->busy && !guild_rules_accept(2500, e2, sizeof e2) && strstr(e2, "загрузка");
+    g_http_stub = NULL;
+    /* ошибка сервера: acc_err, busy снят, pending остаётся; затем успех 200 снимает pending */
+    guild_rules_close();
+    O.demo = true;
+    guild_rules_open(2500);
+    guild_rules_field(1)->ans[0] = 0; strcpy(guild_rules_field(1)->ans, "Аня");
+    guild_rules_field(3)->sel = 0;
+    O.demo = false;
+    g_http_guard = rl_guard; g_http_fake_status = 400;
+    bool acc400 = guild_rules_accept(2500, e2, sizeof e2);
+    bool err_ok = acc400 && !guild_rules_state()->busy && !guild_rules_state()->accepted &&
+                  strstr(guild_rules_state()->acc_err, "правила не приняты") && guild_find(2500)->pending;
+    guild_rules_close();
+    O.demo = true;
+    guild_rules_open(2500);
+    guild_rules_field(1)->ans[0] = 0; strcpy(guild_rules_field(1)->ans, "Аня");
+    guild_rules_field(3)->sel = 0;
+    O.demo = false;
+    g_http_guard = rl_guard; g_http_fake_status = 200;
+    bool a4 = guild_rules_accept(2500, e2, sizeof e2);
+    bool ok200 = a4 && guild_rules_state()->accepted && !guild_rules_state()->busy && !guild_find(2500)->pending;
+    g_http_guard = NULL; g_http_fake_status = 0; O.demo = true;
+    guild_rules_close();
+    guild_rules_open(2500);
+    guild_rules_field(1)->ans[0] = 0; strcpy(guild_rules_field(1)->ans, "Аня");
+    guild_rules_field(3)->sel = 0;
+    bool r4 = guild_rules_accept(2500, e2, sizeof e2) && !guild_find(2500)->pending;
     guild_rules_close();
     guild_find(2500)->pending = true;           /* вернуть демо как было (для снимков) */
     ui_open_channel(was);
-    check(r1 && r2 && r3 && r4 && r5, "№128 правила сервера: pending из READY, писать нельзя, правила (TERMS), PUT с полной формой (label/values/response:true), принять — снимает");
+    check(r1 && r2 && r3 && ftypes && fvals && flim && form0, "№128 правила сервера: pending из READY, писать нельзя, разбор всех типов полей (TERMS/TEXT_INPUT/PARAGRAPH/MULTIPLE_CHOICE values и choices/неизвестное)");
+    check(v0 && v1 && v2 && v3 && v4 && v5 && v6, "№128 проверка формы: пустой/пробельный/короткий/длинный обязательный текст, обязательный выбор, необязательные пустые, неизвестный обязательный тип");
+    check(put && busy, "№128 PUT /requests/@me: вся форма из GET + ответы (TERMS true, строка, номер 0 и 2, без response у пустых), повтор во время отправки — отказ");
+    check(err_ok && ok200 && r4, "№128 ответ сервера: ошибка — acc_err и pending, 200 — принято; демо-принятие снимает pending");
     O.demo = was_demo;
+}
+/* №128: окно правил сервера — все типы полей, прокрутка, проверка, ввод, выбор, закрытие. */
+static void t_rules_ui(void) {
+    bool demo0 = O.demo;
+    u64 was = S.open_ch;
+    int cw0 = CW, ch0 = CH;
+    CW = 120; CH = 34;
+    O.demo = true;
+    Guild *g = guild_find(2500);
+    if (!g) { check(false, "№128 окно правил: демо-сервер 2500 не найден"); CW = cw0; CH = ch0; return; }
+    g->pending = true;
+    ui_notice_clear();
+    ui_open_channel(3500);
+    bool b_open = click_low("Правила", 0);
+    bool open1 = b_open && on_screen("Правила сервера Шахматный клуб") && on_screen("Прочитайте правила") &&
+                 on_screen("Как вас называть?") && on_screen("Принимаю") && on_screen("Позже");
+    bool s0 = on_screen("ниже ещё: Down / PgDn");
+    key(K_END, 0);
+    bool s_end = on_screen("Аватар") && on_screen("не поддерживается") && !on_screen("Прочитайте правила") && !on_screen("ниже ещё");
+    key(K_HOME, 0);
+    bool s_home = on_screen("Прочитайте правила") && on_screen("( ) От друзей");
+    mouse_at(5, 60, 15); mouse_at(5, 60, 15);
+    bool s_wheel = on_screen("не поддерживается") && !on_screen("Прочитайте правила");
+    mouse_at(4, 60, 15); mouse_at(4, 60, 15);
+    bool s_wheel_up = on_screen("Прочитайте правила") && !on_screen("не поддерживается");
+    check(open1 && s0 && s_end && s_home && s_wheel && s_wheel_up,
+          "№128 окно правил: открытие кнопкой «Правила», все типы полей (TERMS/текст/абзац/выбор/неизвестное), прокрутка (End/Home/колесо)");
+    bool c1 = click("Принимаю");
+    bool e1 = c1 && on_screen("заполните обязательные поля") && on_screen("Правила сервера Шахматный клуб");
+    bool c2 = click("Имя");
+    type("Аня");
+    bool t1 = c2 && on_screen("Аня") && !on_screen("заполните обязательные поля");
+    bool c3 = click("( ) От друзей");
+    bool o1 = c3 && on_screen("(*) От друзей") && !on_screen("(*) Из поиска");
+    bool c4 = click("Принимаю");
+    bool done = c4 && !g->pending && !on_screen("Правила сервера Шахматный клуб");
+    check(e1 && t1 && o1 && done,
+          "№128 окно правил: проверка обязательных (ошибка), ввод текста, выбор варианта, «Принимаю» в демо закрывает окно и снимает pending");
+    g->pending = true;
+    ui_notice_clear();
+    bool b2 = click_low("Правила", 0);
+    bool open2 = b2 && on_screen("Правила сервера Шахматный клуб");
+    key(K_ESC, 0);
+    bool esc = open2 && !on_screen("Правила сервера Шахматный клуб") && g->pending;
+    bool b3 = click_low("Правила", 0);
+    bool open3 = b3 && on_screen("Правила сервера Шахматный клуб");
+    bool b4 = click("Позже");
+    bool later = b4 && open3 && !on_screen("Правила сервера Шахматный клуб") && g->pending;
+    check(esc && later, "№128 окно правил: Esc и «Позже» закрывают без принятия, pending остаётся");
+    g->pending = true;
+    guild_rules_close();
+    ui_notice_clear();
+    if (was && chan_find(was)) ui_open_channel(was);
+    O.demo = demo0;
+    CW = cw0; CH = ch0;
+}
+/* №9: строка вкладок на экране: x подписи на строке 0 и бейдж (символ) после подписи до крестика. */
+static int tab_row0_x(const char *tab) {
+    cur_take();
+    int x = -1, y = -1;
+    if (!scr_find_ex(&cur, tab, &x, &y, false) || y != 0) return -1;
+    return x;
+}
+static bool tab_row0_has_after(const char *tab, u32 cp) {
+    cur_take();
+    int x = -1, y = -1;
+    if (!scr_find_ex(&cur, tab, &x, &y, false) || y != 0) return false;
+    int w0 = str_width(tab);
+    for (int xx = x + w0 + 1; xx < cur.w && xx < x + w0 + 30; xx++) {
+        u32 c = scr_cell(&cur, xx, 0)->cp;
+        if (c == cp) return true;
+        if (c == 'x') break;
+    }
+    return false;
+}
+/* №9: вкладки — открытие, закрытие (X и средний щелчок), порядок мышью и Alt+N, лимит 9, бейджи,
+ * сохранение/загрузка из хранилища (только существующие каналы, свой uid, при включённых вкладках),
+ * Ctrl+Tab / Ctrl+Shift+Tab — оверлей открытых и недавних каналов. */
+static void t_tabs(void) {
+    bool demo0 = O.demo, nosave0 = O.no_save, tabs0 = prefs()->tabs;
+    u64 was = S.open_ch;
+    int cw0 = CW, ch0 = CH;
+    CW = 150; CH = 34;
+    O.demo = true; O.no_save = false;
+    prefs()->tabs = true;
+    keyring_test_mode();
+    keyring_delete("tabs");
+    ui_account_switched();
+    S.open_ch = 0;
+    msgs_clear();
+    ui_notice_clear();
+    u64 ids[16], act = 0;
+    int n = 0;
+    ui_open_channel(3001);
+    ui_open_channel(3002);
+    ui_open_channel(3004);
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool a1 = n == 3 && ids[0] == 3001 && ids[1] == 3002 && ids[2] == 3004 && act == 3004;
+    key_alt('2');
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool a2 = act == 3002 && n == 3 && ids[1] == 3002;
+    bool m1 = click_ex("#музыка", 2, 2, false);
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool a3 = m1 && n == 2 && ids[0] == 3001 && ids[1] == 3002 && act == 3002;
+    bool x1 = click_ex("x", 1, 0, false);
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool a4 = x1 && n == 1 && ids[0] == 3002 && act == 3002;
+    check(a1 && a2 && a3 && a4,
+          "№9 вкладки: открытие добавляет вкладки, Alt+2 переключает, средний щелчок и x закрывают, порядок сохраняется");
+    ui_open_channel(3004);
+    ui_open_channel(3005);
+    ui_open_channel(3006);
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool o1 = n == 4 && ids[0] == 3002 && ids[1] == 3004 && ids[2] == 3005 && ids[3] == 3006 && act == 3006;
+    Channel *c4 = chan_find(3004);
+    int om = c4 ? c4->mentions : 0;
+    u64 olr = c4 ? c4->last_read : 0, olm = c4 ? c4->last_msg : 0;
+    bool ov = c4 ? c4->visible : false, omu = c4 ? c4->muted : false;
+    bool b1 = false, b2 = false, b3 = false;
+    if (c4) {
+        c4->visible = true; c4->muted = false; c4->last_msg = 10; c4->last_read = 10; c4->mentions = 3;
+        b1 = tab_row0_has_after("#музыка", '3') && !tab_row0_has_after("#музыка", '*');
+        c4->mentions = 0; c4->last_read = 9;
+        b2 = tab_row0_has_after("#музыка", '*') && !tab_row0_has_after("#музыка", '3');
+        c4->last_read = 10;
+        b3 = !tab_row0_has_after("#музыка", '*') && !tab_row0_has_after("#музыка", '3');
+        c4->mentions = om; c4->last_read = olr; c4->last_msg = olm; c4->visible = ov; c4->muted = omu;
+    }
+    check(o1 && b1 && b2 && b3,
+          "№9 вкладки: бейдж упоминаний (число), непрочитанного (*), без бейджа у прочитанного");
+    int x_last = tab_row0_x("#флуд-2"), x_first = tab_row0_x("#новости");
+    mouse_at(1, x_last + 1, 0);
+    mouse_at(6, x_first + 1, 0);
+    mouse_at(7, x_first + 1, 0);
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool d1 = x_last > 0 && x_first > 0 && n == 4 && ids[0] == 3005 && ids[1] == 3002 && ids[2] == 3004 &&
+              ids[3] == 3006 && act == 3005;
+    check(d1, "№9 вкладки: перенос вкладки мышью (нажал, движение, отпустил) меняет порядок");
+    ui_open_channel(3001);
+    ui_open_channel(3003);
+    ui_open_channel(3007);
+    ui_open_channel(3008);
+    ui_open_channel(3009);
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool l1 = n == 9 && ids[0] == 3005 && ids[8] == 3009;
+    ui_open_channel(3020);
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool l2 = n == 9 && ids[0] == 3002 && ids[8] == 3020 && act == 3020;
+    check(l1 && l2, "№9 вкладки: не больше 9, при 10-м канале вытесняется самая старая вкладка");
+    /* сохранение в хранилище и загрузка (в тестовом режиме хранилища; O.demo выключен только на время вызовов) */
+    O.demo = false;
+    ui_tabs_save();
+    char kb[3000];
+    int kn = keyring_load("tabs", kb, sizeof kb - 1);
+    if (kn >= 0) kb[kn] = 0; else kb[0] = 0;
+    O.demo = true;
+    bool s1 = kn > 0 && !strncmp(kb, "tabs 1\nuid 1000\n", 16) &&
+              strstr(kb, "\nids 3002,3004,3006,3001,3003,3007,3008,3009,3020\n") != NULL &&
+              strstr(kb, "\nrecent ") != NULL && strstr(kb, "\nactive 3020\n") != NULL;
+    ui_account_switched();
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool empty = n == 0;
+    O.demo = false;
+    bool lr = ui_tabs_load();
+    O.demo = true;
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool r1 = lr && empty && n == 9 && ids[0] == 3002 && ids[8] == 3020;
+    check(s1 && r1, "№9 вкладки: сохранение в хранилище (аккаунт, порядок, recent, активный) и загрузка при запуске");
+    /* загрузка: только существующие каналы, без повторов и категорий; чужой uid и выключенные вкладки — отказ */
+    ui_open_channel(3002);
+    const char *cr = "tabs 1\nuid 1000\nids 3005,999999,3005,3000,3002\nrecent 999999,3007,3005,3003,3006\nactive 999999\n";
+    keyring_save("tabs", cr, strlen(cr));
+    O.demo = false;
+    bool cr1 = ui_tabs_load();
+    O.demo = true;
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool cr_ok = cr1 && n == 2 && ids[0] == 3005 && ids[1] == 3002 && act == 3002;
+    const char *wr = "tabs 1\nuid 424242\nids 3001\nrecent 3001\nactive 3001\n";
+    keyring_save("tabs", wr, strlen(wr));
+    O.demo = false;
+    bool cr2 = ui_tabs_load();
+    O.demo = true;
+    n = ui_tabs_snapshot(ids, 16, &act);
+    bool wr_ok = !cr2 && n == 2 && ids[0] == 3005 && ids[1] == 3002;
+    prefs()->tabs = false;
+    O.demo = false;
+    bool off_load = !ui_tabs_load();
+    ui_tabs_save();
+    O.demo = true;
+    int kn2 = keyring_load("tabs", kb, sizeof kb - 1);
+    if (kn2 >= 0) kb[kn2] = 0; else kb[0] = 0;
+    bool off_ok = off_load && kn2 > 0 && strstr(kb, "uid 424242") != NULL;
+    prefs()->tabs = true;
+    check(cr_ok && wr_ok && off_ok,
+          "№9 вкладки: загрузка берёт только существующие каналы (без повторов и категорий), чужой uid и выключенные вкладки игнорируются");
+    /* оверлей Ctrl+Tab: открытые [3005,3002], недавние [3007,3005,3003,3006], активный 3002 */
+    Key ct = { .code = K_TAB, .ctrl = true }, cb = { .code = K_BTAB, .ctrl = true };
+    ui_feed_key(&ct);
+    bool ov1 = S.open_ch == 3007 && on_screen("#рисунки") && on_screen("#секретный");
+    key(K_ESC, 0);
+    bool ov2 = S.open_ch == 3007 && !on_screen("#рисунки");
+    ui_feed_key(&ct); bool ov3 = S.open_ch == 3003;
+    ui_feed_key(&ct); bool ov4 = S.open_ch == 3006;
+    ui_feed_key(&ct); bool ov5 = S.open_ch == 3005;
+    ui_feed_key(&ct); bool ov6 = S.open_ch == 3002;
+    ui_feed_key(&cb); bool ov7 = S.open_ch == 3005;
+    key(K_ESC, 0);
+    check(ov1 && ov2 && ov3 && ov4 && ov5 && ov6 && ov7,
+          "№9 вкладки: Ctrl+Tab / Ctrl+Shift+Tab — оверлей недавних (открытые + recent), переход по кругу, Esc закрывает");
+    keyring_delete("tabs");
+    prefs()->tabs = tabs0;
+    O.no_save = nosave0;
+    O.demo = true;
+    ui_account_switched();
+    S.open_ch = 0;
+    msgs_clear();
+    if (was && chan_find(was)) ui_open_channel(was); else ui_open_channel(3001);
+    O.demo = demo0;
+    CW = cw0; CH = ch0;
+    ui_notice_clear();
 }
 /* №65/67 отправка файла со спойлером и описанием (демо: в ленту) */
 static void t_send_ex(void) {
@@ -4284,6 +4588,7 @@ int selftest(void) {
     term_puts("\n  слеш-команды и модерация:\n"); t_slash_mod();
     term_puts("\n  файл со спойлером:\n");  t_send_ex();
     term_puts("\n  список участников сервера:\n"); t_memlist();
+    term_puts("\n  вкладки каналов:\n");      t_tabs();
     term_puts("\n  автообновление:\n");     update_selftest(check);
     demo_en_selftest(check);
 #ifdef ASTRA_VIDEO
@@ -4316,6 +4621,7 @@ int selftest(void) {
     term_puts("\n  self_stream (тестировщик):\n"); t_self_stream();
     term_puts("\n  имена в голосе и снятие LIVE:\n"); t_voice_names();
     term_puts("\n  очередь 1:\n");          t_queue1();
+    term_puts("\n  правила сервера (окно):\n"); t_rules_ui();
     term_puts("\n  реакции и пересылка (store):\n"); t_rv_fwd();
     term_puts("\n  поиск:\n");               t_search();
     term_puts("\n  отправка файла:\n");      t_file();

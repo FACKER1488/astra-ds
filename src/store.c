@@ -5120,50 +5120,171 @@ bool note_set(u64 uid, const char *text, char *err, size_t errn) {
 static RulesState RU;
 static unsigned ru_gen;
 const RulesState *guild_rules_state(void) { return &RU; }
-void guild_rules_close(void) {
+RuleField *guild_rules_field(int i) { return i >= 0 && i < RU.nf ? &RU.fields[i] : NULL; }
+static void rules_clear(void) {
     free(RU.desc);
     for (int i = 0; i < RU.n; i++) free(RU.rules[i]);
     free(RU.rules);
     free(RU.version);
     free(RU.form);
+    for (int i = 0; i < RU.nf; i++) {
+        RuleField *f = &RU.fields[i];
+        free(f->ftype); free(f->label); free(f->descr); free(f->placeholder);
+        for (int k = 0; k < f->nvals; k++) free(f->vals[k]);
+        free(f->vals); free(f->raw);
+    }
+    free(RU.fields);
     memset(&RU, 0, sizeof RU);
-    ru_gen++;
+}
+void guild_rules_close(void) { rules_clear(); ru_gen++; }
+static char *rules_str(const char *s, bool multiline, size_t maxb) {
+    char *t = san(s ? s : "", multiline);
+    utf8_trunc(t, maxb);
+    return t;
+}
+static bool rules_blank(const char *s) {
+    for (; *s; s++) if (*s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') return false;
+    return true;
+}
+static size_t rules_u8len(const char *s) { size_t n = 0; for (; *s; s++) n += ((unsigned char)*s & 0xC0) != 0x80; return n; }
+/* Варианты MULTIPLE_CHOICE (и пункты TERMS): сначала values, если пусто/нет — choices. */
+static void rules_get_vals(RuleField *f, const cJSON *jf, int cap) {
+    const cJSON *arr = jget(jf, "values"), *v;
+    int n = 0;
+    if (arr && cJSON_IsArray(arr)) cJSON_ArrayForEach(v, arr) if (cJSON_IsString(v) && v->valuestring && *v->valuestring) n++;
+    if (!n) {
+        arr = jget(jf, "choices");
+        n = 0;
+        if (arr && cJSON_IsArray(arr)) cJSON_ArrayForEach(v, arr) if (cJSON_IsString(v) && v->valuestring && *v->valuestring) n++;
+    }
+    if (!n || !arr) return;
+    if (n > cap) n = cap;
+    f->vals = xcalloc((size_t)n, sizeof(char *));
+    cJSON_ArrayForEach(v, arr) {
+        if (f->nvals >= n) break;
+        if (!cJSON_IsString(v) || !v->valuestring || !*v->valuestring) continue;
+        f->vals[f->nvals++] = rules_str(v->valuestring, true, 400);
+    }
+}
+static void rules_add_field(const cJSON *jf) {
+    if (RU.nf >= 32) return;
+    RU.fields = xrealloc(RU.fields, (size_t)(RU.nf + 1) * sizeof(RuleField));
+    RuleField *f = &RU.fields[RU.nf];
+    memset(f, 0, sizeof *f);
+    f->sel = -1;
+    const char *ft = jstr(jf, "field_type");
+    f->ftype = rules_str(ft ? ft : "", false, 48);
+    const cJSON *rq = jget(jf, "required");
+    f->required = rq && cJSON_IsBool(rq) ? cJSON_IsTrue(rq) : true;   /* как в официальном клиенте: нет поля — обязательно */
+    f->label = rules_str(jstr(jf, "label"), true, 600);
+    f->descr = rules_str(jstr(jf, "description"), true, 1000);
+    f->placeholder = rules_str(jstr(jf, "placeholder"), false, 200);
+    if (!strcmp(f->ftype, "TERMS")) f->type = RF_TERMS;
+    else if (!strcmp(f->ftype, "TEXT_INPUT")) f->type = RF_TEXT;
+    else if (!strcmp(f->ftype, "PARAGRAPH")) f->type = RF_PARA;
+    else if (!strcmp(f->ftype, "MULTIPLE_CHOICE")) f->type = RF_CHOICE;
+    else f->type = RF_OTHER;
+    if (f->type == RF_CHOICE || f->type == RF_TERMS) rules_get_vals(f, jf, 25);
+    if (f->type == RF_TERMS) {                   /* прежний общий список пунктов согласия */
+        for (int k = 0; k < f->nvals && RU.n < 50; k++) {
+            RU.rules = xrealloc(RU.rules, (size_t)(RU.n + 1) * sizeof(char *));
+            RU.rules[RU.n++] = xstrdup(f->vals[k]);
+        }
+    }
+    if (f->type == RF_TEXT || f->type == RF_PARA) {
+        int defmax = f->type == RF_TEXT ? 150 : 1000;
+        i64 mx = jint(jf, "max_length", defmax), mn = jint(jf, "min_length", 0);
+        if (mx <= 0 || mx > defmax) mx = defmax;
+        if (mn < 0) mn = 0;
+        if (mn > mx) mn = mx;
+        f->maxlen = (int)mx;
+        f->minlen = (int)mn;
+    }
+    cJSON *dup = cJSON_Duplicate(jf, 1);         /* клон для PUT; строки — в свою память до json_done() */
+    if (dup) { char *txt = cJSON_PrintUnformatted(dup); f->raw = xstrdup(txt ? txt : "{}"); }
+    else f->raw = xstrdup("{}");
+    RU.nf++;
+}
+/* Собрать массив form_fields из raw-клонов. with_answers: TERMS:true, TEXT/PARA — строка (если не пусто),
+ * CHOICE — номер варианта (целое, 0 допустим); неотвеченное поле остаётся без response. */
+static char *rules_build_form(bool with_answers) {
+    if (!RU.nf) return xstrdup("[]");
+    Buf b = {0};
+    buf_puts(&b, "[");
+    for (int i = 0; i < RU.nf; i++) {
+        if (i) buf_puts(&b, ",");
+        buf_puts(&b, RU.fields[i].raw ? RU.fields[i].raw : "{}");
+    }
+    buf_puts(&b, "]");
+    cJSON *arr = json_parse(b.p ? b.p : "[]", b.len);
+    buf_free(&b);
+    if (!arr || !cJSON_IsArray(arr)) { json_done(); return NULL; }
+    int i = 0;
+    cJSON *it;
+    cJSON_ArrayForEach(it, arr) {
+        if (i >= RU.nf) break;
+        RuleField *f = &RU.fields[i++];
+        if (!cJSON_IsObject(it)) continue;
+        cJSON_DeleteItemFromObjectCaseSensitive(it, "response");   /* заменить или добавить */
+        if (!with_answers) {
+            if (f->type == RF_TERMS) cJSON_AddBoolToObject(it, "response", 1);
+            continue;
+        }
+        switch (f->type) {
+        case RF_TERMS: cJSON_AddBoolToObject(it, "response", 1); break;
+        case RF_TEXT: case RF_PARA:
+            if (f->ans[0] && !rules_blank(f->ans)) cJSON_AddStringToObject(it, "response", f->ans);
+            break;
+        case RF_CHOICE:
+            if (f->sel >= 0 && f->sel < f->nvals) cJSON_AddNumberToObject(it, "response", (double)f->sel);
+            break;
+        default: break;                          /* неизвестный тип — без ответа */
+        }
+    }
+    char *txt = cJSON_PrintUnformatted(arr);
+    char *out = xstrdup(txt ? txt : "[]");
+    json_done();
+    return out;
 }
 static void rules_fill(const cJSON *j) {
     RU.desc = san(jstr(j, "description") ? jstr(j, "description") : "", true);
     utf8_trunc(RU.desc, 1000);
     const char *ver = jstr(j, "version");
     RU.version = xstrdup(ver && strlen(ver) < 64 ? ver : "");
-    const cJSON *f, *v;
-    cJSON_ArrayForEach(f, jget(j, "form_fields")) {
-        if (!jstr(f, "field_type") || strcmp(jstr(f, "field_type"), "TERMS")) continue;
-        cJSON_ArrayForEach(v, jget(f, "values")) {
-            if (RU.n >= 50 || !cJSON_IsString(v)) break;
-            RU.rules = xrealloc(RU.rules, (size_t)(RU.n + 1) * sizeof(char *));
-            char *t = san(v->valuestring, true);
-            utf8_trunc(t, 600);
-            RU.rules[RU.n++] = t;
-        }
-    }
-    /* Тело PUT /guilds/{id}/requests/@me: все поля формы из GET без изменений (field_type, label,
-     * values, required, ...); у TERMS response:true. Раньше отправлялось одно TERMS-поле с пустым
-     * label и без остальных полей — Discord отвечал 403 (нужны все поля формы). */
-    const cJSON *ff = jget(j, "form_fields");
+    const cJSON *ff = jget(j, "form_fields"), *f;
     if (ff && cJSON_IsArray(ff)) {
-        cJSON *arr = cJSON_Duplicate(ff, 1);
-        if (arr) {
-            cJSON *it;
-            cJSON_ArrayForEach(it, arr) {
-                if (!cJSON_IsObject(it)) continue;
-                if (!strcmp(jstr(it, "field_type") ? jstr(it, "field_type") : "", "TERMS")) {
-                    cJSON_DeleteItemFromObjectCaseSensitive(it, "response");   /* заменить или добавить */
-                    cJSON_AddBoolToObject(it, "response", 1);
-                }
-            }
-            char *txt = cJSON_PrintUnformatted(arr);
-            if (txt) RU.form = xstrdup(txt);
+        cJSON_ArrayForEach(f, ff) {
+            if (!cJSON_IsObject(f)) continue;
+            rules_add_field(f);
         }
     }
+    free(RU.form);
+    RU.form = rules_build_form(false);           /* тело PUT по умолчанию: все поля + TERMS:true, даже если полей нет */
+}
+bool guild_rules_valid(int *bad, char *err, size_t errn) {
+    if (bad) *bad = -1;
+    if (err && errn) err[0] = 0;
+    for (int i = 0; i < RU.nf; i++) {
+        RuleField *f = &RU.fields[i];
+        bool ok = true;
+        size_t len = rules_u8len(f->ans);
+        switch (f->type) {
+        case RF_TERMS: ok = true; break;
+        case RF_TEXT: case RF_PARA:
+            if (rules_blank(f->ans)) ok = !f->required;
+            else if (len > (size_t)(f->maxlen > 0 ? f->maxlen : 1000)) ok = false;
+            else if (f->minlen > 0 && len < (size_t)f->minlen) ok = false;
+            break;
+        case RF_CHOICE: ok = !f->required || (f->sel >= 0 && f->sel < f->nvals); break;
+        default: ok = !f->required; break;       /* неизвестный обязательный тип ответить нельзя */
+        }
+        if (!ok) {
+            if (bad) *bad = i;
+            if (err && errn) snprintf(err, errn, "%s", ui_tr("заполните обязательные поля"));
+            return false;
+        }
+    }
+    return true;
 }
 static void on_rules(Resp *r, void *ctx) {
     if ((unsigned)(uintptr_t)ctx != ru_gen) return;
@@ -5178,7 +5299,14 @@ void guild_rules_open(u64 gid) {
     RU.gid = gid;
     if (O.demo) {
         static const char *const dj = "{\"version\":\"2026-11-01T00:00:00.000000+00:00\",\"description\":\"Добро пожаловать в Уютный уголок!\","
-            "\"form_fields\":[{\"field_type\":\"TERMS\",\"label\":\"Прочитайте правила\",\"values\":[\"Будьте вежливы\",\"Без спама и рекламы\",\"Спойлеры — под ||спойлер||\"]}]}";
+            "\"form_fields\":["
+            "{\"field_type\":\"TERMS\",\"label\":\"Прочитайте правила\",\"values\":[\"Будьте вежливы\",\"Без спама и рекламы\",\"Спойлеры — под ||спойлер||\"]},"
+            "{\"field_type\":\"TEXT_INPUT\",\"label\":\"Как вас называть?\",\"description\":\"Коротко, до 40 символов\",\"placeholder\":\"Имя\",\"required\":true,\"min_length\":2,\"max_length\":40},"
+            "{\"field_type\":\"PARAGRAPH\",\"label\":\"Чем увлекаетесь?\",\"placeholder\":\"Пара слов о себе\",\"required\":false,\"max_length\":300},"
+            "{\"field_type\":\"MULTIPLE_CHOICE\",\"label\":\"Откуда вы о нас узнали?\",\"required\":true,\"values\":[\"От друзей\",\"Из поиска\",\"Случайно\"]},"
+            "{\"field_type\":\"MULTIPLE_CHOICE\",\"label\":\"Любимый раздел\",\"required\":false,\"choices\":[\"Игры\",\"Музыка\",\"Кино\"]},"
+            "{\"field_type\":\"FILE_UPLOAD\",\"label\":\"Аватар\",\"required\":false}"
+            "]}";
         cJSON *j = json_parse(dj, strlen(dj));
         rules_fill(j);
         json_done();
@@ -5191,7 +5319,11 @@ void guild_rules_open(u64 gid) {
 }
 static void on_rules_ok(Resp *r, void *ctx) {
     u64 gid = (u64)(uintptr_t)ctx;
-    if (r->status >= 200 && r->status < 300) { Guild *g = guild_find(gid); if (g) g->pending = false; ui_notice(ui_tr("правила приняты")); ui_dirty(); return; }
+    if (RU.gid == gid) { RU.busy = false; RU.accepted = false; RU.acc_err[0] = 0; }
+    if (r->status >= 200 && r->status < 300) {
+        if (RU.gid == gid) { RU.accepted = true; RU.acc_err[0] = 0; }
+        Guild *g = guild_find(gid); if (g) g->pending = false; ui_notice(ui_tr("правила приняты")); ui_dirty(); return;
+    }
     char e[160];
     http_err(e, sizeof e, ui_tr("правила не приняты"), r->status);
     if (r->body.p && r->body.len) {              /* причина от Discord (message) — словами, без управляющих символов */
@@ -5205,20 +5337,27 @@ static void on_rules_ok(Resp *r, void *ctx) {
         json_done();
     }
     utf8_cut(e, sizeof e - 1);
+    if (RU.gid == gid) snprintf(RU.acc_err, sizeof RU.acc_err, "%s", e);
     ui_notice("%s", e);
     ui_dirty();
 }
 bool guild_rules_accept(u64 gid, char *err, size_t errn) {
     if (RU.gid != gid || !RU.version || !RU.form) { snprintf(err, errn, ui_tr("сначала откройте правила")); return false; }
+    if (RU.busy) { snprintf(err, errn, "%s", ui_tr("загрузка...")); return false; }
+    if (!guild_rules_valid(NULL, err, errn)) return false;
     if (O.demo) { Guild *g = guild_find(gid); if (g) g->pending = false; ui_dirty(); return true; }
+    char *form = rules_build_form(true);
+    if (!form) { snprintf(err, errn, ui_tr("сначала откройте правила")); return false; }
     Buf b = {0};
     buf_puts(&b, "{\"version\":");
     buf_json_str(&b, RU.version);
     buf_puts(&b, ",\"form_fields\":");
-    buf_puts(&b, RU.form);
+    buf_puts(&b, form);
     buf_puts(&b, "}");
+    free(form);
     char path[80];
     snprintf(path, sizeof path, "/guilds/%llu/requests/@me", (unsigned long long)gid);
+    RU.busy = true; RU.accepted = false; RU.acc_err[0] = 0;
     http_async("PUT", path, b.p, on_rules_ok, (void *)(uintptr_t)gid);
     buf_free(&b);
     return true;

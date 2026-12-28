@@ -92,7 +92,7 @@ typedef struct { int kind; u64 id; u64 user; } Row;
 /* ---- таблица кликов: что нарисовано в клетке ---- */
 enum {
     A_NONE,
-    A_AR_RAIL, A_AR_CHANS, A_AR_FEED, A_AR_HELP, /* области прокрутки колесом */
+    A_AR_RAIL, A_AR_CHANS, A_AR_FEED, A_AR_HELP, A_AR_RULES, /* области прокрутки колесом */
     A_AR_LIST,                                   /* arg: 0 список друзей, 1 результаты поиска, 2 выбор друга */
     A_AR_TXT,                                    /* блок текстового вложения (колесо): arg — индекс в S.msgs */
     A_AR_MEMB,                                   /* список участников сервера справа (колесо) */
@@ -133,7 +133,8 @@ enum {
     A_FORMB,                                     /* окно-форма: кнопка (sub — FB_*) */
     A_RVSEL,                                     /* «Реакции»: arg — реакция */
     A_MEMB,                                      /* участник в списке справа: arg — индекс строки списка (карточка) */
-    A_GRPM                                       /* участник группы ЛС (панель справа): arg — индекс в GRP_UIDS (карточка) */
+    A_GRPM,                                      /* участник группы ЛС (панель справа): arg — индекс в GRP_UIDS (карточка) */
+    A_RULESF                                     /* №128 поле формы правил: arg — номер поля, sub — вариант/0 */
 };
 enum { FA_ROW, FA_MSG, FA_MORE, FA_ACCEPT, FA_DECLINE, FA_UNBLOCK };
 enum {
@@ -631,15 +632,152 @@ bool ui_draft_restore(u64 ch, const char *text) {
 static struct { int sel, top; } FV;              /* №95: выбранный и первый видимый пост форума */
 static u64 arch_view;                            /* №93: открыт архив веток этого канала (лента скрыта) */
 /* №9 вкладки каналов (не Discord): открытые каналы и беседы, до 9; Ctrl+Tab / Ctrl+Shift+Tab, Alt+1..9,
- * Ctrl+W — закрыть, средний щелчок по вкладке — закрыть. Только в памяти. Выключаются в настройках
- * («Вкладки чатов и каналов сверху», prefs()->tabs): тогда полосы и сочетаний нет. */
-static struct { u64 id[9]; int n; } TB;
+ * Ctrl+W — закрыть, средний щелчок по вкладке — закрыть, перетаскивание — порядок, бейджи непрочитанного
+ * и упоминаний; недавние каналы (MRU, до 16) для Ctrl+Tab. Порядок и история сохраняются в хранилище
+ * (запись «tabs», свой аккаунт), если включено prefs()->tabs. Выключаются в настройках
+ * («Вкладки чатов и каналов сверху»): тогда полосы и сочетаний нет. */
+#define TABS_MAX 9
+#define TABS_RECENT 16
+struct TabRect { int x, w; };
+static struct {
+    u64 id[TABS_MAX]; int n;
+    u64 recent[TABS_RECENT]; int nrec;
+    int drag, to; bool moved;
+} TB = { .drag = -1, .to = -1 };
+static struct TabRect tab_rect[TABS_MAX];
+static int tab_rect_n;
+static char tab_save_last[2600];
+static u64 tab_save_uid;
+static u64 tab_restore_active;
+static bool tab_ov;
+static u64 tab_ov_id[TABS_MAX + TABS_RECENT + 1];
+static int tab_ov_n, tab_ov_sel;
+static i64 tab_ov_until;
 static struct { int side, memb, drag; i64 last; int last_arg; } PW;   /* №11: ширины панелей (0 — по умолчанию) */
+static size_t tabs_serialize(char *out, size_t cap) {
+    size_t o = 0;
+    int w = snprintf(out, cap, "tabs 1\nuid %llu\nids", (unsigned long long)S.me_id);
+    if (w < 0) return 0;
+    o = (size_t)w;
+    for (int i = 0; i < TB.n && o + 32 < cap; i++) {
+        w = snprintf(out + o, cap - o, "%s%llu", i ? "," : " ", (unsigned long long)TB.id[i]);
+        if (w < 0) break;
+        o += (size_t)w;
+    }
+    if (o + 24 < cap) { w = snprintf(out + o, cap - o, "\nrecent"); if (w > 0) o += (size_t)w; }
+    for (int i = 0; i < TB.nrec && o + 32 < cap; i++) {
+        w = snprintf(out + o, cap - o, "%s%llu", i ? "," : " ", (unsigned long long)TB.recent[i]);
+        if (w < 0) break;
+        o += (size_t)w;
+    }
+    if (o + 32 < cap) { w = snprintf(out + o, cap - o, "\nactive %llu\n", (unsigned long long)S.open_ch); if (w > 0) o += (size_t)w; }
+    if (o >= cap) o = cap - 1;
+    out[o] = 0;
+    return o;
+}
+void ui_tabs_save(void) {
+    if (!prefs()->tabs) return;
+    if (O.demo || O.no_save || !S.me_id) return;
+    char buf[2600];
+    size_t n = tabs_serialize(buf, sizeof buf);
+    if (n > 2560) n = 2560;                      /* предел записи хранилища (5*512) */
+    buf[n] = 0;
+    if (tab_save_uid == S.me_id && tab_save_last[0] && !strcmp(buf, tab_save_last)) return;
+    if (keyring_save("tabs", buf, n)) {
+        memcpy(tab_save_last, buf, n + 1);
+        tab_save_uid = S.me_id;
+    }
+}
+static int tab_parse_ids(const char *s, u64 *out, int max) {
+    int n = 0;
+    const char *p = s;
+    while (*p && n < max) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r') p++;
+        if (!*p) break;
+        char *e = NULL;
+        unsigned long long v = strtoull(p, &e, 10);
+        if (e == p) break;
+        if (v) out[n++] = (u64)v;
+        p = e;
+    }
+    return n;
+}
+bool ui_tabs_load(void) {
+    if (!prefs()->tabs) return false;
+    if (O.demo || O.no_save || !S.me_id) return false;
+    char buf[3000];
+    int n = keyring_load("tabs", buf, sizeof buf - 1);
+    if (n <= 0) return false;
+    if (n > (int)sizeof buf - 1) n = (int)sizeof buf - 1;
+    buf[n] = 0;
+    if (strncmp(buf, "tabs 1\n", 7)) return false;
+    u64 ids[TABS_MAX], rec[TABS_RECENT];
+    int nids = 0, nrec = 0;
+    unsigned long long uid = 0, act = 0;
+    bool have_uid = false;
+    char *p = buf + 7;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        if (!strncmp(p, "uid ", 4)) { uid = strtoull(p + 4, NULL, 10); have_uid = true; }
+        else if (!strncmp(p, "ids", 3)) nids = tab_parse_ids(p + 3, ids, TABS_MAX);
+        else if (!strncmp(p, "recent", 6)) nrec = tab_parse_ids(p + 6, rec, TABS_RECENT);
+        else if (!strncmp(p, "active ", 7)) act = strtoull(p + 7, NULL, 10);
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (!have_uid || uid != S.me_id) return false;
+    TB.n = 0; TB.nrec = 0; TB.drag = TB.to = -1; TB.moved = false;
+    tab_restore_active = 0;
+    for (int i = 0; i < nids && TB.n < TABS_MAX; i++) {
+        Channel *c = chan_find(ids[i]);
+        if (!c || c->type == CH_CATEGORY) continue;
+        bool dup = false;
+        for (int j = 0; j < TB.n; j++) if (TB.id[j] == ids[i]) dup = true;
+        if (!dup) TB.id[TB.n++] = ids[i];
+    }
+    for (int i = 0; i < nrec && TB.nrec < TABS_RECENT; i++) {
+        Channel *c = chan_find(rec[i]);
+        if (!c || c->type == CH_CATEGORY) continue;
+        bool dup = false;
+        for (int j = 0; j < TB.nrec; j++) if (TB.recent[j] == rec[i]) dup = true;
+        if (!dup) TB.recent[TB.nrec++] = rec[i];
+    }
+    if (act && chan_find((u64)act)) tab_restore_active = (u64)act;
+    tab_save_last[0] = 0;
+    tab_save_uid = 0;
+    return true;
+}
+int ui_tabs_snapshot(u64 *out, int max, u64 *active) {
+    if (out) for (int i = 0; i < TB.n && i < max; i++) out[i] = TB.id[i];
+    if (active) *active = S.open_ch;
+    return TB.n;
+}
+static bool tab_recent_push(u64 id) {
+    if (!id) return false;
+    if (TB.nrec > 0 && TB.recent[0] == id) return false;
+    int at = -1;
+    for (int i = 0; i < TB.nrec; i++) if (TB.recent[i] == id) { at = i; break; }
+    if (at < 0) {
+        if (TB.nrec < TABS_RECENT) TB.nrec++;
+        if (TB.nrec > 1) memmove(TB.recent + 1, TB.recent, (size_t)(TB.nrec - 1) * sizeof(u64));
+    } else {
+        memmove(TB.recent + 1, TB.recent, (size_t)at * sizeof(u64));
+    }
+    TB.recent[0] = id;
+    return true;
+}
 static void tab_add(u64 id) {
     if (!prefs()->tabs) return;
-    for (int i = 0; i < TB.n; i++) if (TB.id[i] == id) return;
-    if (TB.n == 9) { memmove(TB.id, TB.id + 1, 8 * sizeof(u64)); TB.n = 8; }   /* самая старая уходит */
-    TB.id[TB.n++] = id;
+    bool ch = tab_recent_push(id);
+    bool have = false;
+    for (int i = 0; i < TB.n; i++) if (TB.id[i] == id) have = true;
+    if (!have) {
+        if (TB.n == TABS_MAX) { memmove(TB.id, TB.id + 1, (TABS_MAX - 1) * sizeof(u64)); TB.n = TABS_MAX - 1; }   /* самая старая уходит */
+        if (TB.n < TABS_MAX) TB.id[TB.n++] = id;
+        ch = true;
+    }
+    if (ch) { U.dirty = true; ui_tabs_save(); }
 }
 static void open_channel(u64 id) {
     Channel *c = chan_find(id);
@@ -4147,6 +4285,7 @@ static void draw_comp_row(int tx, int y, int tw, int mi, int row) {
 /* Окно выбора варианта списка бота: Up/Down, Enter/щелчок — выбрать (несколько — отметить и «Готово»). */
 static const char *un(u64 uid);
 static int help_wrap(const char *s, int w, char ***out);
+static void button(int id, int x, int y);
 /* Обновление: окно появляется само, когда найдена новая версия (раз за сессию на версию; «Позже» — не показывать
  * её снова до перезапуска), во время загрузки и когда готово. Ссылки из «что нового» не открываются. */
 static int lg_para(int x, int y, int w, const char *t, u32 fg, bool center);
@@ -4227,10 +4366,196 @@ static void draw_update(int W, int H) {
     }
 }
 static bool rules_on;                            /* №128: открыт экран правил */
+static int rule_sel = -1, rule_scroll, rule_max_scroll = 0, rule_body_h = 0, rule_bad = -1;
+static size_t rule_cur[32];                      /* курсор (байт) в TEXT/PARA поле по номеру поля */
+static bool rule_msg_err, rule_sent, rule_focus_scroll;
+static char rule_msg[200];
+static void rules_ui_reset(void) {
+    rule_sel = -1; rule_scroll = 0; rule_max_scroll = 0; rule_body_h = 0; rule_bad = -1;
+    memset(rule_cur, 0, sizeof rule_cur);
+    rule_msg[0] = 0; rule_msg_err = false; rule_sent = false; rule_focus_scroll = false;
+}
+static void rules_scroll_clamp(void) {
+    if (rule_scroll > rule_max_scroll) rule_scroll = rule_max_scroll;
+    if (rule_scroll < 0) rule_scroll = 0;
+}
+static void rules_touched(void) {
+    if (rule_bad >= 0) rule_bad = -1;
+    if (rule_msg_err) { rule_msg[0] = 0; rule_msg_err = false; }
+    U.dirty = true;
+}
+static size_t rules_u8count(const char *s) {
+    size_t n = 0;
+    for (; *s; s++) n += ((unsigned char)*s & 0xC0) != 0x80;
+    return n;
+}
+static bool rule_ins(RuleField *f, size_t *cur, u32 cp) {
+    if ((cp < 0x20 && cp != '\n') || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) ||
+        (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return false;
+    size_t len = strlen(f->ans);
+    size_t maxc = f->maxlen > 0 ? (size_t)f->maxlen : 1000;
+    if (rules_u8count(f->ans) >= maxc) return false;
+    char e[4];
+    int n = utf8_enc(cp, e);
+    if (n <= 0) return false;
+    if (len + (size_t)n > sizeof f->ans - 1) return false;
+    if (*cur > len) *cur = len;
+    memmove(f->ans + *cur + (size_t)n, f->ans + *cur, len - *cur + 1);
+    memcpy(f->ans + *cur, e, (size_t)n);
+    *cur += (size_t)n;
+    return true;
+}
+static void rules_key(const Key *k) {
+    const RulesState *rs = guild_rules_state();
+    if (!rs) { rules_on = false; return; }
+    U.dirty = true;
+    if (k->code == K_ESC) { rules_on = false; guild_rules_close(); return; }
+    if (k->code == K_ENTER && k->ctrl) { button(B_RULES_OK, 0, 0); return; }
+    if (rs->nf > 0) {
+        if (k->code == K_TAB || k->code == K_BTAB) {
+            int d = k->code == K_BTAB || k->shift ? -1 : 1;
+            rule_sel = rule_sel < 0 ? (d > 0 ? 0 : rs->nf - 1) : (rule_sel + d + rs->nf) % rs->nf;
+            rule_focus_scroll = true;
+            rules_touched();
+            return;
+        }
+        RuleField *f = rule_sel >= 0 && rule_sel < rs->nf ? guild_rules_field(rule_sel) : NULL;
+        bool tf = f && (f->type == RF_TEXT || f->type == RF_PARA);
+        if (k->code == K_UP || k->code == K_DOWN || k->code == K_PGUP || k->code == K_PGDN ||
+            (!tf && (k->code == K_HOME || k->code == K_END))) {
+            int step = rule_body_h > 2 ? rule_body_h - 1 : 1;
+            if (k->code == K_UP) rule_scroll--;
+            else if (k->code == K_DOWN) rule_scroll++;
+            else if (k->code == K_PGUP) rule_scroll -= step;
+            else if (k->code == K_PGDN) rule_scroll += step;
+            else if (k->code == K_HOME) rule_scroll = 0;
+            else rule_scroll = rule_max_scroll;
+            rules_scroll_clamp();
+            return;
+        }
+        if (f && (f->type == RF_TEXT || f->type == RF_PARA)) {
+            size_t *cur = &rule_cur[rule_sel];
+            size_t len = strlen(f->ans);
+            if (*cur > len) *cur = len;
+            if (k->code == K_LEFT) { *cur = prev_cp(f->ans, *cur); return; }
+            if (k->code == K_RIGHT) { *cur = next_cp(f->ans, len, *cur); return; }
+            if (k->code == K_HOME) { *cur = 0; return; }
+            if (k->code == K_END) { *cur = len; return; }
+            if (k->code == K_BS) {
+                if (*cur) {
+                    size_t p = prev_cp(f->ans, *cur);
+                    memmove(f->ans + p, f->ans + *cur, len - *cur + 1);
+                    *cur = p;
+                    rules_touched();
+                }
+                return;
+            }
+            if (k->code == K_DEL) {
+                if (*cur < len) {
+                    size_t nx = next_cp(f->ans, len, *cur);
+                    memmove(f->ans + *cur, f->ans + nx, len - nx + 1);
+                    rules_touched();
+                }
+                return;
+            }
+            if (k->code == K_ENTER) {
+                if (f->type == RF_PARA) {
+                    if (rule_ins(f, cur, '\n')) rules_touched();
+                } else if (rs->nf > 1) {
+                    rule_sel = (rule_sel + 1) % rs->nf;
+                    rule_focus_scroll = true;
+                    rules_touched();
+                }
+                return;
+            }
+            if (k->code == K_CHAR) {
+                if (k->ctrl) {
+                    if (k->ch == 'u') {
+                        if (f->ans[0]) { f->ans[0] = 0; *cur = 0; rules_touched(); }
+                    } else if (k->ch == 'w') {
+                        size_t e = *cur, s = e;
+                        while (s && f->ans[s - 1] == ' ') s--;
+                        while (s && f->ans[s - 1] != ' ' && f->ans[s - 1] != '\n') s--;
+                        if (s < e) { memmove(f->ans + s, f->ans + e, len - e + 1); *cur = s; rules_touched(); }
+                    }
+                    return;
+                }
+                if (k->alt) return;
+                if (k->ch == '\n' && f->type == RF_TEXT) return;
+                if (rule_ins(f, cur, k->ch)) rules_touched();
+                return;
+            }
+            return;
+        }
+        if (f && f->type == RF_CHOICE) {
+            if (f->nvals > 0) {
+                if (k->code == K_LEFT) { f->sel = f->sel < 0 ? f->nvals - 1 : (f->sel + f->nvals - 1) % f->nvals; rules_touched(); }
+                else if (k->code == K_RIGHT) { f->sel = f->sel < 0 ? 0 : (f->sel + 1) % f->nvals; rules_touched(); }
+                else if (k->code == K_ENTER || (k->code == K_CHAR && k->ch == ' ')) { if (f->sel < 0) f->sel = 0; rules_touched(); }
+                else if (k->code == K_CHAR && k->ch >= '1' && k->ch <= '9' && (int)(k->ch - '1') < f->nvals) { f->sel = (int)(k->ch - '1'); rules_touched(); }
+            }
+            return;
+        }
+    }
+}
+enum { RL_TEXT, RL_LABEL, RL_OPT, RL_INPUT };
+typedef struct { char *t; int field, sub, len; u8 kind; u32 fg; int attr; } RLine;
+typedef struct { int off, len; } RRange;
+static void rl_push(RLine **ls, int *n, int *cap, char *t, int field, int sub, int len, int kind, u32 fg, int attr) {
+    if (*n == *cap) { *cap = *cap ? *cap * 2 : 64; *ls = xrealloc(*ls, (size_t)*cap * sizeof **ls); }
+    (*ls)[*n] = (RLine){ t, field, sub, len, (u8)kind, fg, attr };
+    (*n)++;
+}
+static void rl_text(RLine **ls, int *n, int *cap, const char *s, int w, int field, u32 fg, int attr) {
+    if (!s || !*s) return;
+    char **xs;
+    int m = help_wrap(s, w, &xs);
+    for (int i = 0; i < m; i++) rl_push(ls, n, cap, xs[i], field, 0, 0, RL_TEXT, fg, attr);
+    free(xs);
+}
+static void rl_blank(RLine **ls, int *n, int *cap) { rl_push(ls, n, cap, xstrdup(""), -1, 0, 0, RL_TEXT, C_TEXT, 0); }
+static int rule_wrap_ranges(const char *s, int w, RRange **out) {
+    int cap = 8, n = 0;
+    RRange *r = xmalloc((size_t)cap * sizeof *r);
+    size_t total = strlen(s);
+    if (!total) { r[n++] = (RRange){ 0, 0 }; *out = r; return n; }
+    size_t p = 0;
+    for (;;) {
+        size_t start = p;
+        int used = 0;
+        while (p < total && s[p] != '\n') {
+            u32 c;
+            int k = utf8_dec(s + p, &c);
+            if (k < 1) k = 1;
+            int cw = shown_w(c);
+            if (cw && used + cw > w) break;
+            used += cw;
+            p += (size_t)k;
+        }
+        if (n == cap) { cap *= 2; r = xrealloc(r, (size_t)cap * sizeof *r); }
+        r[n++] = (RRange){ (int)start, (int)(p - start) };
+        if (p >= total) break;
+        if (s[p] == '\n') {
+            p++;
+            if (p == total) {
+                if (n == cap) { cap *= 2; r = xrealloc(r, (size_t)cap * sizeof *r); }
+                r[n++] = (RRange){ (int)p, 0 };
+                break;
+            }
+        }
+        if (p == start) p++;                     /* страховка от зацикливания */
+    }
+    *out = r;
+    return n;
+}
 static void draw_rules(int W, int H) {
     const RulesState *rs = guild_rules_state();
     if (!rs) { rules_on = false; return; }
-    int bw = W - 4 < 70 ? W - 4 : 70, bh = H - 4 < 26 ? H - 4 : 26;
+    if (rule_sent && !rs->busy) {
+        if (rs->accepted) { rules_on = false; guild_rules_close(); U.dirty = true; return; }
+        if (rs->acc_err[0]) { snprintf(rule_msg, sizeof rule_msg, "%s", rs->acc_err); rule_msg_err = true; rule_sent = false; }
+    }
+    int bw = W - 4 < 92 ? W - 4 : 92, bh = H - 4 < 36 ? H - 4 : 36;
     int px = (W - bw) / 2, py = (H - bh) / 2;
     g_dim(0, 0, W, H);
     ovl_cut(0, 0, W, H);
@@ -4245,30 +4570,171 @@ static void draw_rules(int W, int H) {
     g_texte(px + 3, py + 1, t, bw - 8, C_WHITE, AT_B);
     g_text(px + bw - 3, py + 1, "x", 1, C_TEXT, AT_B);
     hit_add(px + bw - 4, py + 1, 3, 1, A_BTN, B_RULES_X, 0, HV_RED);
-    int y = py + 3, yb = py + bh - 3;
-    if (rs->busy) g_text(px + 3, y, TR("загрузка..."), bw - 6, C_MUTED, 0);
-    else if (rs->err[0]) { char *e = san(rs->err, false); g_texte(px + 3, y, e, bw - 6, C_RED, 0); free(e); }
-    else {
+    int y0 = py + 3, body_h = bh - 6;
+    rule_body_h = body_h;
+    int x = px + 3, w = bw - 6;
+    RLine *ls = NULL;
+    int nl = 0, cl = 0;
+    int cur_line[32];
+    for (int i = 0; i < 32; i++) cur_line[i] = -1;
+    bool empty_state = rs->busy || rs->err[0];
+    if (!empty_state) {
         if (rs->desc && *rs->desc) {
-            char *d = san(rs->desc, false), **ls;
-            int n = help_wrap(d, bw - 6, &ls);
-            for (int i = 0; i < n; i++) { if (y < yb) g_text(px + 3, y++, ls[i], bw - 6, C_MUTED, 0); free(ls[i]); }
-            free(ls); free(d);
-            y++;
+            char *d = san(rs->desc, true);
+            rl_text(&ls, &nl, &cl, d, w, -1, C_MUTED, 0);
+            free(d);
+            if (rs->nf > 0 || rs->n > 0) rl_blank(&ls, &nl, &cl);
         }
-        for (int r = 0; r < rs->n && y < yb; r++) {
-            char *rt = san(rs->rules[r] ? rs->rules[r] : "", false), **ls;
-            snprintf(t, sizeof t, "%d. ", r + 1);
-            int n = help_wrap(rt, bw - 10, &ls);
-            for (int i = 0; i < n; i++) {
-                if (y < yb) { if (!i) g_text(px + 3, y, t, 4, C_WHITE, AT_B); g_text(px + 7, y++, ls[i], bw - 10, C_TEXT, 0); }
-                free(ls[i]);
+        if (rs->nf > 0) {
+            for (int i = 0; i < rs->nf; i++) {
+                const RuleField *f = guild_rules_field(i);
+                if (!f) continue;
+                bool bad = rule_bad == i;
+                u32 lfg = bad ? C_RED : C_WHITE;
+                bool star = f->required && f->type != RF_TERMS;
+                size_t ll = f->label ? strlen(f->label) : 0;
+                char *lab = xmalloc(ll + 4);
+                snprintf(lab, ll + 4, "%s%s", star ? "* " : "", f->label ? f->label : "");
+                int l0 = nl;
+                if (ll) { rl_text(&ls, &nl, &cl, lab, w, i, lfg, AT_B); for (int q = l0; q < nl; q++) ls[q].kind = RL_LABEL; }
+                else if (star) { rl_text(&ls, &nl, &cl, "*", w, i, lfg, AT_B); for (int q = l0; q < nl; q++) ls[q].kind = RL_LABEL; }
+                free(lab);
+                if (f->descr && *f->descr) rl_text(&ls, &nl, &cl, f->descr, w - 2, i, C_MUTED, 0);
+                switch (f->type) {
+                case RF_TERMS:
+                    for (int k = 0; k < f->nvals; k++) {
+                        size_t vl = strlen(f->vals[k]);
+                        char *v = xmalloc(vl + 3);
+                        memcpy(v, "- ", 2);
+                        memcpy(v + 2, f->vals[k], vl + 1);
+                        rl_text(&ls, &nl, &cl, v, w, i, bad ? C_RED : C_TEXT, 0);
+                        free(v);
+                    }
+                    break;
+                case RF_TEXT:
+                case RF_PARA: {
+                    int iw = w - 2;
+                    if (iw < 8) iw = 8;
+                    char hint[128] = "";
+                    if (f->minlen > 0 && f->maxlen > 0) snprintf(hint, sizeof hint, TR("от %d до %d символов"), f->minlen, f->maxlen);
+                    else if (f->maxlen > 0) snprintf(hint, sizeof hint, TR("не больше %d символов"), f->maxlen);
+                    else if (f->minlen > 0) snprintf(hint, sizeof hint, TR("не меньше %d символов"), f->minlen);
+                    if (hint[0]) rl_text(&ls, &nl, &cl, hint, w - 2, i, C_MUTED, 0);
+                    RRange *rg = NULL;
+                    int nr = rule_wrap_ranges(f->ans, iw - 2, &rg);
+                    int first = nl;
+                    for (int k = 0; k < nr; k++) rl_push(&ls, &nl, &cl, NULL, i, rg[k].off, rg[k].len, RL_INPUT, C_TEXT, 0);
+                    size_t cur = rule_cur[i];
+                    for (int k = first; k < nl; k++)
+                        if ((size_t)ls[k].sub <= cur && cur <= (size_t)(ls[k].sub + ls[k].len)) cur_line[i] = k;
+                    free(rg);
+                    break;
+                }
+                case RF_CHOICE:
+                    for (int k = 0; k < f->nvals; k++) {
+                        bool on = f->sel == k;
+                        Buf b = {0};
+                        buf_printf(&b, "%s %s", on ? "(*)" : "( )", f->vals[k]);
+                        char *row = xstrdup(b.p ? b.p : "");
+                        buf_free(&b);
+                        rl_push(&ls, &nl, &cl, row, i, k, 0, RL_OPT, on ? C_ACC : (bad ? C_RED : C_TEXT), on ? AT_B : 0);
+                    }
+                    break;
+                default:
+                    rl_text(&ls, &nl, &cl, TR("не поддерживается"), w - 2, i, C_MUTED, 0);
+                    break;
+                }
+                if (i + 1 < rs->nf) rl_blank(&ls, &nl, &cl);
             }
-            free(ls); free(rt);
+        } else {
+            for (int r = 0; r < rs->n; r++) {
+                char *rt = san(rs->rules[r] ? rs->rules[r] : "", false);
+                char **xs;
+                int m = help_wrap(rt, w - 4, &xs);
+                for (int q = 0; q < m; q++) {
+                    Buf b = {0};
+                    if (!q) buf_printf(&b, "%d. ", r + 1);
+                    else buf_puts(&b, "    ");
+                    buf_puts(&b, xs[q]);
+                    rl_push(&ls, &nl, &cl, xstrdup(b.p ? b.p : ""), -1, 0, 0, RL_TEXT, C_TEXT, 0);
+                    buf_free(&b);
+                    free(xs[q]);
+                }
+                free(xs);
+                free(rt);
+            }
         }
+    }
+    rule_max_scroll = nl > body_h ? nl - body_h : 0;
+    if (rule_focus_scroll && rule_sel >= 0) {
+        rule_focus_scroll = false;
+        for (int k = 0; k < nl; k++) if (ls[k].field == rule_sel) {
+            if (k < rule_scroll) rule_scroll = k;
+            else if (k >= rule_scroll + body_h) rule_scroll = k - body_h + 1;
+            break;
+        }
+    }
+    rules_scroll_clamp();
+    if (!empty_state) hit_add(x, y0, w, body_h, A_AR_RULES, 0, 0, 0);
+    for (int ry = 0; ry < body_h && !empty_state; ry++) {
+        int y = y0 + ry, li = rule_scroll + ry;
+        if (li >= nl) break;
+        const RLine *row = &ls[li];
+        int rf = row->field;
+        if (row->kind == RL_INPUT) {
+            const RuleField *f = guild_rules_field(rf);
+            if (!f) continue;
+            g_bg(x, y, w, C_INPUT);
+            g_ch(x, y, '|', rule_bad == rf ? C_RED : C_LINE, 0);
+            g_ch(x + w - 1, y, '|', rule_bad == rf ? C_RED : C_LINE, 0);
+            int tx = x + 1, used = 0, inner = w - 2;
+            bool here = rule_sel == rf && cur_line[rf] == li;
+            size_t cur = rule_cur[rf];
+            if (!f->ans[0]) {
+                if (here) { g_put(tx, y, ' ', 1, C_WHITE, AT_I); used = 1; }
+                if (f->placeholder && *f->placeholder) g_text(tx + used, y, f->placeholder, inner - used, C_MUTED, 0);
+            } else {
+                for (int p = row->sub, pe = row->sub + row->len; p < pe; ) {
+                    u32 c;
+                    int k = utf8_dec(f->ans + p, &c);
+                    if (k < 1) k = 1;
+                    int cw = shown_w(c);
+                    if (!cw) { p += k; continue; }
+                    if (used + cw > inner) break;
+                    if (here && (size_t)p == cur) g_put(tx + used, y, c, cw, C_WHITE, AT_I | AT_B);
+                    else g_put(tx + used, y, c, cw, C_TEXT, 0);
+                    used += cw;
+                    p += k;
+                }
+                if (here && used < inner && cur >= (size_t)(row->sub + row->len)) g_put(tx + used, y, ' ', 1, C_WHITE, AT_I);
+            }
+            hit_add(x, y, w, 1, A_RULESF, 0, rf, HV_PILL);
+        } else if (row->kind == RL_OPT) {
+            g_text(x, y, row->t, w, row->fg, row->attr);
+            if (rf >= 0) hit_add(x, y, w, 1, A_RULESF, (u8)row->sub, rf, HV_PILL);
+        } else {
+            g_text(x, y, row->t, w, row->fg, row->attr);
+            if (row->kind == RL_LABEL && rf >= 0) {
+                const RuleField *f = guild_rules_field(rf);
+                if (f && (f->type == RF_TEXT || f->type == RF_PARA || f->type == RF_CHOICE)) hit_add(x, y, w, 1, A_RULESF, 255, rf, HV_PILL);
+            }
+        }
+    }
+    int sy = py + bh - 3;
+    char stat[220] = "";
+    u32 sfg = C_MUTED;
+    if (rs->busy) snprintf(stat, sizeof stat, "%s", TR("загрузка..."));
+    else if (rs->err[0]) { char *e = san(rs->err, false); snprintf(stat, sizeof stat, "%s", e); free(e); sfg = C_RED; }
+    else if (rule_msg[0]) { snprintf(stat, sizeof stat, "%s", rule_msg); sfg = rule_msg_err ? C_RED : C_MUTED; }
+    if (stat[0]) g_texte(x, sy, stat, w, sfg, 0);
+    if (!empty_state && nl > body_h) {
+        if (nl - rule_scroll > body_h) g_rtext(x + w, sy, TR("ниже ещё: Down / PgDn"), w, C_MUTED, 0);
+        else { char sc[48]; snprintf(sc, sizeof sc, "%d/%d", rule_scroll + 1, nl); g_rtext(x + w, sy, sc, w, C_MUTED, 0); }
     }
     int u = g_button(px + bw - 3 - 24, py + bh - 2, TR("Позже"), 10, 0, B_RULES_X);
     g_button(px + bw - 3 - 24 + u + 1, py + bh - 2, TR("Принимаю"), 14, 1, B_RULES_OK);
+    for (int i = 0; i < nl; i++) free(ls[i].t);
+    free(ls);
 }
 static bool tm_on;                               /* №97: открыто окно участников ветки */
 static void draw_tmembers(int W, int H) {
@@ -6201,42 +6667,118 @@ static void tab_close(int i) {
     u64 was = TB.id[i];
     memmove(TB.id + i, TB.id + i + 1, (size_t)(TB.n - i - 1) * sizeof(u64));
     TB.n--;
+    TB.drag = TB.to = -1; TB.moved = false;
+    if (TB.n < 2) tab_rect_n = 0;
     if (was == S.open_ch && TB.n) tab_go(i < TB.n ? i : TB.n - 1);
     U.dirty = true;
+    ui_tabs_save();
 }
-/* Полоса вкладок в шапке (когда их две и больше): «#имя x»; выбранная — подсвечена. */
+static void tab_reorder(int from, int to) {
+    if (from < 0 || from >= TB.n || to < 0 || to >= TB.n || from == to) return;
+    u64 v = TB.id[from];
+    if (from < to) memmove(TB.id + from, TB.id + from + 1, (size_t)(to - from) * sizeof(u64));
+    else memmove(TB.id + to + 1, TB.id + to, (size_t)(from - to) * sizeof(u64));
+    TB.id[to] = v;
+    U.dirty = true;
+}
+static int tab_ov_build(u64 *out, int max) {
+    int n = 0;
+    for (int i = 0; i < TB.n && n < max; i++) if (chan_find(TB.id[i])) out[n++] = TB.id[i];
+    for (int i = 0; i < TB.nrec && n < max; i++) {
+        if (!chan_find(TB.recent[i])) continue;
+        bool dup = false;
+        for (int j = 0; j < n; j++) if (out[j] == TB.recent[i]) dup = true;
+        if (!dup) out[n++] = TB.recent[i];
+    }
+    return n;
+}
+static void tab_ov_close(void) { if (tab_ov) { tab_ov = false; U.dirty = true; } }
+static void tab_ov_step(int d) {
+    i64 now = now_ms();
+    if (!tab_ov) {
+        tab_ov_n = tab_ov_build(tab_ov_id, (int)(sizeof tab_ov_id / sizeof *tab_ov_id));
+        if (tab_ov_n < 2) { tab_ov_n = 0; return; }
+        tab_ov = true;
+        tab_ov_sel = 0;
+        for (int i = 0; i < tab_ov_n; i++) if (tab_ov_id[i] == S.open_ch) { tab_ov_sel = i; break; }
+    }
+    if (tab_ov_n < 2) return;
+    tab_ov_sel = (tab_ov_sel + d + tab_ov_n) % tab_ov_n;
+    u64 id = tab_ov_id[tab_ov_sel];
+    if (id && id != S.open_ch && chan_find(id)) open_channel(id);
+    tab_ov_until = now + 1600;
+    U.dirty = true;
+}
+static void draw_tab_ov(int W, int H) {
+    if (!tab_ov || tab_ov_n < 2) return;
+    int rows = tab_ov_n > 12 ? 12 : tab_ov_n;
+    int bw = 48;
+    if (bw > W - 4) bw = W - 4;
+    int first = tab_ov_sel >= rows ? tab_ov_sel - rows + 1 : 0;
+    int bh = rows + 2;
+    int px = (W - bw) / 2, py = (H - bh) / 2;
+    if (py < 0) py = 0;
+    g_rect(px, py, bw, bh, C_MENU);
+    hit_add(px, py, bw, bh, A_BLOCK, 0, 0, 0);
+    for (int i = 0; i < rows; i++) {
+        int k = first + i;
+        if (k >= tab_ov_n) break;
+        Channel *c = chan_find(tab_ov_id[k]);
+        if (!c) continue;
+        char lab[96], t[128];
+        chan_label(c, lab, sizeof lab);
+        snprintf(t, sizeof t, "%s%s", chan_mark(c)[0] == '#' ? "#" : "", lab);
+        bool on = k == tab_ov_sel;
+        if (on) {
+            g_rect(px + 1, py + 1 + i, bw - 2, 1, C_SEL);
+            g_texte(px + 2, py + 1 + i, t, bw - 4, C_WHITE, AT_B);
+        } else g_texte(px + 2, py + 1 + i, t, bw - 4, C_TEXT, 0);
+    }
+}
+/* Полоса вкладок в шапке (когда их две и больше): «#имя x»; выбранная — подсвечена; бейджи непрочитанного и упоминаний. */
 static void draw_tabs(int x0, int x1) {
     int x = x0;
+    tab_rect_n = 0;
     for (int i = 0; i < TB.n; i++) {
         Channel *c = chan_find(TB.id[i]);
         if (!c) { tab_close(i); i--; continue; }
-        char lab[96], t[64];
+        char lab[96], t[64], bd[16] = "";
         chan_label(c, lab, sizeof lab);
         snprintf(t, sizeof t, "%s%.14s", chan_mark(c)[0] == '#' ? "#" : "", lab);
-        int w = vw(t) + 5;
+        if (c->mentions > 0) snprintf(bd, sizeof bd, "%d", c->mentions > 99 ? 99 : c->mentions);
+        else if (chan_unread(c)) snprintf(bd, sizeof bd, "*");
+        int bdv = bd[0] ? vw(bd) : 0;
+        int bdw = bd[0] ? bdv + 1 : 0;
+        int w = vw(t) + 5 + bdw;
         if (x + w > x1) { g_text(x, 0, "...", x1 - x, C_MUTED, 0); break; }
         bool on = c->id == S.open_ch;
+        int tw = w - 4 - bdw;
+        if (tw < 1) tw = 1;
         if (prefs()->opencode) {                 /* terminal opencode: активная вкладка — акцентная плашка с '>' */
             if (on) {
                 g_rect(x, 0, w, 1, C_ACC);
                 g_ch(x, 0, '>', 0x0b0b0du, AT_B);
-                g_texte(x + 1, 0, t, w - 4, 0x0b0b0du, AT_B);
+                g_texte(x + 1, 0, t, tw, 0x0b0b0du, AT_B);
             } else {
                 g_rect(x, 0, w, 1, C_SIDE);
                 g_ch(x, 0, '[', C_MUTED, AT_B);
                 g_ch(x + w - 1, 0, ']', C_MUTED, AT_B);
-                g_texte(x + 1, 0, t, w - 4, C_MUTED, 0);
+                g_texte(x + 1, 0, t, tw, C_MUTED, 0);
             }
             hit_add(x, 0, w - 3, 1, A_TAB, 0, i, HV_PILL);
+            if (bd[0]) g_text(x + w - 3 - bdv, 0, bd, bdv, c->mentions > 0 ? (on ? 0x0b0b0du : C_RED) : (on ? 0x0b0b0du : C_WHITE), AT_B);
             g_text(x + w - 2, 0, "x", 1, on ? 0x0b0b0du : C_MUTED, on ? AT_B : 0);
             hit_add(x + w - 3, 0, 3, 1, A_TAB, 1, i, HV_RED);
         } else {
             g_pill(x, 0, w, on ? C_SEL : C_RAIL);
-            g_texte(x + 1, 0, t, w - 4, on ? C_WHITE : C_MUTED, on ? AT_B : 0);
+            g_texte(x + 1, 0, t, tw, on ? C_WHITE : C_MUTED, on ? AT_B : 0);
+            if (bd[0]) g_text(x + w - 3 - bdv, 0, bd, bdv, c->mentions > 0 ? C_RED : C_WHITE, AT_B);
             hit_add(x, 0, w - 3, 1, A_TAB, 0, i, HV_PILL);
             g_text(x + w - 2, 0, "x", 1, C_MUTED, 0);
             hit_add(x + w - 3, 0, 3, 1, A_TAB, 1, i, HV_RED);
         }
+        if (i < TABS_MAX) tab_rect[i] = (struct TabRect){ x, w };
+        tab_rect_n = i + 1;
         x += w + 1;
     }
 }
@@ -9770,7 +10312,7 @@ static int draw_sidebar(int sx, int sw0, int H, const VoiceStatus *vs) {
 #ifdef ASTRA_VIDEO
 /* камера: включение/выключение (cam.h), окно поверх — растр плиток прячется */
 static bool cu_covered(void) {
-    return U.menu || U.pick || U.card_uid || U.ep || U.qs || FM.id || IV.on || AVB.uid || tm_on || rules_on || upd_on || CSEL.on;
+    return U.menu || U.pick || U.card_uid || U.ep || U.qs || FM.id || IV.on || AVB.uid || tm_on || rules_on || upd_on || CSEL.on || tab_ov;
 }
 static void cu_devices(void) {
     if (O.demo) {                                /* демо: настоящие камеры не трогаем */
@@ -9966,7 +10508,7 @@ static void draw_watch(int x, int w, int H) {
         if (!WS.vpkts) g_ctext(vx, cy, vwd, TR("Ждём первый кадр..."), C_MUTED, 0);
         else if (O.demo) g_ctext(vx, cy, vwd, TR("демо: здесь будет видео трансляции"), C_MUTED, 0);
         /* растр поверх клеток закрыл бы меню, карточки, окна и окно входящего звонка — пока они открыты, видео прячется */
-        bool cover = U.menu || U.pick || U.card_uid || U.ep || U.qs || FM.id || IV.on || AVB.uid || tm_on || rules_on || upd_on || CSEL.on || S.call.ringing;
+        bool cover = U.menu || U.pick || U.card_uid || U.ep || U.qs || FM.id || IV.on || AVB.uid || tm_on || rules_on || upd_on || CSEL.on || tab_ov || S.call.ringing;
         if (!cover) g_video_area(vx, vy, vwd, vh);
     }
     draw_status(x, x + w, H - 1);
@@ -11846,6 +12388,7 @@ static void render(void) {
         else if (U.help) { draw_help(W, H); draw_status(0, W, H - 1); }
         else if (U.settings) draw_settings(W, H);
         else draw_main(W, H);
+        if (tab_ov && !LG.on && !U.help && !U.settings) draw_tab_ov(W, H);
         if (!LG.on) { if (tm_on) draw_tmembers(W, H); if (rules_on) draw_rules(W, H); if (upd_on) draw_update(W, H); if (AVB.uid) draw_avbig(W, H); else if (vplay_state()->on && !U.help && !U.settings) draw_vp(W, H); else if (IV.on && !U.help && !U.settings) draw_iv(W, H); if (CSEL.on && !U.help && !U.settings) draw_comp_sel(W, H); if (reactors_state() && reactors_state()->on) draw_rv(W, H); draw_form(W, H); draw_captcha(W, H); }
         hover_paint();
         s_scr.hov0 = s_scr.hov1 = -1;             /* строки под мышью (подсветка/подсказка): их пиксели не сдвигаем */
@@ -13208,6 +13751,7 @@ static void wheel(int x, int y, bool up) {
     img_scroll_hold(160);                        /* листаем: новые картинки — после остановки */
     switch (hit_area(x, y)) {
     case A_AR_HELP: U.help_scroll += up ? -3 : 3; if (U.help_scroll < 0) U.help_scroll = 0; break;
+    case A_AR_RULES: rule_scroll += up ? -3 : 3; rules_scroll_clamp(); break;
     case A_AR_RAIL: U.guild_free = true; U.guild_scroll += up ? -1 : 1; break;
     case A_AR_CHANS: U.row_free = true; U.row_scroll += up ? -3 : 3; break;
     case A_AR_MEMB: MB.top += up ? -3 : 3; if (MB.top < 0) MB.top = 0; break;   /* верх — draw_members */
@@ -13318,8 +13862,11 @@ static void button(int id, int x, int y) {
     case B_TABS:                                     /* вкладки чатов и каналов сверху: вкл/выкл */
         prefs()->tabs = !prefs()->tabs;
         prefs_save();
-        TB.n = 0;
+        TB.n = 0; TB.nrec = 0; TB.drag = TB.to = -1; TB.moved = false;
+        tab_ov = false; tab_ov_n = 0;
         if (prefs()->tabs && S.open_ch) tab_add(S.open_ch);
+        else if (!prefs()->tabs && !O.demo && !O.no_save) keyring_delete("tabs");
+        tab_save_last[0] = 0; tab_save_uid = 0;
         U.dirty = true;
         ui_notice("%s", TR(prefs()->tabs ? "вкладки каналов включены" : "вкладки каналов выключены"));
         break;
@@ -13330,15 +13877,35 @@ static void button(int id, int x, int y) {
     case B_CARD_IGN: if (U.card_uid) { bool on = !ignored(U.card_uid); ignore_set(U.card_uid, on); ui_notice(on ? TR("сообщения скрыты (только у вас)") : TR("больше не игнорируется")); } break;
     case B_CARD_NOTE: if (U.card_uid) note_open(U.card_uid); break;
     case B_NOTE_EDIT: if (U.card_uid) { fm_note_uid = U.card_uid; fm_open(FM_NOTE, 0, 0); } break;
-    case B_RULES: { const Channel *oc = chan_find(S.open_ch); if (oc && oc->guild_id) { guild_rules_open(oc->guild_id); rules_on = true; } break; }
+    case B_RULES: { const Channel *oc = chan_find(S.open_ch); if (oc && oc->guild_id) { rules_ui_reset(); guild_rules_open(oc->guild_id); rules_on = true; } break; }
     case B_RULES_OK: {
         const RulesState *rs = guild_rules_state();
         char err[160] = "";
-        if (rs && guild_rules_accept(rs->gid, err, sizeof err)) { ui_notice(TR("правила приняты - можно писать")); rules_on = false; guild_rules_close(); }
-        else if (err[0]) { char *e = san(err, false); ui_notice("%s", e); free(e); }
+        if (!rs) break;
+        if (rs->busy) { snprintf(rule_msg, sizeof rule_msg, "%s", TR("загрузка...")); rule_msg_err = true; U.dirty = true; break; }
+        int bad = -1;
+        if (!guild_rules_valid(&bad, err, sizeof err)) {
+            rule_bad = bad;
+            snprintf(rule_msg, sizeof rule_msg, "%s", err[0] ? err : TR("заполните обязательные поля"));
+            rule_msg_err = true;
+            if (bad >= 0 && bad < rs->nf) { rule_sel = bad; rule_focus_scroll = true; }
+            U.dirty = true;
+            break;
+        }
+        rule_bad = -1; rule_msg[0] = 0; rule_msg_err = false;
+        if (guild_rules_accept(rs->gid, err, sizeof err)) {
+            if (O.demo) { ui_notice(TR("правила приняты - можно писать")); rules_on = false; guild_rules_close(); }
+            else { rule_sent = true; snprintf(rule_msg, sizeof rule_msg, "%s", TR("загрузка...")); rule_msg_err = false; }
+        } else if (err[0]) {
+            char *e = san(err, false);
+            snprintf(rule_msg, sizeof rule_msg, "%s", e);
+            free(e);
+            rule_msg_err = true;
+        }
+        U.dirty = true;
         break;
     }
-    case B_RULES_X: rules_on = false; guild_rules_close(); break;
+    case B_RULES_X: rules_on = false; rule_sent = false; rule_msg[0] = 0; rule_msg_err = false; guild_rules_close(); break;
     case B_SOUNDS: sounds_enable(!sounds_enabled()); break;
     case B_NSOUND: {                                 /* звук уведомлений (prefs, pref.c) */
         prefs()->sound = !prefs()->sound;
@@ -13632,10 +14199,31 @@ static void mouse(const Key *k) {
         return;
     }
     U.dirty = true;
+    if (k->button == 1 || k->button == 2 || k->button == 3 || k->button == 4 || k->button == 5) { TB.drag = -1; TB.to = -1; TB.moved = false; }
     if (U.busy[0]) return;
     if (AVB.uid) { if (k->button == 1 || k->button == 3) avb_close(); return; }   /* №101: щелчок — закрыть */
     if (upd_on) { const Hit *uh = hit_item(k->x, k->y); if (k->button == 1 && uh && uh->act == A_BTN && (uh->sub == B_UP_APPLY || uh->sub == B_UP_LATER || uh->sub == B_UP_RESTART || uh->sub == B_UP_ANYWAY || uh->sub == B_UP_CANCEL)) button(uh->sub, 0, 0); return; }
-    if (rules_on) { const Hit *rh = hit_item(k->x, k->y); if (k->button == 1 && rh && rh->act == A_BTN && (rh->sub == B_RULES_OK || rh->sub == B_RULES_X)) button(rh->sub, 0, 0); return; }
+    if (rules_on) {
+        if (k->button == 4 || k->button == 5) { rule_scroll += k->button == 4 ? -2 : 2; rules_scroll_clamp(); return; }
+        if (k->button != 1) return;
+        const Hit *rh = hit_item(k->x, k->y);
+        if (!rh) return;
+        if (rh->act == A_BTN && (rh->sub == B_RULES_OK || rh->sub == B_RULES_X)) { button(rh->sub, 0, 0); return; }
+        if (rh->act == A_RULESF) {
+            RuleField *f = guild_rules_field(rh->arg);
+            if (!f) return;
+            rule_sel = rh->arg;
+            rule_bad = -1;
+            if (rule_msg_err) { rule_msg[0] = 0; rule_msg_err = false; }
+            if (f->type == RF_CHOICE && rh->sub < f->nvals) f->sel = rh->sub;
+            if (f->type == RF_TEXT || f->type == RF_PARA) {
+                size_t len = strlen(f->ans);
+                if (rule_cur[rule_sel] > len) rule_cur[rule_sel] = len;
+            }
+            U.dirty = true;
+        }
+        return;
+    }
     if (tm_on) { const Hit *th = hit_item(k->x, k->y); if (k->button == 1 && th && th->act == A_BTN && th->sub == B_TM_X) { tm_on = false; thread_members_close(); } return; }
     if (CSEL.on && !U.help && !U.settings) {     /* окно списка бота модально */
         const Hit *ch = hit_item(k->x, k->y);
@@ -13788,7 +14376,13 @@ static void mouse(const Key *k) {
         else if (SL.cmd >= 0) { const char *nm, *val; SL.sel = h->arg; if (cmd_choice(cmds_state()->c[SL.cmd].opt0 + SL.opt, h->arg, &nm, &val)) sl_next(val); }
         U.focus = F_INPUT;
         break;
-    case A_TAB: if (h->sub) tab_close(h->arg); else tab_go(h->arg); break;
+    case A_TAB:
+        if (h->sub) tab_close(h->arg);
+        else {
+            if (k->button == 1 && prefs()->tabs) { TB.drag = h->arg; TB.to = h->arg; TB.moved = false; }
+            tab_go(h->arg);
+        }
+        break;
     case A_SPLIT: {
         i64 t0 = now_ms();
         if (t0 - PW.last < 450 && PW.last_arg == h->arg) {   /* двойной щелчок — ширина по умолчанию */
@@ -13855,6 +14449,7 @@ static void editor_key(const Key *k);
 
 static void handle_key(const Key *k) {
     if (k->code == K_RESIZE) { U.full = true; U.dirty = true; return; }
+    if (tab_ov && !((k->code == K_TAB || k->code == K_BTAB) && k->ctrl) && !(k->code == K_MOUSE && k->button == 0)) tab_ov_close();
     if (k->code == K_MOUSE) {
         if (ptt_capture && (k->button == 8 || k->button == 9)) {   /* №141: боковая кнопка мыши — рация */
             ptt_capture = false;
@@ -13878,7 +14473,30 @@ static void handle_key(const Key *k) {
             U.dirty = true;
             return;
         }
-        if (k->button == 7) { PW.drag = 0; return; }   /* отпускание левой: конец протяжки границы панели */
+        if (k->button == 7) {                    /* отпускание левой: конец переноса вкладки / протяжки границы панели */
+            if (TB.drag >= 0) {
+                if (TB.moved) ui_tabs_save();
+                TB.drag = TB.to = -1;
+                TB.moved = false;
+                U.dirty = true;
+                return;
+            }
+            PW.drag = 0;
+            return;
+        }
+        if (k->button == 6 && TB.drag >= 0) {    /* №9: перенос вкладки мышью */
+            int target = tab_rect_n ? tab_rect_n - 1 : TB.drag;
+            for (int i = 0; i < tab_rect_n; i++) {
+                if (k->x < tab_rect[i].x + (tab_rect[i].w + 1) / 2) { target = i; break; }
+            }
+            if (target >= TB.n) target = TB.n - 1;
+            if (target >= 0 && target != TB.drag) {
+                tab_reorder(TB.drag, target);
+                TB.drag = target; TB.to = target; TB.moved = true;
+            }
+            U.full = U.dirty = true;
+            return;
+        }
         if (k->button == 6 && PW.drag) {         /* №11: протяжка границы панели */
             int W2 = U.gw;
             if (PW.drag == 1) { int v = k->x - 10 + 1; PW.side = v < 20 ? 20 : v > W2 / 2 ? W2 / 2 : v; }
@@ -13918,6 +14536,7 @@ static void handle_key(const Key *k) {
         return;
     }
     if (hk_match(HK_FULL, k) && full_toggle()) return;
+    if (rules_on) { rules_key(k); return; }      /* №128: окно правил модально (до общих сочетаний) */
     if (!LG.on && k->code == K_CHAR && k->alt && !k->ctrl && prefs()->tabs && k->ch >= '1' && k->ch <= '9' && (int)(k->ch - '1') < TB.n) { tab_go((int)(k->ch - '1')); return; }
 #ifdef ASTRA_VIDEO
     if (!LG.on && !U.help && !U.settings && wv_on() && wv_key(k)) return;   /* просмотр трансляции: Alt+W, Alt+F, Alt+стрелки, Esc */
@@ -13958,7 +14577,6 @@ static void handle_key(const Key *k) {
         return;
     }
     if (tm_on) { if (k->code == K_ESC) { tm_on = false; thread_members_close(); } U.dirty = true; return; }   /* №97 */
-    if (rules_on) { if (k->code == K_ESC) { rules_on = false; guild_rules_close(); } U.dirty = true; return; }   /* №128 */
     if (upd_on) {                                /* обновление: Enter — главная кнопка, Esc — «Позже» */
         const UpdateState *us = update_state();
         U.dirty = true;
@@ -14188,9 +14806,9 @@ static void handle_key(const Key *k) {
     }
     if (sl_key(k)) { U.dirty = true; return; }   /* №57 */
     if (k->code == K_TAB && U.focus == F_INPUT) { AcState a; if (ac_token(&a)) { ac_accept(U.ac_sel); return; } }
-    if ((k->code == K_TAB || k->code == K_BTAB) && k->ctrl && prefs()->tabs && TB.n >= 2) {   /* №9: Ctrl+Tab / Ctrl+Shift+Tab */
-        int p0 = tab_pos(S.open_ch), d = k->code == K_BTAB || k->shift ? -1 : 1;
-        tab_go(((p0 < 0 ? 0 : p0) + d + TB.n) % TB.n);
+    if ((k->code == K_TAB || k->code == K_BTAB) && k->ctrl && prefs()->tabs) {   /* №9: Ctrl+Tab / Ctrl+Shift+Tab — оверлей недавних */
+        int d = k->code == K_BTAB || k->shift ? -1 : 1;
+        tab_ov_step(d);
         return;
     }
     if (k->code == K_TAB || k->code == K_BTAB) {
@@ -14389,6 +15007,7 @@ static void ui_mem_shrink(bool all) {
 }
 void ui_tick(void) {
     i64 now = now_ms();
+    if (tab_ov && now >= tab_ov_until) { tab_ov = false; U.dirty = true; }
 #ifdef ASTRA_DIAG
     {   /* диагностика: перебрать каналы и найти сообщение со стикерами (проверка CPU на живых Lottie) */
         static bool sk_done; static u64 sk_cand[400]; static int sk_n, sk_i; static i64 sk_t; static u64 sk_cur;
@@ -14744,6 +15363,7 @@ i64 ui_next_wake(void) {
             if (d < t) t = d;
         }
     if (U.notice_until > now && U.notice_until < t) t = U.notice_until;
+    if (tab_ov && tab_ov_until < t) t = tab_ov_until;
     if (U.npk && U.pk_until < t) t = U.pk_until;
     { i64 vt = vplay_next_wake(); if (vt < t) t = vt; }   /* удаление просмотренного видео по сроку */
     { i64 it = img_expire_deadline(); if (it < t) t = it; }   /* выгрузка растров по сроку, пока кадры не идут */
@@ -14761,7 +15381,9 @@ void ui_account_switched(void) {
     buf_wipe(&U.draft);
     in_clear();
     U.mode = M_NORMAL; U.target = 0;
-    TB.n = 0;
+    TB.n = 0; TB.nrec = 0; TB.drag = TB.to = -1; TB.moved = false;
+    tab_ov = false; tab_ov_n = 0; tab_save_last[0] = 0; tab_save_uid = 0; tab_rect_n = 0;
+    rules_on = false; rules_ui_reset(); guild_rules_close();
     MB.cid = 0; MB.top = 0;
     FV.sel = FV.top = 0;
     arch_view = 0;
@@ -14810,11 +15432,20 @@ void ui_on_ready(void) {
     if (O.cli) { cli_on_ready(); return; }
     if (U.sel_guild > S.nguilds) U.sel_guild = 0;
     rebuild_rows();
-    if (S.open_ch && chan_find(S.open_ch)) {
-        u64 ch = S.open_ch;
-        S.open_ch = 0;
-        open_channel(ch);
-    } else S.open_ch = 0;
+    {
+        bool had = false;
+        if (S.open_ch && chan_find(S.open_ch)) {
+            u64 ch = S.open_ch;
+            S.open_ch = 0;
+            open_channel(ch);
+            had = true;
+        } else S.open_ch = 0;
+        if (ui_tabs_load()) {                    /* сохранённые вкладки и активный канал этого аккаунта */
+            if (!had && tab_restore_active && chan_find(tab_restore_active)) open_channel(tab_restore_active);
+            else if (S.open_ch) tab_add(S.open_ch);
+            else if (!had && TB.n) open_channel(TB.id[0]);
+        }
+    }
     ui_ready = true;
     if (!ui_pend_invite[0] && g_invite_url[0] && invite_parse_url(g_invite_url, ui_pend_invite, sizeof ui_pend_invite)) g_invite_url[0] = 0;
     if (ui_pend_invite[0]) {

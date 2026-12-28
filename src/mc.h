@@ -538,7 +538,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.0.14"                   /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.1.0"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
@@ -588,12 +588,33 @@ const NoteState *note_state(void);
 bool note_set(u64 uid, const char *text, char *err, size_t errn);
 /* №128 правила сервера и вступление: Guild.pending — я ещё не принял правила (писать нельзя). guild_rules_open —
  * GET /guilds/{id}/member-verification; guild_rules_accept — PUT /guilds/{id}/requests/@me (принять).
- * form — массив form_fields из GET как есть (label/values/required/...), у TERMS проставлен response:true:
- * Discord требует прислать все поля формы, иначе 403. */
-typedef struct { u64 gid; bool busy; char err[120]; char *desc; int n; char **rules; char *version; char *form; } RulesState;
+ * Форма (form_fields) разбирается по типам: TERMS (согласие, response:true), TEXT_INPUT / PARAGRAPH (строка
+ * ответа), MULTIPLE_CHOICE (номер варианта с нуля). В PUT уходят все поля формы из GET (raw — клон JSON поля)
+ * с ответами; неизвестный тип не отвечается (обязательное неизвестное поле не проходит проверку).
+ * rules/rules*n — прежний общий список пунктов TERMS; form — форма с ответами по умолчанию (TERMS:true). */
+enum { RF_TERMS, RF_TEXT, RF_PARA, RF_CHOICE, RF_OTHER };
+typedef struct {
+    int type;                    /* RF_* */
+    bool required;
+    char *ftype, *label, *descr, *placeholder;
+    char **vals; int nvals;      /* TERMS: пункты согласия; CHOICE: варианты ответа */
+    int sel;                     /* CHOICE: выбранный вариант, -1 — не выбран */
+    int maxlen, minlen;          /* TEXT/PARA: лимиты в символах */
+    char ans[4097];              /* TEXT/PARA: ответ (UTF-8, до 1000 символов) */
+    char *raw;                   /* JSON объекта поля из GET */
+} RuleField;
+typedef struct {
+    u64 gid; bool busy; bool accepted;            /* accepted — PUT принят сервером */
+    char err[120];                                /* ошибка GET */
+    char acc_err[160];                            /* ошибка PUT (для окна правил) */
+    char *desc; int n; char **rules; char *version; char *form;
+    RuleField *fields; int nf;
+} RulesState;
 void guild_rules_open(u64 gid);
 void guild_rules_close(void);
 const RulesState *guild_rules_state(void);
+RuleField *guild_rules_field(int i);             /* поле формы для UI (NULL, если нет) */
+bool guild_rules_valid(int *bad, char *err, size_t errn);   /* проверка обязательных; bad — номер поля или -1 */
 bool guild_rules_accept(u64 gid, char *err, size_t errn);
 /* ---- Пакет В (мелочи ~0 КБ). API — через координатора. ---- */
 /* №123/124 уведомления (только ЛС и упоминания, не в открытом канале при активном окне; заглушённые — нет):
@@ -921,6 +942,11 @@ void ui_notice(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 const char *ui_tr(const char *ru) __attribute__((format_arg(1)));
 void ui_on_ready(void);
 void ui_account_switched(void);                  /* сброс состояния интерфейса при смене аккаунта */
+/* Вкладки каналов (ui.c): запись/чтение списка вкладок в хранилище (запись «tabs», свой аккаунт) и снимок
+ * состояния для самопроверки. ui_tabs_load заполняет TB только существующими каналами и помнит активный. */
+void ui_tabs_save(void);
+bool ui_tabs_load(void);
+int ui_tabs_snapshot(u64 *out, int max, u64 *active);
 void account_switch(int i);                      /* main.c: переключить сохранённый аккаунт */
 void account_add(void);                          /* main.c: окно входа для добавления аккаунта */
 void account_forget(int i);                      /* main.c: удалить сохранённый аккаунт (не текущий) */
