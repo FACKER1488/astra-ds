@@ -371,6 +371,7 @@ typedef struct Req {
     i64 not_before;
     bool overtake;
     int cap_round;                              /* сколько раз уже повторяли с ответом капчи */
+    bool ext;                                   /* внешний запрос (переводчик): URL в path, без заголовков Discord */
     char *xhdr;                                 /* доп. заголовок запроса (X-Context-Properties), NULL — нет */
     CURL *e;
     bool via_vless;
@@ -442,6 +443,30 @@ void http_async_delayed(const char *method, const char *path, const char *body, 
     r->overtake = true;                         /* отложенный запрос не держит очередь: остальные идут вперёд */
     req_queue(r);
 }
+/* ---------- внешний HTTPS POST (переводчик) ----------
+ * Строгий белый список: один точный URL, только https (без перенаправлений). Заголовки Discord
+ * (Authorization, X-Super-Properties, Origin, Referer, капча) не отправляются — только Content-Type.
+ * Идёт отдельным полем Req.ext мимо req_new: не зависит от O.demo и g_readonly. */
+bool (*g_http_ext_hook)(const char *url, const char *body, const char *hdr, Resp *out);
+static const char EXT_TRANS_URL[] = "https://translate.googleapis.com/translate_a/single";
+static const char EXT_FORM_CT[] = "Content-Type: application/x-www-form-urlencoded";
+bool http_async_ext(const char *url, const char *body, HttpCb cb, void *ctx) {
+    if (!url || strcmp(url, EXT_TRANS_URL) != 0) return false;
+    if (g_http_stub) { g_http_stub("POST", url, body ? body : "", EXT_FORM_CT); return false; }
+    if (g_http_guard && !g_http_guard("POST", url)) {
+        if (g_http_fake_status && cb) { Resp fr; memset(&fr, 0, sizeof fr); fr.status = g_http_fake_status; cb(&fr, ctx); return true; }
+        return false;
+    }
+    Req *r = xcalloc(1, sizeof *r);
+    snprintf(r->method, sizeof r->method, "POST");
+    r->path = xstrdup(url);
+    r->body = body ? xstrdup(body) : NULL;
+    r->cb = cb;
+    r->ctx = ctx;
+    r->ext = true;
+    req_queue(r);
+    return true;
+}
 /* Чтения (GET/HEAD) могут идти параллельно (до Q_PAR); изменяющие запросы (POST/PUT/PATCH/DELETE
  * и т. п.) — строго по одному и только когда других активных нет, чтобы порядок отправки
  * сообщений и правок сохранялся. */
@@ -456,7 +481,7 @@ static Req **q_pick(i64 now, i64 *wake, bool allow_read, bool allow_write) {
     for (Req **pp = &q_head; *pp; pp = &(*pp)->next) {
         Req *r = *pp;
         if (cap_holds_sends() && is_send(r)) continue;   /* ревью 6 М2: сообщение за капчей — следующие ждут за ним */
-        i64 t = r->not_before > g_rate_until ? r->not_before : g_rate_until;
+        i64 t = r->ext ? r->not_before : (r->not_before > g_rate_until ? r->not_before : g_rate_until);
         if (now < t) {
             if (t < *wake) *wake = t;
             if (!r->overtake) return NULL;
@@ -588,6 +613,7 @@ static const char *cap_what(const Req *r) {
 }
 /* Ответ — капча? Тогда запрос остаётся у нас (true), иначе — обычный путь (false). */
 static bool cap_take(Req *r) {
+    if (r->ext) return false;                   /* внешний запрос (переводчик) — не Discord */
     if (r->r.status != 400 || !r->r.body.p || r->fp) return false;
     if (!strncmp(r->path, "/invites/", 9)) return false;   /* вступление: капча -> «вступите через браузер» (store.c) */
     if (!strstr(r->r.body.p, "captcha_key") && !strstr(r->r.body.p, "captcha_sitekey")) return false;
@@ -744,7 +770,10 @@ static struct curl_slist n_auth_u, n_super_u, n_mp, n_ctx;
 static void start_req(Req *r, CURLM *multi) {
     /* Своя цепочка заголовков у запроса (запросы идут параллельно, общие узлы менять нельзя):
      * Authorization, X-Super-Properties, [Content-Type], [X-Context-Properties], [капча], Origin, ... */
-    if (!r->fp) {
+    if (r->ext) {
+        /* внешний POST: только Content-Type, без Authorization/X-Super/Origin/Referer/капчи */
+        r->hn_ct = (struct curl_slist){ (char *)EXT_FORM_CT, NULL };
+    } else if (!r->fp) {
         struct curl_slist *tail = &n_origin;
         if (r->xhdr) { r->hn_xh = (struct curl_slist){ r->xhdr, &n_origin }; tail = &r->hn_xh; }
         struct curl_slist *after = tail;
@@ -761,17 +790,28 @@ static void start_req(Req *r, CURLM *multi) {
     CURL *e = curl_easy_init();
     if (!e) { r->e = NULL; return; }
     char url[512];
-    snprintf(url, sizeof url, API_BASE "%s", r->path);
+    if (r->ext) snprintf(url, sizeof url, "%s", r->path);
+    else snprintf(url, sizeof url, API_BASE "%s", r->path);
     net_curl_common(e);
+    if (r->ext) curl_easy_setopt(e, CURLOPT_PROTOCOLS_STR, "https");
     if (!set_route(e, &r->via_vless)) { curl_easy_cleanup(e); r->e = NULL; return; }
     curl_easy_setopt(e, CURLOPT_URL, url);
-    curl_easy_setopt(e, CURLOPT_HTTPHEADER, &r->hn_auth);
+    if (r->ext) curl_easy_setopt(e, CURLOPT_HTTPHEADER, &r->hn_ct);
+    else curl_easy_setopt(e, CURLOPT_HTTPHEADER, &r->hn_auth);
     curl_easy_setopt(e, CURLOPT_CUSTOMREQUEST, r->method);
     curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(e, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, &r->r.body);
-    if (r->fp) {
+    if (r->ext) {
+        if (r->body) {
+            curl_easy_setopt(e, CURLOPT_POSTFIELDS, r->body);
+            curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE, (long)strlen(r->body));
+        } else {
+            curl_easy_setopt(e, CURLOPT_POSTFIELDS, "");
+            curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE, 0L);
+        }
+    } else if (r->fp) {
         /* Отправка файла идёт отдельным multi (UP) и параллельно очереди REST; её заголовки —
          * общие неизменные n_auth_u/n_super_u/n_mp/n_ctx (одна отправка за раз) с хвостом Origin... */
         n_auth_u = (struct curl_slist){ (char *)secret_auth_header(), &n_super_u };
@@ -1152,6 +1192,19 @@ void http_service(void) {
         Req **pp = q_pick(now, &wk, allow_read, allow_write);
         if (!pp) break;
         Req *r = q_take(pp);
+        if (r->ext && g_http_ext_hook) {         /* selftest: подставной ответ на внешний запрос (без сети) */
+            Resp out;
+            memset(&out, 0, sizeof out);
+            if (g_http_ext_hook(r->path, r->body ? r->body : "", EXT_FORM_CT, &out)) {
+                if (g_http_trace) g_http_trace(r->method, r->path, out.status);
+                if (r->cb) r->cb(&out, r->ctx);
+                buf_free(&out.body);
+                q_act_del(r);
+                free_req(r);
+                continue;
+            }
+            buf_free(&out.body);
+        }
         r->next = q_act;
         q_act = r;
         buf_free(&r->r.body);
@@ -1183,7 +1236,7 @@ void http_service(void) {
         r->e = NULL;
         q_act_del(r);
         r->r.status = status;
-        if (status == 429 && r->attempts < 3) {
+        if (!r->ext && status == 429 && r->attempts < 3) {
             double after = 1.0;
             cJSON *j = json_parse(r->r.body.p ? r->r.body.p : "", r->r.body.len);
             const cJSON *ra = jget(j, "retry_after");
@@ -1203,10 +1256,10 @@ void http_service(void) {
             continue;
         }
     deliver:
-        if (status == 401) g_auth_failed = true;
-        if (cap_take(r)) continue;               /* капча: запрос ждёт проверки пользователя */
+        if (!r->ext && status == 401) g_auth_failed = true;
+        if (!r->ext && cap_take(r)) continue;    /* капча: запрос ждёт проверки пользователя */
         if (g_http_trace) g_http_trace(r->method, r->path, status);
-        cap_done(r);
+        if (!r->ext) cap_done(r);
         if (r->cb) r->cb(&r->r, r->ctx);
         free_req(r);
     }

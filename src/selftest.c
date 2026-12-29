@@ -2669,6 +2669,263 @@ static void t_tabs(void) {
     CW = cw0; CH = ch0;
     ui_notice_clear();
 }
+/* ---- переводчик сообщений (trans.c + внешний POST в net.c) ---- */
+static char tr_h_url[256], tr_h_body[1600], tr_h_hdr[256];
+static int tr_h_calls, tr_d_n;
+static long tr_h_status;
+static const char *tr_h_resp;
+static bool tr_hook(const char *url, const char *body, const char *hdr, Resp *out) {
+    snprintf(tr_h_url, sizeof tr_h_url, "%s", url ? url : "");
+    snprintf(tr_h_body, sizeof tr_h_body, "%s", body ? body : "");
+    snprintf(tr_h_hdr, sizeof tr_h_hdr, "%s", hdr ? hdr : "");
+    tr_h_calls++;
+    out->status = tr_h_status;
+    if (tr_h_status == 200 && tr_h_resp) buf_puts(&out->body, tr_h_resp);
+    return true;
+}
+static void tr_dummy_cb(Resp *r, void *ctx) { (void)r; (void)ctx; tr_d_n++; }
+static void tr_inject(u64 id, u64 author, const char *content) {
+    char j[800];
+    snprintf(j, sizeof j, "{\"id\":\"%llu\",\"channel_id\":\"%llu\",\"author\":{\"id\":\"%llu\",\"username\":\"u%llu\"},"
+             "\"content\":\"%s\",\"timestamp\":\"2026-12-29T10:00:00+00:00\"}",
+             (unsigned long long)id, (unsigned long long)S.open_ch, (unsigned long long)author,
+             (unsigned long long)author, content);
+    ev("MESSAGE_CREATE", j);
+}
+static void t_trans(void) {
+    bool demo0 = O.demo, nosave0 = O.no_save, ro0 = g_readonly;
+    u64 was = S.open_ch;
+    int cw0 = CW, ch0 = CH;
+    int tl0 = prefs()->trlang; bool au0 = prefs()->trauto;
+    CW = 140; CH = 36;
+    O.no_save = true;
+    const char *good = "[[[\"Привет, \",\"Hello, \",null,null,10],[\"мир!\",\"world!\",null,null,10]],null,\"en\",null,null,null,1.0]";
+    /* разбор ответа сервиса: сегменты склеиваются, язык оригинала из [2], ошибки/битый JSON — отказ */
+    O.demo = false;
+    Buf pt = {0}; char ps[24] = "x";
+    bool p1 = trans_parse_response(good, strlen(good), &pt, ps, sizeof ps) && pt.p && !strcmp(pt.p, "Привет, мир!") && !strcmp(ps, "en");
+    buf_free(&pt); pt = (Buf){0}; ps[0] = 'x'; ps[1] = 0;
+    bool p2 = !trans_parse_response("{bad json", 9, &pt, ps, sizeof ps) && pt.len == 0 && ps[0] == 0;
+    bool p3 = !trans_parse_response("{\"error\":{\"code\":400}}", 22, &pt, ps, sizeof ps) && pt.len == 0;
+    bool p4 = !trans_parse_response("[]", 2, &pt, ps, sizeof ps) && pt.len == 0;
+    buf_free(&pt);
+    check(p1 && p2 && p3 && p4, "переводчик: ответ translate_a/single — сегменты склеены, язык из [2], битый JSON и ошибка — отказ");
+    /* подготовка текста: вложения (ATT_MARK) выкидываются, лимит 4000 байт по границе UTF-8 */
+    Buf q = {0};
+    bool r1 = trans_prepare("Первая\r\nвторая\n\x01вложение: файл\nтретья", &q) && q.p && !strcmp(q.p, "Первая\nвторая\nтретья") &&
+              !memchr(q.p, ATT_MARK, q.len);
+    buf_free(&q); q = (Buf){0};
+    bool r2 = !trans_prepare("\x01только вложение\n", &q) && q.len == 0;
+    Buf big = {0};
+    for (int i = 0; i < 400; i++) buf_puts(&big, "Привет ");
+    bool r3 = trans_prepare(big.p, &q) && q.len > 3900 && q.len <= 4000;
+    if (r3) {
+        size_t k = 0; u32 c; int step;
+        while (k < q.len && (step = utf8_dec(q.p + k, &c)) > 0 && c != 0xFFFD) k += (size_t)step;
+        r3 = k == q.len;
+    }
+    buf_free(&big); buf_free(&q);
+    check(r1 && r2 && r3, "переводчик: текст для перевода без вложений-строк (ATT_MARK), обрезка до 4000 байт не рвёт UTF-8");
+    /* определение языка по письменности */
+    const char *d;
+    bool dd = (d = trans_detect("Привет, мир")) && !strcmp(d, "ru") &&
+              (d = trans_detect("Привіт, світ")) && !strcmp(d, "uk") &&
+              (d = trans_detect("Беларусь, ўсё добра")) && !strcmp(d, "be") &&
+              (d = trans_detect("Hello world")) && !strcmp(d, "en") &&
+              (d = trans_detect("你好")) && !strcmp(d, "zh-CN") &&
+              (d = trans_detect("こんにちは")) && !strcmp(d, "ja") &&
+              (d = trans_detect("안녕하세요")) && !strcmp(d, "ko") &&
+              (d = trans_detect("Γεια σου")) && !strcmp(d, "el") &&
+              (d = trans_detect("مرحبا")) && !strcmp(d, "ar") &&
+              (d = trans_detect("שלום")) && !strcmp(d, "he") &&
+              (d = trans_detect("สวัสดี")) && !strcmp(d, "th") &&
+              (d = trans_detect("नमस्ते")) && !strcmp(d, "hi") &&
+              !trans_detect("12345 !!!") && !trans_detect("");
+    check(dd && trans_lang_count() == TRANS_LANG_COUNT && TRANS_LANG_COUNT == 13 && trans_lang_index("ru") == 0 &&
+          trans_lang_index("en") == 1 && trans_lang_index("xx") == -1 && !strcmp(trans_lang_code(0), "ru") && trans_lang_name(0) != NULL,
+          "переводчик: определение языка (кириллица/латиница/CJK/кана/хангыль/греческий/арабский/иврит/тайский/деванагри), 13 языков");
+    /* внешний POST: белый список URL, без O.demo/g_readonly, только Content-Type */
+    tr_h_status = 200; tr_h_resp = "[[[\"ok\"]]]"; tr_h_calls = 0; tr_d_n = 0;
+    g_http_ext_hook = tr_hook;
+    O.demo = false; g_readonly = true;
+    bool w1 = !http_async_ext("https://evil.example/translate_a/single", "q=1", tr_dummy_cb, NULL);
+    bool w2 = !http_async_ext("http://translate.googleapis.com/translate_a/single", "q=1", tr_dummy_cb, NULL);
+    bool w3 = !http_async_ext("https://translate.googleapis.com/translate_a/single?x=1", "q=1", tr_dummy_cb, NULL);
+    bool w4 = http_async_ext("https://translate.googleapis.com/translate_a/single", "a=b", tr_dummy_cb, NULL);
+    http_service();
+    bool w5 = w4 && tr_d_n == 1 && tr_h_calls == 1 && !strcmp(tr_h_url, "https://translate.googleapis.com/translate_a/single") &&
+              !strcmp(tr_h_body, "a=b") && !strcmp(tr_h_hdr, "Content-Type: application/x-www-form-urlencoded");
+    g_readonly = ro0;
+    if (!(w1 && w2 && w3 && w5))
+        say("    отладка: w1=%d w2=%d w3=%d w4=%d w5=%d d=%d calls=%d url=[%s] body=[%s] hdr=[%s]\n",
+            w1, w2, w3, w4, w5, tr_d_n, tr_h_calls, tr_h_url, tr_h_body, tr_h_hdr);
+    check(w1 && w2 && w3 && w5, "переводчик: внешний POST только на точный https-URL translate.googleapis.com, без O.demo/g_readonly; заголовок только Content-Type");
+    /* ручной перевод: NONE → LOADING → OK → скрыть; запрос и ответ */
+    O.demo = true;
+    ui_open_channel(3001);
+    msgs_clear();
+    ui_notice_clear();
+    tr_inject(750101, 1002, "Manual source text");
+    prefs()->trlang = 0; prefs()->trauto = false;
+    tr_h_status = 200; tr_h_resp = good; tr_h_calls = 0;
+    trans_clear(); int g0 = trans_gen();
+    trans_request(750101);
+    bool m1 = trans_state(750101) == TRANS_LOADING && trans_text(750101) == NULL && tr_h_calls == 0;
+    http_service();
+    bool m2 = trans_state(750101) == TRANS_OK && trans_text(750101) && !strcmp(trans_text(750101), "Привет, мир!") &&
+              !strcmp(trans_src(750101), "en") && trans_gen() != g0 && tr_h_calls == 1;
+    bool m3 = !strcmp(tr_h_url, "https://translate.googleapis.com/translate_a/single") &&
+              !strcmp(tr_h_body, "client=gtx&sl=auto&tl=ru&dt=t&q=Manual%20source%20text") &&
+              !strcmp(tr_h_hdr, "Content-Type: application/x-www-form-urlencoded") &&
+              !strstr(tr_h_hdr, "Authorization") && !strstr(tr_h_hdr, "X-Super") &&
+              !strstr(tr_h_hdr, "Origin") && !strstr(tr_h_hdr, "Referer") && !strstr(tr_h_hdr, "Cookie");
+    check(m1 && m2 && m3, "переводчик: ручной перевод — запрос client=gtx...tl=ru...q=, LOADING→OK, текст и язык оригинала");
+    cur_take();
+    bool ui1 = scr_has(&cur, "перевод с en:") && scr_has(&cur, "Привет, мир!") && scr_deco_ok(&cur, "перевод");
+    if (!ui1) scr_print(&cur);
+    rclick("Manual source text");
+    bool mu1 = on_screen("Скрыть перевод") && !on_screen("Перевести");
+    click("Скрыть перевод");
+    bool hid = trans_state(750101) == TRANS_NONE && trans_text(750101) == NULL;
+    cur_take();
+    bool hidui = !scr_has(&cur, "перевод с en:");
+    if (!(ui1 && mu1 && hid && hidui)) {
+        say("    отладка перевода: ui1=%d mu1=%d hid=%d hidui=%d state=%d text=%s\n",
+            ui1, mu1, hid, hidui, trans_state(750101), trans_text(750101) ? trans_text(750101) : "(null)");
+        if (!mu1) { cur_take(); scr_print(&cur); }
+    }
+    check(ui1 && mu1 && hid && hidui, "переводчик: лента показывает «перевод с en:» и текст; меню «Скрыть перевод» убирает перевод");
+    /* ошибка → «Повторить»; пункт меню «Перевести»; текст при LOADING не показывается */
+    tr_h_status = 500; tr_h_resp = NULL; tr_h_calls = 0;
+    trans_request(750101);
+    bool e1 = trans_state(750101) == TRANS_LOADING && trans_text(750101) == NULL;
+    http_service();
+    bool e2 = trans_state(750101) == TRANS_ERR && trans_text(750101) == NULL && trans_src(750101)[0] == 0;
+    bool e3 = on_screen("перевод не удался - ") && on_screen("Повторить");
+    tr_h_status = 200; tr_h_resp = good;
+    click_low("Повторить", 1);
+    bool e4 = trans_state(750101) == TRANS_LOADING && tr_h_calls == 1;
+    http_service();
+    bool e5 = trans_state(750101) == TRANS_OK && tr_h_calls == 2;
+    check(e1 && e2 && e3 && e4 && e5, "переводчик: ошибка — строка «перевод не удался - Повторить», ссылка повторяет запрос (ERR→LOADING→OK)");
+    trans_action(750101);
+    tr_h_resp = good; tr_h_calls = 0;
+    rclick("Manual source text");
+    bool mu2 = on_screen("Перевести");
+    click("Перевести");
+    bool mu3 = trans_state(750101) == TRANS_LOADING && tr_h_calls == 0;
+    http_service();
+    bool mu4 = trans_state(750101) == TRANS_OK && tr_h_calls == 1;
+    check(mu2 && mu3 && mu4, "переводчик: пункт меню «Перевести» запрашивает перевод; trans_msg_drop сбрасывает запись");
+    trans_msg_drop(750101);
+    bool drop = trans_state(750101) == TRANS_NONE;
+    check(drop, "переводчик: trans_msg_drop убирает запись сообщения");
+    /* в полёте не больше 4: пятый вытесняет самый старый (его запись — ERR) */
+    trans_clear(); tr_h_calls = 0; tr_h_status = 200; tr_h_resp = good;
+    for (int i = 0; i < 5; i++) tr_inject(750201u + (u64)i, 1002, "Flight test text");
+    for (int i = 0; i < 5; i++) trans_request(750201u + (u64)i);
+    bool fl1 = trans_state(750201) == TRANS_ERR && trans_state(750202) == TRANS_LOADING && trans_state(750205) == TRANS_LOADING;
+    http_service();
+    bool fl2 = trans_state(750201) == TRANS_ERR && trans_state(750202) == TRANS_OK && trans_state(750205) == TRANS_OK && tr_h_calls == 5;
+    check(fl1 && fl2, "переводчик: одновременно не больше 4 запросов, старый вытесняется в ошибку, поздний ответ его не портит");
+    /* кэш: 96 записей, самые старые вытесняются */
+    trans_clear(); tr_h_calls = 0;
+    for (int i = 0; i < 98; i++) {
+        tr_inject(750400u + (u64)i, 1002, "Cache test text");
+        trans_request(750400u + (u64)i);
+        http_service();
+    }
+    bool ca = trans_state(750400) == TRANS_NONE && trans_state(750401) == TRANS_NONE &&
+              trans_state(750402) == TRANS_OK && trans_state(750497) == TRANS_OK && tr_h_calls == 98;
+    check(ca, "переводчик: кэш ограничен (96 записей), старые переводы вытесняются");
+    /* автоперевод: только входящие не на целевом языке, по одному, с паузой; ошибка не залипает */
+    O.demo = false;
+    msgs_clear();
+    S.open_ch = 3001;
+    tr_inject(750301, 1000, "Own english message");
+    tr_inject(750302, 1002, "Hello from auto");
+    tr_inject(750303, 1002, "Привет авто");
+    tr_inject(750304, 1002, "Ещё русский текст");
+    trans_clear();
+    prefs()->trlang = 0; prefs()->trauto = true;
+    tr_h_status = 200; tr_h_resp = good; tr_h_calls = 0;
+    trans_tick();
+    bool a1 = trans_state(750302) == TRANS_LOADING && trans_state(750301) == TRANS_NONE &&
+              trans_state(750303) == TRANS_NONE && trans_state(750304) == TRANS_NONE && tr_h_calls == 0;
+    trans_tick();
+    http_service();
+    bool a2 = trans_state(750302) == TRANS_OK && trans_text(750302) && !strcmp(trans_text(750302), "Привет, мир!") &&
+              tr_h_calls == 1 && trans_state(750301) == TRANS_NONE && trans_state(750303) == TRANS_NONE && trans_state(750304) == TRANS_NONE;
+    check(a1 && a2, "переводчик: автоперевод берёт входящее на другом языке, пропускает своё и целевой язык, один запрос");
+    tr_inject(750305, 1002, "Another english one");
+    trans_tick();
+    bool a3 = trans_state(750305) == TRANS_NONE && tr_h_calls == 1;
+    i64 wk = trans_next_wake();
+    bool a4 = wk != INT64_MAX;
+    trans_clear();
+    trans_tick();
+    bool a5 = trans_state(750305) == TRANS_LOADING && tr_h_calls == 1;
+    http_service();
+    bool a6 = trans_state(750305) == TRANS_OK && tr_h_calls == 2;
+    check(a3 && a4 && a5 && a6, "переводчик: автоперевод держит паузу между запросами, trans_next_wake будит; trans_clear снимает паузу");
+    trans_clear();
+    tr_inject(750306, 1002, "Auto failure text");
+    tr_h_status = 500; tr_h_resp = NULL; tr_h_calls = 0;
+    trans_tick();
+    bool f1 = trans_state(750306) == TRANS_LOADING;
+    http_service();
+    bool f2 = trans_state(750306) == TRANS_NONE && tr_h_calls == 1;
+    tr_h_status = 200; tr_h_resp = good;
+    trans_tick();
+    bool f3 = trans_state(750306) == TRANS_NONE && tr_h_calls == 1;
+    prefs()->trauto = false;
+    trans_tick();
+    bool f4 = trans_state(750306) == TRANS_NONE && tr_h_calls == 1 && trans_next_wake() == INT64_MAX;
+    check(f1 && f2 && f3 && f4, "переводчик: ошибка автоперевода не залипает строкой ошибки, повтор позже; выключенный — молчит");
+    /* настройки: раздел «Переводчик» — язык и автоперевод */
+    O.demo = true;
+    prefs()->trlang = 0; prefs()->trauto = false;
+    ui_open_channel(3001);
+    msgs_clear();
+    ui_notice_clear();
+    key(K_ESC, 0);
+    click_low("(*)", 1);
+    bool so1 = on_screen("НАСТРОЙКИ ПОЛЬЗОВАТЕЛЯ");
+    click("Переводчик");
+    cur_take();
+    bool so2 = scr_has(&cur, "АВТОПЕРЕВОД") && scr_has(&cur, "ЦЕЛЕВОЙ ЯЗЫК") && scr_has(&cur, "(o) Русский") &&
+               scr_has(&cur, "( ) Английский") && scr_grid_ok(&cur, "переводчик") && scr_deco_ok(&cur, "переводчик");
+    if (!so2) scr_print(&cur);
+    click("( ) Английский");
+    bool so3 = prefs()->trlang == 1 && strstr(ui_notice_text(), "язык перевода: Английский") != NULL && on_screen("(o) Английский");
+    click("( ) Русский");
+    bool so4 = prefs()->trlang == 0;
+    click("[ ] Переводить входящие автоматически");
+    bool so5 = prefs()->trauto && on_screen("[x] Переводить входящие автоматически") &&
+               strstr(ui_notice_text(), "автоперевод включён") != NULL;
+    click("[x] Переводить входящие автоматически");
+    bool so6 = !prefs()->trauto;
+    if (!(so1 && so2 && so3 && so4 && so5 && so6)) {
+        say("    отладка настроек: so=%d%d%d%d%d%d trlang=%d trauto=%d notice=[%s]\n",
+            so1, so2, so3, so4, so5, so6, prefs()->trlang, prefs()->trauto, ui_notice_text());
+        cur_take(); scr_print(&cur);
+    }
+    check(so1 && so2 && so3 && so4 && so5 && so6, "переводчик: раздел настроек «Переводчик» — выбор языка, галочка автоперевода, подсказки и сетка ASCII");
+    key(K_ESC, 0);
+    /* уборка */
+    trans_clear();
+    g_http_ext_hook = NULL;
+    prefs()->trlang = tl0; prefs()->trauto = au0;
+    O.no_save = nosave0;
+    O.demo = true;
+    ui_account_switched();
+    S.open_ch = 0;
+    msgs_clear();
+    if (was && chan_find(was)) ui_open_channel(was); else ui_open_channel(3001);
+    O.demo = demo0;
+    CW = cw0; CH = ch0;
+    ui_notice_clear();
+}
 /* №65/67 отправка файла со спойлером и описанием (демо: в ленту) */
 static void t_send_ex(void) {
     bool was_demo = O.demo;
@@ -4589,6 +4846,7 @@ int selftest(void) {
     term_puts("\n  файл со спойлером:\n");  t_send_ex();
     term_puts("\n  список участников сервера:\n"); t_memlist();
     term_puts("\n  вкладки каналов:\n");      t_tabs();
+    term_puts("\n  переводчик сообщений:\n"); t_trans();
     term_puts("\n  автообновление:\n");     update_selftest(check);
     demo_en_selftest(check);
 #ifdef ASTRA_VIDEO

@@ -1,0 +1,407 @@
+/* Перевод сообщений (src/trans.c).
+ * Встроенный переводчик: по пункту меню сообщения («Перевести») или автоматически (prefs()->trauto)
+ * переводит текст через translate.googleapis.com (POST application/x-www-form-urlencoded, без заголовков
+ * Discord и без куки; сеть — net.c: http_async_ext, строгий белый список хоста).
+ * Кэш переводов отдельно от Message: msg_id + целевой язык, состояния NONE/LOADING/OK/ERR. Записи
+ * вытесняются по давности (LRU), кроме тех, что в полёте; до 4 запросов одновременно, у каждого свой
+ * токен — поздний ответ не портит новую запись. Ответ — cJSON-массив: [0] — сегменты перевода
+ * ([i][0] — строка), [2] — определённый сервисом язык оригинала. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mc.h"
+
+#define TR_URL "https://translate.googleapis.com/translate_a/single"
+#define TR_CACHE_MAX 96                         /* записей кэша: ~40 сообщений ленты + запас */
+#define TR_FLIGHTS 4                            /* запросов в полёте одновременно */
+#define TR_TEXT_MAX 4000                        /* байт исходного текста на запрос */
+#define TR_AUTO_SCAN 40                         /* автоперевод: только последние сообщения канала */
+#define TR_AUTO_GAP_MS 250                      /* пауза между автозапросами (плюс небольшой разброс до 400 мс) */
+
+/* Названия языков — по-русски (кириллица допустима в подписях, ui_en.h переводит их для EN-интерфейса). */
+static const struct { const char *code, *name; } LANGS[] = {
+    { "ru", "Русский" }, { "en", "Английский" }, { "uk", "Украинский" }, { "de", "Немецкий" },
+    { "fr", "Французский" }, { "es", "Испанский" }, { "it", "Итальянский" }, { "pt", "Португальский" },
+    { "pl", "Польский" }, { "tr", "Турецкий" }, { "zh-CN", "Китайский" }, { "ja", "Японский" }, { "ko", "Корейский" },
+};
+_Static_assert(sizeof LANGS / sizeof *LANGS == TRANS_LANG_COUNT, "trans: таблица языков разошлась с TRANS_LANG_COUNT");
+
+int trans_lang_count(void) { return TRANS_LANG_COUNT; }
+const char *trans_lang_code(int i) {
+    if (i < 0 || i >= TRANS_LANG_COUNT) i = 0;
+    return LANGS[i].code;
+}
+const char *trans_lang_name(int i) {
+    if (i < 0 || i >= TRANS_LANG_COUNT) i = 0;
+    return LANGS[i].name;
+}   /* русское название; ui.c показывает его через tr() */
+int trans_lang_index(const char *code) {
+    if (!code) return -1;
+    for (int i = 0; i < TRANS_LANG_COUNT; i++) if (!strcmp(LANGS[i].code, code)) return i;
+    return -1;
+}
+
+/* ---------- кэш (отдельно от Message) ---------- */
+typedef struct {
+    u64 id;
+    char *text, *src;
+    int lang;
+    u8 state;
+    bool auto_req;
+    u32 stamp;
+    u32 token;
+} TrEnt;
+static TrEnt s_e[TR_CACHE_MAX];
+static int s_ne;
+static u32 s_clock;
+static int s_gen;
+static int s_epoch;                             /* растёт при полной очистке: старые ответы игнорируются */
+
+typedef struct { bool used, auto_req; u64 id; u32 token; i64 started; } TrFlight;
+static TrFlight s_fl[TR_FLIGHTS];
+static int s_nfl;
+static u32 s_tok;
+static i64 s_auto_next;
+static int s_auto_fail;
+
+static TrEnt *ent_find(u64 id) {
+    for (int i = 0; i < s_ne; i++) if (s_e[i].id == id) return &s_e[i];
+    return NULL;
+}
+static void ent_clear_text(TrEnt *e) {
+    free(e->text); e->text = NULL;
+    free(e->src); e->src = NULL;
+}
+static void ent_remove(TrEnt *e) {
+    int i = (int)(e - s_e);
+    ent_clear_text(e);
+    if (i >= 0 && i < s_ne - 1) s_e[i] = s_e[s_ne - 1];
+    if (s_ne > 0) { s_ne--; memset(&s_e[s_ne], 0, sizeof s_e[s_ne]); }
+}
+static void flight_cancel_id(u64 id) {
+    for (int i = 0; i < TR_FLIGHTS; i++)
+        if (s_fl[i].used && s_fl[i].id == id) { s_fl[i].used = false; s_fl[i].token = 0; s_nfl--; }
+}
+/* Место для нового запроса: до TR_FLIGHTS; при переполнении отменяем самый старый (его запись — ERR). */
+static bool flight_room(void) {
+    if (s_nfl < TR_FLIGHTS) return true;
+    int old = -1;
+    for (int i = 0; i < TR_FLIGHTS; i++)
+        if (s_fl[i].used && (old < 0 || s_fl[i].started < s_fl[old].started)) old = i;
+    if (old < 0) return false;
+    TrEnt *e = ent_find(s_fl[old].id);
+    if (e && e->state == TRANS_LOADING && e->token == s_fl[old].token) { e->state = TRANS_ERR; e->auto_req = false; }
+    s_fl[old].used = false;
+    s_fl[old].token = 0;
+    s_nfl--;
+    s_gen++;
+    return true;
+}
+static TrEnt *ent_get(u64 id) {
+    TrEnt *e = ent_find(id);
+    if (e) { e->stamp = ++s_clock; return e; }
+    if (s_ne >= TR_CACHE_MAX) {
+        int vic = -1;
+        for (int i = 0; i < s_ne; i++) {
+            if (s_e[i].state == TRANS_LOADING) continue;
+            if (vic < 0 || s_e[i].stamp < s_e[vic].stamp) vic = i;
+        }
+        if (vic < 0) vic = 0;
+        if (s_e[vic].state == TRANS_LOADING) flight_cancel_id(s_e[vic].id);
+        ent_remove(&s_e[vic]);
+    }
+    e = &s_e[s_ne++];
+    memset(e, 0, sizeof *e);
+    e->id = id;
+    e->stamp = ++s_clock;
+    return e;
+}
+
+int trans_gen(void) { return s_gen; }
+int trans_state(u64 msg_id) { const TrEnt *e = ent_find(msg_id); return e ? e->state : TRANS_NONE; }
+const char *trans_text(u64 msg_id) { const TrEnt *e = ent_find(msg_id); return e && e->state == TRANS_OK ? e->text : NULL; }
+const char *trans_src(u64 msg_id) { const TrEnt *e = ent_find(msg_id); return e && e->state == TRANS_OK && e->src ? e->src : ""; }
+
+/* ---------- подготовка текста ---------- */
+bool trans_prepare(const char *in, Buf *out) {
+    if (!in || !out) return false;
+    const char *p = in;
+    while (*p && out->len < TR_TEXT_MAX) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len > 0 && p[len - 1] == '\r') len--;
+        if (len > 0 && !memchr(p, ATT_MARK, len)) {   /* строки-вложения (0x01) не переводим */
+            size_t sep = out->len > 0 ? 1 : 0;
+            size_t avail = TR_TEXT_MAX - out->len;
+            if (avail <= sep) break;
+            size_t add = len, room = avail - sep;
+            bool cut = add > room;
+            if (cut) {
+                add = room;
+                while (add > 0 && ((unsigned char)p[add] & 0xC0) == 0x80) add--;   /* не рвать UTF-8 */
+            }
+            if (add > 0) {
+                if (sep) buf_put(out, "\n", 1);
+                buf_put(out, p, add);
+            }
+            if (cut) break;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    return out->len > 0;
+}
+
+/* ---------- определение языка по письменности ---------- */
+enum { SC_LAT, SC_CYR, SC_HAN, SC_KANA, SC_HANG, SC_GREEK, SC_ARAB, SC_HEB, SC_THAI, SC_DEVA, SC_N };
+const char *trans_detect(const char *s) {
+    if (!s) return NULL;
+    int cnt[SC_N] = {0}, order[SC_N], no = 0, total = 0;
+    bool uk_soft = false, uk_strong = false, be_c = false;
+    for (const char *p = s; *p; ) {
+        u32 c;
+        int n = utf8_dec(p, &c);
+        p += n;
+        int sc = -1;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7)) sc = SC_LAT;
+        else if (c >= 0x400 && c <= 0x52F) {
+            sc = SC_CYR;
+            if (c == 0x456 || c == 0x406) uk_soft = true;
+            if (c == 0x457 || c == 0x407 || c == 0x454 || c == 0x404 || c == 0x491 || c == 0x490) uk_strong = true;
+            if (c == 0x45E || c == 0x40E) be_c = true;
+        }
+        else if (c >= 0x370 && c <= 0x3FF) sc = SC_GREEK;
+        else if ((c >= 0x590 && c <= 0x5FF)) sc = SC_HEB;
+        else if ((c >= 0x600 && c <= 0x6FF) || (c >= 0x750 && c <= 0x77F) || (c >= 0x8A0 && c <= 0x8FF) ||
+                 (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF)) sc = SC_ARAB;
+        else if (c >= 0xE00 && c <= 0xE7F) sc = SC_THAI;
+        else if (c >= 0x900 && c <= 0x97F) sc = SC_DEVA;
+        else if ((c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF)) sc = SC_KANA;
+        else if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0xF900 && c <= 0xFAFF)) sc = SC_HAN;
+        else if ((c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F)) sc = SC_HANG;
+        if (sc < 0) continue;
+        if (!cnt[sc]) order[no++] = sc;
+        cnt[sc]++;
+        total++;
+    }
+    if (!total) return NULL;
+    int best = order[0];
+    for (int i = 1; i < no; i++) if (cnt[order[i]] > cnt[best]) best = order[i];
+    switch (best) {
+    case SC_LAT: return "en";
+    case SC_CYR:
+        if (be_c && !uk_strong) return "be";
+        if (uk_soft || uk_strong) return "uk";
+        return "ru";
+    case SC_HAN: case SC_KANA: return cnt[SC_KANA] > 0 ? "ja" : "zh-CN";
+    case SC_HANG: return "ko";
+    case SC_GREEK: return "el";
+    case SC_ARAB: return "ar";
+    case SC_HEB: return "he";
+    case SC_THAI: return "th";
+    case SC_DEVA: return "hi";
+    default: return NULL;
+    }
+}
+
+/* ---------- разбор ответа translate_a/single ---------- */
+bool trans_parse_response(const char *text, size_t len, Buf *out, char *src, size_t srcn) {
+    if (src && srcn) src[0] = 0;
+    if (!out || !text) return false;
+    cJSON *root = json_parse(text, len);
+    bool ok = false;
+    if (cJSON_IsArray(root)) {
+        const cJSON *segs = cJSON_GetArrayItem(root, 0);
+        if (cJSON_IsArray(segs)) {
+            const cJSON *seg;
+            cJSON_ArrayForEach(seg, segs) {
+                if (!cJSON_IsArray(seg)) continue;
+                const cJSON *s0 = cJSON_GetArrayItem(seg, 0);
+                if (cJSON_IsString(s0) && s0->valuestring) buf_puts(out, s0->valuestring);
+            }
+            ok = out->len > 0;
+        }
+        const cJSON *lang = cJSON_GetArrayItem(root, 2);
+        if (src && srcn && cJSON_IsString(lang) && lang->valuestring) snprintf(src, srcn, "%s", lang->valuestring);
+    }
+    json_done();
+    return ok;
+}
+
+/* ---------- запросы ---------- */
+typedef struct { u32 token; int epoch; } TrCtx;
+
+static void tr_cb(Resp *r, void *ctx) {
+    TrCtx *c = ctx;
+    if (!c) return;
+    int slot = -1;
+    for (int i = 0; i < TR_FLIGHTS; i++) if (s_fl[i].used && s_fl[i].token == c->token) { slot = i; break; }
+    if (slot < 0 || c->epoch != s_epoch) { free(c); return; }
+    u64 id = s_fl[slot].id;
+    s_fl[slot].used = false;
+    s_fl[slot].token = 0;
+    s_nfl--;
+    TrEnt *e = ent_find(id);
+    if (!e || e->state != TRANS_LOADING || e->token != c->token) { free(c); return; }
+    Buf txt = {0};
+    char src[24] = "";
+    bool ok = r && r->status == 200 && r->body.p &&
+              trans_parse_response(r->body.p, r->body.len, &txt, src, sizeof src) && txt.len > 0;
+    if (ok) {
+        ent_clear_text(e);
+        e->text = xstrdup(txt.p ? txt.p : "");
+        e->src = xstrdup(src);
+        e->state = TRANS_OK;
+        e->auto_req = false;
+        s_auto_fail = 0;
+    } else if (e->auto_req) {
+        /* автоперевод: ошибку строкой в ленте не показываем — убираем запись и позже попробуем снова */
+        ent_remove(e);
+        if (s_auto_fail < 6) s_auto_fail++;
+        s_auto_next = now_ms() + 2000 * s_auto_fail;
+    } else {
+        ent_clear_text(e);
+        e->state = TRANS_ERR;
+        e->auto_req = false;
+    }
+    buf_free(&txt);
+    s_gen++;
+    free(c);
+    ui_dirty();
+}
+
+static bool tr_start(u64 id, bool auto_req) {
+    Message *m = msg_find(id, NULL);
+    if (!m) return false;
+    Buf q = {0};
+    if (!trans_prepare(m->content ? m->content : "", &q) || q.len == 0) {
+        buf_free(&q);
+        if (!auto_req) ui_notice("%s", ui_tr("нечего переводить"));
+        return false;
+    }
+    int lang = prefs()->trlang;
+    if (lang < 0 || lang >= TRANS_LANG_COUNT) lang = 0;
+    if (!flight_room()) {
+        buf_free(&q);
+        if (!auto_req) ui_notice("%s", ui_tr("слишком много запросов перевода"));
+        return false;
+    }
+    flight_cancel_id(id);
+    TrEnt *e = ent_get(id);
+    ent_clear_text(e);
+    e->lang = lang;
+    e->state = TRANS_LOADING;
+    e->auto_req = auto_req;
+    e->token = ++s_tok;
+    if (!e->token) e->token = ++s_tok;
+    s_gen++;
+    int slot = -1;
+    for (int i = 0; i < TR_FLIGHTS; i++) if (!s_fl[i].used) { slot = i; break; }
+    if (slot < 0) {
+        if (auto_req) ent_remove(e); else e->state = TRANS_ERR;
+        s_gen++;
+        buf_free(&q);
+        return false;
+    }
+    Buf body = {0};
+    buf_puts(&body, "client=gtx&sl=auto&tl=");
+    buf_puts(&body, trans_lang_code(lang));
+    buf_puts(&body, "&dt=t&q=");
+    url_encode(q.p ? q.p : "", &body);
+    buf_free(&q);
+    TrCtx *c = xmalloc(sizeof *c);
+    c->token = e->token;
+    c->epoch = s_epoch;
+    s_fl[slot] = (TrFlight){ .used = true, .auto_req = auto_req, .id = id, .token = e->token, .started = now_ms() };
+    s_nfl++;
+    bool queued = http_async_ext(TR_URL, body.p ? body.p : "", tr_cb, c);
+    buf_free(&body);
+    if (!queued) {                              /* не поставили и cb не звали: снять полёт и пометить ошибкой */
+        if (s_fl[slot].used && s_fl[slot].token == c->token) { s_fl[slot].used = false; s_fl[slot].token = 0; s_nfl--; }
+        TrEnt *e2 = ent_find(id);
+        if (e2 && e2->state == TRANS_LOADING && e2->token == c->token) {
+            if (auto_req) ent_remove(e2);
+            else { e2->state = TRANS_ERR; e2->auto_req = false; }
+            s_gen++;
+        }
+        free(c);
+    }
+    return true;
+}
+
+void trans_request(u64 msg_id) {
+    tr_start(msg_id, false);
+    ui_dirty();
+}
+void trans_action(u64 msg_id) {
+    TrEnt *e = ent_find(msg_id);
+    if (!e) { tr_start(msg_id, false); return; }
+    if (e->state == TRANS_LOADING) flight_cancel_id(msg_id);
+    ent_remove(e);
+    s_gen++;
+    ui_dirty();
+}
+void trans_msg_drop(u64 msg_id) {
+    TrEnt *e = ent_find(msg_id);
+    if (!e) return;
+    if (e->state == TRANS_LOADING) flight_cancel_id(msg_id);
+    ent_remove(e);
+    s_gen++;
+}
+void trans_clear(void) {
+    for (int i = 0; i < s_ne; i++) ent_clear_text(&s_e[i]);
+    memset(s_e, 0, sizeof s_e);
+    s_ne = 0;
+    memset(s_fl, 0, sizeof s_fl);
+    s_nfl = 0;
+    s_epoch++;
+    s_gen++;
+    s_auto_next = 0;
+    s_auto_fail = 0;
+}
+
+/* ---------- автоперевод ---------- */
+static bool auto_candidate(int *out_i) {
+    if (!prefs()->trauto || O.demo || O.cli || S.nmsgs <= 0) return false;
+    int tl = prefs()->trlang;
+    if (tl < 0 || tl >= TRANS_LANG_COUNT) tl = 0;
+    const char *tcode = trans_lang_code(tl);
+    int lo = S.nmsgs - TR_AUTO_SCAN;
+    if (lo < 0) lo = 0;
+    for (int i = S.nmsgs - 1; i >= lo; i--) {
+        const Message *m = &S.msgs[i];
+        if (!m->id || m->author_id == S.me_id || m->state != MS_SENT) continue;
+        const char *s = m->content;
+        if (!s || !s[0] || ent_find(m->id)) continue;
+        if (strchr(s, ATT_MARK)) {
+            Buf q = {0};
+            bool ok = trans_prepare(s, &q) && q.len > 0;
+            const char *det = ok ? trans_detect(q.p) : NULL;
+            bool same = det && !strcmp(det, tcode);
+            buf_free(&q);
+            if (!det || same) continue;
+        } else {
+            const char *det = trans_detect(s);
+            if (!det || !strcmp(det, tcode)) continue;
+        }
+        *out_i = i;
+        return true;
+    }
+    return false;
+}
+void trans_tick(void) {
+    if (!prefs()->trauto || O.demo || O.cli || S.nmsgs <= 0) return;
+    if (s_nfl > 0) return;                      /* один запрос перевода за раз (и автоперевод ждёт ручной) */
+    i64 now = now_ms();
+    if (now < s_auto_next) return;
+    int idx = -1;
+    if (!auto_candidate(&idx)) return;
+    if (tr_start(S.msgs[idx].id, true)) s_auto_next = now + TR_AUTO_GAP_MS + (now % 150);
+}
+i64 trans_next_wake(void) {
+    if (!prefs()->trauto || O.demo || O.cli || S.nmsgs <= 0) return INT64_MAX;
+    if (s_nfl > 0) return INT64_MAX;
+    int idx = -1;
+    if (!auto_candidate(&idx)) return INT64_MAX;
+    return s_auto_next;
+}

@@ -34,7 +34,8 @@ void win_log(const char *fmt, ...);              /* plat_win.c: журнал о�
 static AppPrefs PR = { .tray = true, .close_tray = true, .sound = true,
                        .autostart = true, .start_hidden = true, .notify = NOTIFY_PLAIN,
                        .photo = 1, .media = true, .stickopt = false, .stickheavy = true, .chatimg = false, .hwdec = true,
-                       .opencode = false, .autoupdate = true, .tabs = true };
+                       .opencode = false, .autoupdate = true, .tabs = true,
+                       .trlang = 0, .trauto = false };
 static bool loaded;                             /* настройки прочитаны: изменения сохраняются */
 
 AppPrefs *prefs(void) { return &PR; }
@@ -305,6 +306,16 @@ static void prefs_parse(const char *s) {
                 else if (!strcmp(key, "opencode") && num_val(val, &v)) PR.opencode = v;
                 else if (!strcmp(key, "autoupdate") && num_val(val, &v)) PR.autoupdate = v;
                 else if (!strcmp(key, "tabs") && num_val(val, &v)) PR.tabs = v;
+                else if (!strcmp(key, "trlang")) {
+                    int lv = 0;
+                    bool ok = *val != 0;
+                    for (const char *p = val; ok && *p; p++) {
+                        if (*p < '0' || *p > '9' || lv > 99) ok = false;
+                        else lv = lv * 10 + (*p - '0');
+                    }
+                    if (ok && lv >= 0 && lv < TRANS_LANG_COUNT) PR.trlang = lv;
+                }
+                else if (!strcmp(key, "trauto") && num_val(val, &v)) PR.trauto = v;
                 else if (!strncmp(key, "hk_", 3) && *val) {
                     for (int i = 0; i < HK_N; i++)
                         if (!strcmp(key + 3, HK_ID[i])) {
@@ -330,11 +341,11 @@ void prefs_load(void) {
 void prefs_save(void) {
     if (!loaded) return;                         /* --demo, --no-save: значения только в памяти */
     char *b = xmalloc(APP_CAP);
-    int k = snprintf(b, APP_CAP, APP_HEAD "tray=%d\nclose=%d\nsound=%d\nautostart=%d\nstart=%d\nnotify=%d\nphoto=%d\nmedia=%d\nstickopt=%d\nstickheavy=%d\nchatimg=%d\nhwdec=%d\nopencode=%d\nautoupdate=%d\ntabs=%d\n",
+    int k = snprintf(b, APP_CAP, APP_HEAD "tray=%d\nclose=%d\nsound=%d\nautostart=%d\nstart=%d\nnotify=%d\nphoto=%d\nmedia=%d\nstickopt=%d\nstickheavy=%d\nchatimg=%d\nhwdec=%d\nopencode=%d\nautoupdate=%d\ntabs=%d\ntrlang=%d\ntrauto=%d\n",
                      PR.tray ? 1 : 0, PR.close_tray ? 1 : 0, PR.sound ? 1 : 0,
                      PR.autostart ? 1 : 0, PR.start_hidden ? 1 : 0, PR.notify, PR.photo, PR.media ? 1 : 0, PR.stickopt ? 1 : 0,
                      PR.stickheavy ? 1 : 0, PR.chatimg ? 1 : 0, PR.hwdec ? 1 : 0, PR.opencode ? 1 : 0, PR.autoupdate ? 1 : 0,
-                     PR.tabs ? 1 : 0);
+                     PR.tabs ? 1 : 0, PR.trlang, PR.trauto ? 1 : 0);
     for (int i = 0; i < HK_N && k > 0 && (size_t)k < APP_CAP - 80; i++) {
         char c[48];
         combo_text(&HK[i], c, sizeof c);
@@ -520,6 +531,20 @@ int prefs_selftest(void (*check)(bool ok, const char *what)) {
         prefs_parse(APP_HEAD "tabs=1\n");
         check(PR.tabs, "pref: вкладки чатов и каналов сверху включаются"); if (!PR.tabs) st |= 1;
         PR.tabs = was;
+        n0++;
+    }
+    {   /* переводчик: целевой язык и автоперевод */
+        int wl = PR.trlang; bool wa = PR.trauto;
+        PR.trlang = 0; PR.trauto = false;
+        prefs_parse(APP_HEAD "trlang=4\ntrauto=1\n");
+        check(PR.trlang == 4 && PR.trauto, "pref: язык перевода и автоперевод читаются"); if (PR.trlang != 4 || !PR.trauto) st |= 1;
+        prefs_parse(APP_HEAD "trlang=99\n");
+        check(PR.trlang == 4, "pref: язык перевода вне таблицы игнор"); if (PR.trlang != 4) st |= 1;
+        prefs_parse(APP_HEAD "trlang=\n");
+        check(PR.trlang == 4, "pref: пустой язык перевода игнор"); if (PR.trlang != 4) st |= 1;
+        prefs_parse(APP_HEAD "trauto=0\n");
+        check(!PR.trauto, "pref: автоперевод выключается"); if (PR.trauto) st |= 1;
+        PR.trlang = wl; PR.trauto = wa;
         n0++;
     }
     hk_reset();                                  /* проверки меняли сочетания — вернуть по умолчанию */

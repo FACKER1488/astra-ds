@@ -538,7 +538,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.1.0"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.2.0"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
@@ -763,6 +763,11 @@ void http_async(const char *method, const char *path, const char *body, HttpCb c
 void http_async_hdr(const char *method, const char *path, const char *body, const char *hdr, HttpCb cb, void *ctx);   /* + один заголовок */
 /* запрос не раньше чем через delay_ms (повтор поиска при 202) */
 void http_async_delayed(const char *method, const char *path, const char *body, HttpCb cb, void *ctx, int delay_ms);
+/* Внешний HTTPS POST (переводчик): только точный URL из белого списка (translate.googleapis.com),
+ * без заголовков Discord (Authorization/X-Super/Origin/Referer) и без зависимости от O.demo/g_readonly.
+ * true — запрос поставлен в очередь (или cb уже вызван подставным ответом); false — отклонён. */
+bool http_async_ext(const char *url, const char *body, HttpCb cb, void *ctx);
+extern bool (*g_http_ext_hook)(const char *url, const char *body, const char *hdr, Resp *out);   /* selftest */
 bool net_download_file(const char *url, const char *dst, char *err, size_t errn);   /* «Сохранить в файл»: вложение -> dst (блокирует) */
 bool http_busy(void);
 /* Капча на любом REST-запросе (net.c): запрос ждёт, пока пользователь пройдёт проверку в окне captcha.c. */
@@ -1087,6 +1092,8 @@ typedef struct {
                          * установка — только по кнопке «Обновить». По умолчанию вкл. */
     bool tabs;          /* вкладки чатов и каналов в шапке (Ctrl+Tab, Alt+1..9, Ctrl+W): true — полоса
                          * открытых каналов и бесед; false — в шапке только текущий канал. По умолчанию вкл. */
+    int trlang;         /* встроенный переводчик: целевой язык (индекс TRANS_LANG_*, по умолчанию ru) */
+    bool trauto;        /* автоперевод входящих сообщений на trlang (по умолчанию выкл) */
 } AppPrefs;
 AppPrefs *prefs(void);
 void prefs_load(void);
@@ -1105,6 +1112,30 @@ u32 hk_latin(u32 cp);                           /* ЙЦУКЕН -> QWERTY (ко�
 extern void (*g_hk_change_hook)(void);          /* HK_GSHOW/HK_MIC переназначены: переегистрация RegisterHotKey
                                                  * (gui_win.c; на других системах не ставится) */
 int prefs_selftest(void (*check)(bool ok, const char *what));
+
+/* ======================= trans.c: перевод сообщений =======================
+ * Встроенный переводчик: по запросу или автоматически (trauto) переводит текст сообщения через
+ * translate.googleapis.com (POST, без заголовков Discord и без куки; кэш отдельно от Message).
+ * Состояния записи: NONE (не переведено), LOADING (запрос в полёте), OK, ERR (ошибка/повтор). */
+#define TRANS_LANG_COUNT 13
+enum { TRANS_NONE, TRANS_LOADING, TRANS_OK, TRANS_ERR };
+int trans_lang_count(void);
+const char *trans_lang_code(int i);              /* "ru", "en", ... */
+const char *trans_lang_name(int i);              /* «Русский», «English», ... (родное имя) */
+int trans_lang_index(const char *code);          /* -1 — нет */
+int trans_state(u64 msg_id);                     /* TRANS_* для сообщения */
+const char *trans_text(u64 msg_id);              /* переведённый текст (TRANS_OK) или NULL */
+const char *trans_src(u64 msg_id);               /* язык оригинала (от сервиса) или "" */
+void trans_action(u64 msg_id);                   /* меню: перевести / скрыть / отменить */
+void trans_request(u64 msg_id);                  /* запросить перевод или повторить ошибку */
+void trans_msg_drop(u64 msg_id);                 /* сообщение изменено/удалено */
+void trans_clear(void);                          /* сменили канал/аккаунт/выход */
+int trans_gen(void);                             /* номер поколения кэша (для lay_hash) */
+void trans_tick(void);                           /* автоперевод (из ui_tick) */
+i64 trans_next_wake(void);                       /* когда разбудить trans_tick */
+bool trans_prepare(const char *in, Buf *out);    /* текст для перевода: без вложений, <= 4000 байт */
+const char *trans_detect(const char *s);         /* язык по письменности ("ru", "en", ...) или NULL */
+bool trans_parse_response(const char *text, size_t len, Buf *out, char *src, size_t srcn);
 
 /* ======================= demo.c ======================= */
 void demo_load(void);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Сборка форка FACKER1488/astra-ds (Astra DS Video 1.1.0 Beta): Windows x64, Git Bash + WinLibs GCC (ucrt64).
+# Сборка форка FACKER1488/astra-ds (Astra DS Video 1.2.0 Beta): Windows x64, Git Bash + WinLibs GCC (ucrt64).
 # Сначала зависимости: bash deps/build-deps.sh
 #   ./build.sh               — Astra DS Video (build/astra-ds-video.exe), единственная сборка форка
 #   ./build.sh check         — только компиляция объектов
@@ -33,7 +33,7 @@ INC="$INC -isystem third_party/webview2"   # WebView2.h (капча при вх�
 EXE=$OUT/astra-ds-video.exe
 DEFS="$DEFS -DASTRA_VIDEO -DASTRA_ANON"   # анонимизация камеры (скрытие глаз), src/anon.c
 # cam.c — камера (Media Foundation подгружается при первом обращении); vidgpu.c + vidgpu_dc.cpp — GPU-показ трансляции
-SRC="src/util.c src/emoji.c src/update.c src/secret.c src/net.c src/store.c src/ui.c src/cli.c src/pref.c src/voice.c src/voicefx.c src/panic.c src/vless.c src/img.c src/gifdec.c src/apng.c src/lottie.c src/vplay.c src/rem.c src/vidgpu.c src/login.c src/captcha.c src/impcurl.c src/demo.c src/selftest.c src/main.c $PLAT_SRC src/streamtest.c src/share_x11.c src/share_pw.c src/golive.c src/viddec.c src/cam.c src/anon.c"
+SRC="src/util.c src/emoji.c src/update.c src/secret.c src/net.c src/store.c src/trans.c src/ui.c src/cli.c src/pref.c src/voice.c src/voicefx.c src/panic.c src/vless.c src/img.c src/gifdec.c src/apng.c src/lottie.c src/vplay.c src/rem.c src/vidgpu.c src/login.c src/captcha.c src/impcurl.c src/demo.c src/selftest.c src/main.c $PLAT_SRC src/streamtest.c src/share_x11.c src/share_pw.c src/golive.c src/viddec.c src/cam.c src/anon.c"
 # Туннель VLESS: VLESS_IMPL=c (по умолчанию) — свой на C (src/xlite_c.c + src/tls13.c, декодер brotli
 # для сжатых сертификатов), без среды Go; VLESS_IMPL=go — libxlite.a (Xray-core на Go, tools/xlite).
 VLESS_IMPL=${VLESS_IMPL:-c}

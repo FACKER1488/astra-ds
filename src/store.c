@@ -100,6 +100,7 @@ void msgs_clear(void) {
     S.jump_id = 0;
     pend_on_clear();
     cdn_reset();                                /* ревью 10 М3: таблица CDN — только текущей ленты */
+    trans_clear();                              /* переводы — только для сообщений текущей ленты */
 }
 /* ревью 10 М1: ui.c кладёт текст «не отправлено» в черновик канала (если черновик пуст). Без ui — некуда. */
 __attribute__((weak)) bool ui_draft_restore(u64 ch, const char *text) { (void)ch; (void)text; return false; }
@@ -2228,11 +2229,14 @@ void store_event(const char *t, const cJSON *d) {
         if (!jget(d, "author")) { free(m->author); m->author = author; m->author_id = aid; } else free(author);
         if (!m->ts) m->ts = ts;
         m->edited = true;
+        trans_msg_drop(m->id);                   /* текст изменился — перевод больше не к нему */
         ui_dirty();
     } else if (!strcmp(t, "MESSAGE_DELETE")) {
         if (jid(d, "channel_id") != S.open_ch) return;
+        u64 did = jid(d, "id");
         int i;
-        if (msg_find(jid(d, "id"), &i)) {
+        if (msg_find(did, &i)) {
+            trans_msg_drop(did);
             msg_free(&S.msgs[i]);
             memmove(&S.msgs[i], &S.msgs[i + 1], (size_t)(S.nmsgs - i - 1) * sizeof(Message));
             S.nmsgs--;
@@ -2242,8 +2246,10 @@ void store_event(const char *t, const cJSON *d) {
         if (jid(d, "channel_id") != S.open_ch) return;
         const cJSON *e;
         cJSON_ArrayForEach(e, jget(d, "ids")) {
+            u64 bid = id_of(e);
             int i;
-            if (msg_find(id_of(e), &i)) {
+            if (msg_find(bid, &i)) {
+                trans_msg_drop(bid);
                 msg_free(&S.msgs[i]);
                 memmove(&S.msgs[i], &S.msgs[i + 1], (size_t)(S.nmsgs - i - 1) * sizeof(Message));
                 S.nmsgs--;

@@ -171,6 +171,8 @@ enum { B_ACC_ADD = B_VP_VMUTE + 1, B_ACC_SW, B_ACC_DEL };   /* нескольк�
 _Static_assert(B_ACC_DEL <= 255, "B_ ids must fit u8 (Hit.sub)");
 enum { B_OPENC = B_ACC_DEL + 1, B_AUTOUPD, B_TABS };   /* интерфейс terminal opencode: вкл/выкл; автообновление: вкл/выкл; вкладки каналов: вкл/выкл */
 _Static_assert(B_TABS <= 255, "B_ ids must fit u8 (Hit.sub)");
+enum { B_TRAUTO = B_TABS + 1, B_TRLANG_BASE, B_TRRETRY = B_TRLANG_BASE + TRANS_LANG_COUNT };   /* переводчик: автоперевод, языки, «Повторить» */
+_Static_assert(B_TRRETRY <= 255, "B_ ids must fit u8 (Hit.sub)");
 enum { MI_REPLY = 1, MI_EDIT, MI_DELETE, MI_REACT, MI_COPY,
        MI_FX, MI_VADDN, MI_VADUP, MI_HELP, MI_QUIT,             /* меню сообщения и меню настроек */
        MI_FR_MSG, MI_FR_DEL, MI_FR_UNBLOCK,                      /* меню «...» друга */
@@ -183,7 +185,7 @@ enum { MI_REPLY = 1, MI_EDIT, MI_DELETE, MI_REACT, MI_COPY,
        MI_THREAD, MI_T_JOIN, MI_GDM_ADD, MI_GDM_LEAVE, MI_FOCUS30, MI_FOCUS60, MI_FOCUS120, MI_FOCUSOFF, MI_C_VSTATUS, MI_STATUS_SET, MI_C_ARCH, MI_T_RENAME, MI_T_ARCH, MI_T_LOCK, MI_T_MEMB, MI_GDM_RENAME,                                 /* пакет Б: создать ветку; вступить/покинуть ветку */
        MI_MRETRY, MI_MDISCARD,
        MI_V_VOL, MI_V_UP, MI_V_DN, MI_V_MUTE, MI_V_PROF, MI_V_MOVE, MI_V_SMUTE, MI_V_MIC, MI_V_DEAF,   /* меню участника голосового канала */
-       MI_R1H, MI_R1D, MI_C_EXPORT };                                     /* напоминания; экспорт канала в txt */   /* неотправленное: повторить, отменить */
+       MI_R1H, MI_R1D, MI_C_EXPORT, MI_TRANS };                           /* напоминания; экспорт канала в txt; перевод сообщения */   /* неотправленное: повторить, отменить */
 enum { MENU_MSG = 1, MENU_SET, MENU_FRIEND, MENU_STATUS, MENU_GUILD, MENU_CHAN, MENU_VMEM };
 #define MENU_LEFT(k) ((k) == MENU_SET || (k) == MENU_STATUS || (k) == MENU_GUILD || (k) == MENU_CHAN || (k) == MENU_VMEM)
 enum { RP_NONE, RP_PINS, RP_INBOX };
@@ -230,7 +232,7 @@ typedef struct { u32 cp, fg, bg; } Cell;
 #define MAX_HITS 384                             /* 6 КБ; не хватило - лишние области просто не кликаются */
 
 /* строка ленты: байты текста не копируются, только смещения в m->content */
-enum { L_GAP, L_REPLY, L_HEAD, L_TEXT, L_EDITED, L_REACT, L_PREVIEW, L_DATE, L_NEW, L_FWD, L_TXTB, L_EPH, L_FAIL, L_EMB, L_POLL, L_COMP, L_VMSG, L_VID, L_AUD, L_GIF, L_FILT, L_STICK, L_STICKT };
+enum { L_GAP, L_REPLY, L_HEAD, L_TEXT, L_EDITED, L_REACT, L_PREVIEW, L_DATE, L_NEW, L_FWD, L_TXTB, L_EPH, L_FAIL, L_EMB, L_POLL, L_COMP, L_VMSG, L_VID, L_AUD, L_GIF, L_FILT, L_STICK, L_STICKT, L_TRANS };
 typedef struct { int mi, off, len; u8 kind, ed, st; } MLine;
 enum { ST_CODE = 1, ST_QUOTE = 2, ST_SPOIL = 4, ST_FWD = 8, ST_GIF = 16 };   /* MLine.st: блок кода ``` / цитата > / закрытый спойлер-превью / пересланное / GIF-вложение */
 /* Открытые щелчком спойлеры: сообщения (кольцо из 16, только в памяти). */
@@ -3488,6 +3490,22 @@ static int build_mlines(int tw) {
             if (any && lastw + 11 <= width) U.ml[n - 1].ed = 1;
             else ml_push(&n, i, L_EDITED, 0, 0);
         }
+        {   /* перевод сообщения: метка (off=-1), загрузка (-2), ошибка (-3) или строки текста (off>=0) */
+            int ts = trans_state(m->id);
+            const char *tt = ts == TRANS_OK ? trans_text(m->id) : NULL;
+            if (ts == TRANS_OK && tt && tt[0]) {
+                ml_push(&n, i, L_TRANS, -1, 0);
+                size_t tl = strlen(tt), ta = 0;
+                while (ta < tl) {
+                    size_t e2, nx = wrap1(tt, ta, tl, width - 2, &e2);
+                    if (e2 <= ta) { e2 = ta + 1; nx = ta + 1; }
+                    ml_push(&n, i, L_TRANS, (int)ta, (int)(e2 - ta));
+                    ta = nx;
+                }
+                lastw = 1000;
+            } else if (ts == TRANS_LOADING) ml_push(&n, i, L_TRANS, -2, 0);
+            else if (ts == TRANS_ERR) ml_push(&n, i, L_TRANS, -3, 0);
+        }
         for (int r = 0; r < m->nreacts; ) {
             int used = 0, k = r;
             while (k < m->nreacts) {
@@ -5106,6 +5124,27 @@ static void draw_mline(int idx, int x, int y, int w) {
         g_round_corners(tx, y, pw, ph, l->len, under);
         break;
     }
+    case L_TRANS: {
+        if (l->off == -1) {
+            const char *src = trans_src(m->id);
+            char lb[48];
+            snprintf(lb, sizeof lb, TR("перевод с %s:"), src && src[0] ? src : "?");
+            g_text(tx, y, lb, tw, C_MUTED, AT_B);
+        } else if (l->off == -2) {
+            g_text(tx, y, TR("перевод..."), tw, C_MUTED, 0);
+        } else if (l->off == -3) {
+            int u = g_text(tx, y, TR("перевод не удался - "), tw, C_MUTED, 0);
+            int w2 = g_text(tx + u, y, TR("Повторить"), tw - u, C_URL, AT_U);
+            hit_add(tx + u, y, w2, 1, A_BTN, B_TRRETRY, l->mi, HV_UL);
+        } else {
+            const char *tt = trans_text(m->id);
+            if (tt) {
+                g_ch(tx, y, '|', C_QUOTE, AT_B);
+                g_textn(tx + 2, y, tt + l->off, (size_t)l->len, tw - 2, C_TEXT, 0);
+            }
+        }
+        break;
+    }
     case L_REACT: {
         int u = 0;
         for (int r = l->off; r < l->off + l->len && r < m->nreacts; r++) {
@@ -5714,6 +5753,10 @@ static int menu_items(int kind, const Message *m, int *ids, const char **names, 
     ids[n] = MI_REPLY; danger[n] = false; names[n++] = TR("Ответить          r");
     if (m && m->author_id == S.me_id) { ids[n] = MI_EDIT; danger[n] = false; names[n++] = TR("Изменить          e"); }
     ids[n] = MI_REACT; danger[n] = false; names[n++] = TR("Добавить реакцию  +");
+    if (m) {                                     /* перевод после реакций: первые пункты меню не сдвигаются */
+        int ts = trans_state(m->id);
+        ids[n] = MI_TRANS; danger[n] = false; names[n++] = ts == TRANS_NONE ? TR("Перевести") : TR("Скрыть перевод");
+    }
 #ifdef MC_WAVE1
 #ifdef MC_RAW
     ids[n] = MI_PIN; danger[n] = false; names[n++] = m && m->pinned ? TR("Открепить сообщение") : TR("Закрепить сообщение");
@@ -5777,8 +5820,8 @@ static void draw_menu(int ax, int ay, int aw, int ah) {
 }
 
 /* ---- экран настроек пользователя (шестерёнка в панели пользователя) ---- */
-static const char *const SET_SEC[] = { "Моя учётная запись", "Конфиденциальность", "Внешний вид", "Голос и видео", "Уведомления", "Горячие клавиши", "Производительность", "Обновления", "Программа" };
-enum { SS_ACC, SS_PRIV, SS_LOOK, SS_VOICE, SS_NOTIF, SS_KEYS, SS_PERF, SS_UPD, SS_APP, NSEC };
+static const char *const SET_SEC[] = { "Моя учётная запись", "Конфиденциальность", "Внешний вид", "Голос и видео", "Уведомления", "Горячие клавиши", "Производительность", "Обновления", "Программа", "Переводчик" };
+enum { SS_ACC, SS_PRIV, SS_LOOK, SS_VOICE, SS_NOTIF, SS_KEYS, SS_PERF, SS_UPD, SS_APP, SS_TRANS, NSEC };
 _Static_assert(sizeof SET_SEC / sizeof *SET_SEC == NSEC, "SET_SEC и SS_* разошлись");
 /* №140/146: устройства ввода/вывода — список читается при входе в «Голос и видео» (не на каждый кадр);
  * тест микрофона открыт только пока открыт этот раздел (ui_tick закрывает при уходе). */
@@ -6331,6 +6374,27 @@ static void draw_settings(int W, int H) {
         }
         break;
     }
+    case SS_TRANS: {
+        AppPrefs *ap = prefs();
+        g_text(x, y, TR("АВТОПЕРЕВОД"), w, C_MUTED, AT_B);
+        g_button(x, y + 1, ap->trauto ? TR("[x] Переводить входящие автоматически") : TR("[ ] Переводить входящие автоматически"),
+                 w, ap->trauto ? 1 : 0, B_TRAUTO);
+        int dr = lg_para(x, y + 2, w, TR("Новые сообщения на другом языке переводятся сами (через переводчик Google)."), C_MUTED, false);
+        if (dr < 1) dr = 1;
+        y += 3 + dr;
+        g_text(x, y, TR("ЦЕЛЕВОЙ ЯЗЫК"), w, C_MUTED, AT_B);
+        int cx = x, cy = y + 1;
+        for (int i = 0; i < TRANS_LANG_COUNT; i++) {
+            char b[96];
+            snprintf(b, sizeof b, "%s %s", ap->trlang == i ? "(o)" : "( )", tr(trans_lang_name(i)));
+            int bl = vw(b) + 4;
+            if (cx > x && cx + bl > x + w) { cx = x; cy++; }
+            cx += g_button(cx, cy, b, x + w - cx, ap->trlang == i ? 1 : 0, B_TRLANG_BASE + i) + 1;
+        }
+        y = cy + 2;
+        lg_para(x, y, w, TR("Перевод делает внешний сервис translate.googleapis.com: текст выбранных сообщений уходит в Google. Без согласия ничего не отправляется."), C_MUTED, false);
+        break;
+    }
     default: {
         HLine *hl;
         int kw, nhl = help_build(w, &hl, &kw);
@@ -6824,8 +6888,9 @@ static u64 lay_hash(int tw) {
     /* U.msg_scroll сюда НЕ входит: листание меняет только окно показа, а сам список
      * строк (U.ml) от прокрутки не зависит. Раньше каждый щелчок колеса пересобирал
      * раскладку всей ленты — это и жгло CPU при быстром листании. */
-    int pf[4] = { prefs()->media, prefs()->stickopt, prefs()->photo, prefs()->chatimg };
+    int pf[6] = { prefs()->media, prefs()->stickopt, prefs()->photo, prefs()->chatimg, prefs()->trlang, prefs()->trauto };
     h = hstep(h, pf, sizeof pf);
+    { int tg = trans_gen(); h = hstep(h, &tg, sizeof tg); }
     bool cbig = chat_img_big();
     h = hstep(h, &cbig, sizeof cbig);
     int cp[2];
@@ -13669,6 +13734,7 @@ static void msg_action(Message *m, int what) {
     if (m->state != MS_SENT && what != MI_COPY) { ui_notice(TR("сообщение ещё не отправлено: можно повторить, отменить или скопировать")); return; }
 #endif
     switch (what) {
+    case MI_TRANS: trans_action(m->id); U.dirty = true; break;
     case MI_REPLY: U.mode = M_REPLY; U.target = m->id; U.focus = F_INPUT; break;
     case MI_EDIT:
         if (m->author_id != S.me_id) { ui_notice(TR("изменять можно только свои сообщения")); return; }
@@ -13797,6 +13863,17 @@ static void button(int id, int x, int y) {
         U.dirty = true;
         return;
     }
+    if (id >= B_TRLANG_BASE && id < B_TRLANG_BASE + TRANS_LANG_COUNT) {   /* переводчик: целевой язык */
+        int nl = id - B_TRLANG_BASE;
+        if (nl != prefs()->trlang) {
+            prefs()->trlang = nl;
+            prefs_save();
+            trans_clear();
+            U.dirty = true;
+            ui_notice("%s: %s", TR("язык перевода"), tr(trans_lang_name(nl)));
+        }
+        return;
+    }
     switch (id) {
     case B_MIC: voice_toggle_mute(); break;
     case B_DEAF: voice_toggle_deaf(); break;
@@ -13870,6 +13947,13 @@ static void button(int id, int x, int y) {
         U.dirty = true;
         ui_notice("%s", TR(prefs()->tabs ? "вкладки каналов включены" : "вкладки каналов выключены"));
         break;
+    case B_TRAUTO:                                   /* переводчик: автоперевод входящих */
+        prefs()->trauto = !prefs()->trauto;
+        prefs_save();
+        U.dirty = true;
+        ui_notice("%s", TR(prefs()->trauto ? "автоперевод включён" : "автоперевод выключен"));
+        break;
+    case B_TRRETRY: if (U.btn_arg >= 0 && U.btn_arg < S.nmsgs) trans_request(S.msgs[U.btn_arg].id); break;
     case B_SAVEPATH: if (s_save_path[0]) open_path_location(s_save_path); break;   /* папка сохранённого файла */
     case B_TM_X: tm_on = false; thread_members_close(); break;
     case B_RAMBAR: show_ram = !show_ram; break;
@@ -15007,6 +15091,7 @@ static void ui_mem_shrink(bool all) {
 }
 void ui_tick(void) {
     i64 now = now_ms();
+    trans_tick();                                /* автоперевод входящих (если включён) */
     if (tab_ov && now >= tab_ov_until) { tab_ov = false; U.dirty = true; }
 #ifdef ASTRA_DIAG
     {   /* диагностика: перебрать каналы и найти сообщение со стикерами (проверка CPU на живых Lottie) */
@@ -15371,12 +15456,14 @@ i64 ui_next_wake(void) {
       if (ad) { ad = now + (ad - wall_ms()); if (ad < t) t = ad; } }
     { i64 rd = rel_act_deadline();
       if (rd) { rd = now + (rd - wall_ms()); if (rd < t) t = rd; } }
+    { i64 tt = trans_next_wake(); if (tt < t) t = tt; }
     return t;
 }
 
 /* Смена аккаунта (main.c): всё состояние прошлой сессии в интерфейсе — прочь. Настройки остаются открытыми;
  * новые серверы/каналы придут с READY, ui_on_ready откроет сохранённый S.open_ch (у нового аккаунта он 0). */
 void ui_account_switched(void) {
+    trans_clear();
     for (int i = 0; i < 16; i++) draft_drop(i);
     buf_wipe(&U.draft);
     in_clear();
@@ -15498,6 +15585,7 @@ void ui_init(void) {
 void ui_shutdown(void) {
     ui_ready = false;
     ui_pend_invite[0] = 0;
+    trans_clear();
     vplay_shutdown();                            /* видео: остановить и стереть всё скачанное */
     ui_mem_shrink(true);                         /* выход: тяжёлые буферы (растры, пул превью) — вон до финала */
     buf_wipe(&LG.user); buf_wipe(&LG.pass); buf_wipe(&LG.code); buf_wipe(&LG.link);
