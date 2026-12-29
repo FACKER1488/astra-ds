@@ -5,17 +5,19 @@
  * Кэш переводов отдельно от Message: msg_id + целевой язык, состояния NONE/LOADING/OK/ERR. Записи
  * вытесняются по давности (LRU), кроме тех, что в полёте; до 4 запросов одновременно, у каждого свой
  * токен — поздний ответ не портит новую запись. Ответ — cJSON-массив: [0] — сегменты перевода
- * ([i][0] — строка), [2] — определённый сервисом язык оригинала. */
+ * ([i][0] — строка), [2] — определённый сервисом язык оригинала.
+ * Автоперевод идёт по видимым в ленте сообщениям (ui.c передаёт их через trans_set_view) и по
+ * последним TR_AUTO_SCAN сообщениям канала (входящие, если лента прокручена вверх). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "mc.h"
 
 #define TR_URL "https://translate.googleapis.com/translate_a/single"
-#define TR_CACHE_MAX 96                         /* записей кэша: ~40 сообщений ленты + запас */
+#define TR_CACHE_MAX 192                        /* записей кэша: видимые (<=128) + свежие (40) + запас */
 #define TR_FLIGHTS 4                            /* запросов в полёте одновременно */
 #define TR_TEXT_MAX 4000                        /* байт исходного текста на запрос */
-#define TR_AUTO_SCAN 40                         /* автоперевод: только последние сообщения канала */
+#define TR_AUTO_SCAN 40                         /* автоперевод: свежие сообщения канала (в дополнение к видимым) */
 #define TR_AUTO_GAP_MS 250                      /* пауза между автозапросами (плюс небольшой разброс до 400 мс) */
 
 /* Названия языков — по-русски (кириллица допустима в подписях, ui_en.h переводит их для EN-интерфейса). */
@@ -63,6 +65,8 @@ static int s_nfl;
 static u32 s_tok;
 static i64 s_auto_next;
 static int s_auto_fail;
+static u64 s_vis[TRANS_VIEW_MAX];                /* видимые сообщения ленты, сверху вниз */
+static int s_nvis;
 
 static TrEnt *ent_find(u64 id) {
     for (int i = 0; i < s_ne; i++) if (s_e[i].id == id) return &s_e[i];
@@ -348,12 +352,20 @@ void trans_msg_drop(u64 msg_id) {
     ent_remove(e);
     s_gen++;
 }
+void trans_set_view(const u64 *ids, int n) {
+    if (n < 0 || !ids) n = 0;
+    if (n > TRANS_VIEW_MAX) n = TRANS_VIEW_MAX;
+    if (n == s_nvis && (n == 0 || !memcmp(s_vis, ids, (size_t)n * sizeof *ids))) return;
+    if (n) memcpy(s_vis, ids, (size_t)n * sizeof *ids);
+    s_nvis = n;
+}
 void trans_clear(void) {
     for (int i = 0; i < s_ne; i++) ent_clear_text(&s_e[i]);
     memset(s_e, 0, sizeof s_e);
     s_ne = 0;
     memset(s_fl, 0, sizeof s_fl);
     s_nfl = 0;
+    s_nvis = 0;
     s_epoch++;
     s_gen++;
     s_auto_next = 0;
@@ -361,32 +373,49 @@ void trans_clear(void) {
 }
 
 /* ---------- автоперевод ---------- */
+/* Индекс сообщения по id: S.msgs отсортирован по возрастанию id (msg_insert). */
+static int msg_index(u64 id) {
+    int lo = 0, hi = S.nmsgs - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        u64 v = S.msgs[mid].id;
+        if (v == id) return mid;
+        if (v < id) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return -1;
+}
+static bool auto_ok(int i, const char *tcode) {
+    const Message *m = &S.msgs[i];
+    if (!m->id || m->author_id == S.me_id || m->state != MS_SENT) return false;
+    const char *s = m->content;
+    if (!s || !s[0] || ent_find(m->id)) return false;
+    if (strchr(s, ATT_MARK)) {
+        Buf q = {0};
+        bool ok = trans_prepare(s, &q) && q.len > 0;
+        const char *det = ok ? trans_detect(q.p) : NULL;
+        bool same = det && !strcmp(det, tcode);
+        buf_free(&q);
+        return det && !same;
+    }
+    const char *det = trans_detect(s);
+    return det && strcmp(det, tcode) != 0;
+}
 static bool auto_candidate(int *out_i) {
     if (!prefs()->trauto || O.demo || O.cli || S.nmsgs <= 0) return false;
     int tl = prefs()->trlang;
     if (tl < 0 || tl >= TRANS_LANG_COUNT) tl = 0;
     const char *tcode = trans_lang_code(tl);
+    /* 1. Видимые в ленте сообщения, сверху вниз (как читает пользователь): после прокрутки
+     * вверх переводятся именно они, а не только последние TR_AUTO_SCAN сообщений канала. */
+    for (int k = 0; k < s_nvis; k++) {
+        int idx = msg_index(s_vis[k]);
+        if (idx >= 0 && auto_ok(idx, tcode)) { *out_i = idx; return true; }
+    }
+    /* 2. Свежие входящие канала — новые первыми (и запас, если лента ещё не отрисована). */
     int lo = S.nmsgs - TR_AUTO_SCAN;
     if (lo < 0) lo = 0;
-    for (int i = S.nmsgs - 1; i >= lo; i--) {
-        const Message *m = &S.msgs[i];
-        if (!m->id || m->author_id == S.me_id || m->state != MS_SENT) continue;
-        const char *s = m->content;
-        if (!s || !s[0] || ent_find(m->id)) continue;
-        if (strchr(s, ATT_MARK)) {
-            Buf q = {0};
-            bool ok = trans_prepare(s, &q) && q.len > 0;
-            const char *det = ok ? trans_detect(q.p) : NULL;
-            bool same = det && !strcmp(det, tcode);
-            buf_free(&q);
-            if (!det || same) continue;
-        } else {
-            const char *det = trans_detect(s);
-            if (!det || !strcmp(det, tcode)) continue;
-        }
-        *out_i = i;
-        return true;
-    }
+    for (int i = S.nmsgs - 1; i >= lo; i--) if (auto_ok(i, tcode)) { *out_i = i; return true; }
     return false;
 }
 void trans_tick(void) {

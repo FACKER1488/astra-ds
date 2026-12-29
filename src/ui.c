@@ -7194,6 +7194,24 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
             for (int i = 0; i < rows; i++) g_bg(cx + cw - 1, feed_top + i, 1, i >= t0 && i < t0 + tl ? C_THUMB : C_SIDE);
         }
     }
+    /* видимые сообщения ленты: автоперевод берёт их (сверху вниз) раньше свежих входящих */
+    if (oc && oc->id == S.open_ch) {
+        u64 vis[TRANS_VIEW_MAX];
+        int nv = 0;
+        if (cn == 0) {
+            for (int ry = 0; ry < rows; ry++) {
+                int v = v_start + ry;
+                if (v < pre || v >= total) continue;
+                int mi = U.ml[v - pre].mi;
+                if (mi < 0 || mi >= S.nmsgs) continue;
+                u64 id = S.msgs[mi].id;
+                if (!id || (nv && vis[nv - 1] == id)) continue;
+                if (nv >= TRANS_VIEW_MAX) break;
+                vis[nv++] = id;
+            }
+        }
+        trans_set_view(nv ? vis : NULL, nv);
+    }
     /* геометрия ленты для листания сдвигом пикселей (render() сверит с прошлым кадром) */
     s_scr_n++;
     if (!panel && cn == 0 && s_scr_n == 1) {

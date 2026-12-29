@@ -538,7 +538,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.1.4"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.1.5"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
@@ -1118,6 +1118,7 @@ int prefs_selftest(void (*check)(bool ok, const char *what));
  * translate.googleapis.com (POST, без заголовков Discord и без куки; кэш отдельно от Message).
  * Состояния записи: NONE (не переведено), LOADING (запрос в полёте), OK, ERR (ошибка/повтор). */
 #define TRANS_LANG_COUNT 13
+#define TRANS_VIEW_MAX 128
 enum { TRANS_NONE, TRANS_LOADING, TRANS_OK, TRANS_ERR };
 int trans_lang_count(void);
 const char *trans_lang_code(int i);              /* "ru", "en", ... */
@@ -1130,6 +1131,7 @@ void trans_action(u64 msg_id);                   /* меню: перевести
 void trans_request(u64 msg_id);                  /* запросить перевод или повторить ошибку */
 void trans_msg_drop(u64 msg_id);                 /* сообщение изменено/удалено */
 void trans_clear(void);                          /* сменили канал/аккаунт/выход */
+void trans_set_view(const u64 *ids, int n);      /* видимые в ленте сообщения (сверху вниз) для автоперевода */
 int trans_gen(void);                             /* номер поколения кэша (для lay_hash) */
 void trans_tick(void);                           /* автоперевод (из ui_tick) */
 i64 trans_next_wake(void);                       /* когда разбудить trans_tick */
