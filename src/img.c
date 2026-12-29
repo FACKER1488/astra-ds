@@ -55,7 +55,7 @@ void gb_cell_px(int *cw, int *ch);
 #define ANIM_IMAGE_BYTES (192u << 10)           /* а одной картинки: отдельно от общего — больше кадров не значит
                                                  * дольше раскадровка Lottie (она дорогая на каждый кадр) */
 #define ANIM_MAX_FRAMES 256                     /* и не больше столько кадров на одну картинку */
-#define GIF_MAX 2                               /* обычных гифок в памяти не больше (жёсткий контроль) */
+#define GIF_MAX 3                               /* обычных гифок в памяти не больше (жёсткий контроль) */
 #define DEC_MAX_DIM 512                         /* предел картинки до масштабирования (клетки) */
 #define DEC_MEM_MAX (1u << 20)                  /* жёсткий предел памяти libjpeg на разбор: прогрессивный 512x256 4:4:4 ~ 0,8 МБ */
 #define DEC_MAX_SCANS 64                        /* прогрессивный JPEG: не больше сканов */
@@ -1006,7 +1006,7 @@ static void lrun_cancel(Ent *e);                /* отмена пошагово
 static int stick_max(void);
 static int gif_count(void);
 static int sticker_count(void);
-static bool anim_room(bool stk);                /* предел вида анимаций: 2 GIF / 3 (6) стикеров */
+static bool anim_room(bool stk);                /* предел вида анимаций: 3 GIF / 4 (8) стикеров */
 static void pa_expire(void);                    /* растровые кадры анимаций: давно не показанные — вон */
 static Ent *anim_lru(const Ent *skip);          /* старейшая невидимая анимация — под вытеснение */
 static bool img_decode_bgra(const u8 *jpg, size_t n, u32 **out, int *ow, int *oh);
@@ -1197,7 +1197,7 @@ static Ent *anim_lru(const Ent *skip) {
  * false — не влезает даже после вытеснения: вызывающий оставляет первый кадр статичным. */
 static bool put_anim(Ent *e, ImgCell *block, int n, u16 *del) {
     if (n < 2 || n > ANIM_MAX_FRAMES || !block || !del) return false;
-    if (!anim_room(e->astk != 0)) {               /* жёсткий предел вида: 2 GIF / 3 (6) стикеров */
+    if (!anim_room(e->astk != 0)) {               /* жёсткий предел вида: 3 GIF / 4 (8) стикеров */
         win_log("img: cell anim limit stk=%d cnt=%d max=%d gif=%d stickers=%d", (int)e->astk,
                 e->astk ? sticker_count() : gif_count(), e->astk ? stick_max() : GIF_MAX,
                 gif_count(), sticker_count());
@@ -2823,14 +2823,14 @@ typedef struct {
     const u32 *curpix;                           /* холст декодера последнего кадра (до следующего вызова) */
     size_t mem;                                  /* сколько байт этот слот занимает в s_pabytes (поток) */
 } PixAnim;
-#define NPANIM 8
+#define NPANIM 12                               /* слоты растровых кадров: 3 гифки + до 8 стикеров */
 #define PANIM_ONE (8u << 20)                    /* байт кадров одной анимации (гифка 352x396: все 14 кадров) */
 #define PANIM_STREAM_ONE (14u << 20)            /* ориентир памяти одной потоковой анимации: файл (до 10 МБ) + декодер + кадр */
 #define PANIM_STREAM_FRAMES 1000                /* кадров в потоковой анимации не больше */
 #define PANIM_CANVAS_MAX (4u << 20)             /* холст потокового APNG/GIF — не больше 1 Мп пикселей */
-#define PANIM_TOTAL (28u << 20)                /* всех вместе: две потоковые гифки (до ~11,6 МБ каждая,
-                                                 * например тяжёлая Klipy на 150%) плюс стикеры; 12 МБ не
-                                                 * хватало — вторая гифка вытесняла первую, и обе замирали */
+#define PANIM_TOTAL (42u << 20)                 /* всех вместе: три потоковые гифки (до ~11,6 МБ каждая,
+                                                 * например тяжёлая Klipy на 150%) плюс стикеры; 28 МБ не
+                                                 * хватало — третья гифка вытесняла первую */
 static PixAnim s_pa[NPANIM];
 static size_t s_pabytes;
 static size_t pa_bytes(const PixAnim *p) { return (size_t)p->n * (size_t)p->w * (size_t)p->h * 4; }
@@ -2857,9 +2857,9 @@ static PixAnim *pa_find(u64 key, int w, int h) {
         if (s_pa[k].frames && s_pa[k].key == key && s_pa[k].w == w && s_pa[k].h == h) return &s_pa[k];
     return NULL;
 }
-/* Место под новую анимацию: не больше 2 гифок и не больше 3 стикеров (6 при «Оптимизации
+/* Место под новую анимацию: не больше 3 гифок и не больше 4 стикеров (8 при «Оптимизации
  * стикера») во всей памяти сразу. Уходит давно не показанная, затем самая старая. */
-static int stick_max(void) { return prefs()->stickopt ? 6 : 3; }
+static int stick_max(void) { return prefs()->stickopt ? 8 : 4; }
 static int gif_count(void) {
     int n = 0;
     for (int k = 0; k < NPANIM; k++) if (s_pa[k].frames && !s_pa[k].stk) n++;
@@ -3044,7 +3044,7 @@ static bool pa_stream_init(Ent *e, int apng) {
                 (unsigned long long)decmem, (unsigned long long)outb);
         goto done;
     }
-    if (!anim_room(stk != 0)) {                  /* жёсткий предел: 2 гифки / 3 (6) стикеров */
+    if (!anim_room(stk != 0)) {                  /* жёсткий предел: 3 гифки / 4 (8) стикеров */
         win_log("img: anim limit stk=%d cnt=%d max=%d gif=%d stickers=%d", stk,
                 stk ? sticker_count() : gif_count(), stk ? stick_max() : GIF_MAX, gif_count(), sticker_count());
         goto done;
@@ -3141,7 +3141,7 @@ static bool pa_decode(Ent *e, bool apng) {
     int cap = (int)(PANIM_ONE / ((size_t)w * (size_t)h * 4));
     if (cap > ANIM_MAX_FRAMES) cap = ANIM_MAX_FRAMES;
     if (cap < 2) return false;
-    if (!anim_room(stk != 0)) {                  /* жёсткий предел: 2 гифки / 3 (6) стикеров */
+    if (!anim_room(stk != 0)) {                  /* жёсткий предел: 3 гифки / 4 (8) стикеров */
         win_log("img: anim limit stk=%d cnt=%d max=%d gif=%d stickers=%d", stk,
                 stk ? sticker_count() : gif_count(), stk ? stick_max() : GIF_MAX, gif_count(), sticker_count());
         return false;
@@ -3363,7 +3363,7 @@ static void dl_finish(CURLcode rc) {
             int cap = (int)(LIVE_PER_BYTES / ((i64)aw * ah * 4));   /* кадры целиком: не больше бюджета */
             if (maxf > cap) maxf = cap;
             if (maxf < 4) maxf = 4;
-            {   /* живые Lottie — тот же предел, что и растровые стикеры: 3 (6 с оптимизацией) */
+            {   /* живые Lottie — тот же предел, что и растровые стикеры: 4 (8 с оптимизацией) */
                 int cnt = sticker_count();
                 if (!anim_room(true)) {
                     win_log("img: lottie limit cnt=%d max=%d -> отказ", cnt, stick_max());
@@ -3833,7 +3833,7 @@ static Ent *lim_ent(Ent *e, u8 stk, u32 gen) {
     s_anbytes += anim_bytes(e);
     return e;
 }
-/* Пределы анимаций в памяти: 2 GIF и 3 стикера (6 с «Оптимизацией стикера») — на все
+/* Пределы анимаций в памяти: 3 GIF и 4 стикера (8 с «Оптимизацией стикера») — на все
  * пути сразу: растровые PixAnim, клеточные Ent.anim и живые Lottie. Раньше клеточные
  * не считались вовсе, поэтому лента держала сколько угодно гифок и стикеров. */
 int img_limits_selftest(void (*check)(bool ok, const char *what)) {
@@ -3852,29 +3852,32 @@ int img_limits_selftest(void (*check)(bool ok, const char *what)) {
     Ent *g2 = lim_ent(&s_e[2], 0, s_gen);
     bool ok = g0 && g1 && g2 && gif_count() == 3 && sticker_count() == 0;
     check(ok, "анимации: клеточные GIF входят в общий счёт (3 -> 3)");
-    /* дальше — рабочий случай: предел 2, одна гифка ушла с экрана */
+    /* дальше — рабочий случай: предел 3, одна гифка ушла с экрана */
     for (int i = 0; i < NENT; i++) ent_free(&s_e[i]);
     g0 = lim_ent(&s_e[0], 0, s_gen);
     g1 = lim_ent(&s_e[1], 0, s_gen);
-    check(g0 && g1 && gif_count() == 2 && !anim_room(false),
-          "анимации: две видимые GIF — предел, третья не запускается");
-    if (g1) g1->gen = s_gen - 1;
-    bool ev = g1 && anim_room(false) && gif_count() == 1 && !g1->anim;
+    g2 = lim_ent(&s_e[2], 0, s_gen);
+    check(g0 && g1 && g2 && gif_count() == 3 && !anim_room(false),
+          "анимации: три видимые GIF — предел, четвёртая не запускается");
+    if (g2) g2->gen = s_gen - 1;
+    bool ev = g2 && anim_room(false) && gif_count() == 2 && !g2->anim;
     check(ev, "анимации: невидимая GIF вытеснена, место освободилось");
-    g1 = lim_ent(&s_e[1], 0, s_gen);            /* вернуть вторую гифку: снова 2 */
+    g2 = lim_ent(&s_e[2], 0, s_gen);            /* вернуть третью гифку: снова 3 */
     Ent *s0 = lim_ent(&s_e[10], 1, s_gen);
     Ent *s1 = lim_ent(&s_e[11], 1, s_gen);
     Ent *s2 = lim_ent(&s_e[12], 1, s_gen);
-    ok = s0 && s1 && s2 && sticker_count() == 3 && gif_count() == 2;
-    check(ok, "анимации: стикеры считаются отдельно от GIF");
-    check(!anim_room(true), "анимации: 3 стикера - предел без «Оптимизации стикера»");
-    prefs()->stickopt = 1;
-    bool room6 = anim_room(true) && sticker_count() == 3;
     Ent *s3 = lim_ent(&s_e[13], 1, s_gen);
+    ok = s0 && s1 && s2 && s3 && sticker_count() == 4 && gif_count() == 3;
+    check(ok, "анимации: стикеры считаются отдельно от GIF");
+    check(!anim_room(true), "анимации: 4 стикера - предел без «Оптимизации стикера»");
+    prefs()->stickopt = 1;
+    bool room8 = anim_room(true) && sticker_count() == 4;
     Ent *s4 = lim_ent(&s_e[14], 1, s_gen);
     Ent *s5 = lim_ent(&s_e[15], 1, s_gen);
-    ok = s3 && s4 && s5 && sticker_count() == 6 && !anim_room(true);
-    check(room6 && ok, "анимации: оптимизация стикера - до 6, седьмой не запускается");
+    Ent *s6 = lim_ent(&s_e[16], 1, s_gen);
+    Ent *s7 = lim_ent(&s_e[17], 1, s_gen);
+    ok = s4 && s5 && s6 && s7 && sticker_count() == 8 && !anim_room(true);
+    check(room8 && ok, "анимации: оптимизация стикера - до 8, девятый не запускается");
     {   /* точка входа клеточных кадров: сверх предела put_anim отказывает */
         Ent *t = &s_e[20];
         ent_free(t);
@@ -3885,7 +3888,7 @@ int img_limits_selftest(void (*check)(bool ok, const char *what)) {
         ImgCell *blk = calloc(2 * 4 * 4, sizeof(ImgCell));
         u16 *del = calloc(2, sizeof(u16));
         bool no = blk && del && !put_anim(t, blk, 2, del) && !t->anim;
-        check(no, "анимации: put_anim не принимает третью GIF при двух в памяти");
+        check(no, "анимации: put_anim не принимает четвёртую GIF при трёх в памяти");
         free(blk);
         free(del);
     }

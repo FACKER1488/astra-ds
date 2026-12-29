@@ -543,7 +543,6 @@ static void loop_once(i64 deadline) {
     l4 = lp ? now_ms() : 0;
     if (O.cli) cli_tick(); else ui_tick();
     relogin_step();                             /* токен отозван — окно входа, без выхода (окно/терминал) */
-    relogin_step();                             /* токен отозван — окно входа, без выхода (окно/терминал) */
     l5 = lp ? now_ms() : 0;
     if (lp) {
         static i64 la, lb, lc, ld, le, llog, lmax; static int ln;
