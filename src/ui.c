@@ -3110,6 +3110,13 @@ static void draw_iv(int W, int H) {
  * тем же растром окна, что и просмотр картинок (giv_*). Скачивание — только сейчас, по щелчку. */
 static int vp_bar_x0, vp_bar_w;                  /* геометрия полосы для щелчка-перехода (кадр = клик) */
 static i64 vp_bar_dur;
+static u32 *vp_vbuf;                             /* буфер кадра плеера (один на окно): вон при закрытии плеера и
+                                                  * при скрытии окна — в трее кадр не нужен, не держим 6+ МБ */
+static size_t vp_vbcap;                          /* ёмкость в пикселях */
+static void vp_vbuf_free(void) {
+    if (vp_vbuf) { wipe(vp_vbuf, vp_vbcap * 4); free(vp_vbuf); vp_vbuf = NULL; }
+    vp_vbcap = 0;
+}
 static void draw_vp(int W, int H) {
     const VPlayState *vs = vplay_state();
     if (!vs->on) return;
@@ -3138,20 +3145,18 @@ static void draw_vp(int W, int H) {
         while (ah > 2 && (long long)aw * cwp * ah * chp > (long long)BG_AREA_PX) { aw = aw * 7 / 8; ah = ah * 7 / 8; }
         int pw = 0, ph = 0;
         giv_px_size(aw, ah, &pw, &ph);
-        static u32 *vbuf;                        /* буфер кадра — тот же приём, что у IV.bbuf */
-        static size_t vbcap;
         size_t need = (size_t)pw * (size_t)ph;
-        if (need > vbcap) {
-            if (vbuf) { wipe(vbuf, vbcap); free(vbuf); vbuf = NULL; }
-            vbuf = xmalloc(need * 4);
-            vbcap = need;
+        if (need > vp_vbcap) {
+            if (vp_vbuf) { wipe(vp_vbuf, vp_vbcap * 4); free(vp_vbuf); vp_vbuf = NULL; }
+            vp_vbuf = xmalloc(need * 4);
+            vp_vbcap = need;
         }
         vplay_area(pw, ph, C_IVBG);
         bool ready = (vs->phase == VP_PLAY || vs->phase == VP_PAUSE || vs->phase == VP_DONE) &&
-                     vplay_frame(vbuf, pw, ph, C_IVBG);
+                     vplay_frame(vp_vbuf, pw, ph, C_IVBG);
         if (ready) {
             giv_area(ax, ay, aw, ah);
-            giv_put(vbuf, pw, ph);
+            giv_put(vp_vbuf, pw, ph);
             hit_add(ax, ay, aw, ah, A_BTN, B_VP_AREA, 0, HV_MSG);   /* по кадру — пауза/продолжить */
         } else {
             giv_area(0, 0, 0, 0);                /* кадра нет: клетки видны, слой не слать */
@@ -14354,7 +14359,7 @@ static void mouse(const Key *k) {
         const Hit *vh = hit_item(k->x, k->y);
         if (k->button == 4 || k->button == 5) { vplay_vol_step(k->button == 4 ? 10 : -10); U.dirty = true; return; }
         if (k->button != 1 || !vh) return;
-        if (vh->act == A_BTN && vh->sub == B_VP_X) vplay_close();
+        if (vh->act == A_BTN && vh->sub == B_VP_X) { vplay_close(); vp_vbuf_free(); }
         else if (vh->act == A_BTN && vh->sub == B_VP_AREA) vplay_toggle();
         else if (vh->act == A_BTN && vh->sub == B_VP_VDN) { vplay_vol_step(-10); U.dirty = true; }
         else if (vh->act == A_BTN && vh->sub == B_VP_VUP) { vplay_vol_step(10); U.dirty = true; }
@@ -14662,7 +14667,7 @@ static void handle_key(const Key *k) {
     if (AVB.uid) { if (k->code == K_ESC || k->code == K_ENTER) avb_close(); U.dirty = true; return; }   /* №101 */
     if (vplay_state()->on && !U.help && !U.settings) {   /* видео-плеер: Esc, Space/Enter, Left/Right, -/+, M, S */
         U.dirty = true;
-        if (k->code == K_ESC) vplay_close();
+        if (k->code == K_ESC) { vplay_close(); vp_vbuf_free(); }
         else if (k->code == K_LEFT) vplay_seek(-10000);
         else if (k->code == K_RIGHT) vplay_seek(10000);
         else if (k->code == K_UP) vplay_vol_step(10);
@@ -15098,6 +15103,8 @@ static void ui_mem_shrink(bool all) {
     if (all) {
         if (IV.on) iv_close();
         if (AVB.uid) avb_close();
+        vp_vbuf_free();                          /* кадр плеера (если окно скрыли с открытым плеером) */
+        giv_drop();                              /* растр слоя окна: кадр плеера/просмотра мог остаться */
     }
     img_mem_free(all);
 #ifdef ASTRA_VIDEO

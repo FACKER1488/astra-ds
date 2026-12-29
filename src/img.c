@@ -3274,7 +3274,7 @@ int img_anim_bgra(const char *url, int aw, int ah, u32 bar, u32 *dst) {
         }
         e->panim = stk ? 2 : 1;
         e->gen = s_gen;
-        if (e->state == ST_READY) { e->state = ST_WANT; e->seen_at = now_ms(); }   /* кадры вытеснены — заново */
+        if (e->state == ST_READY) { ent_set(e, ST_WANT); e->seen_at = now_ms(); }   /* кадры вытеснены — заново */
         return IMG_BG_NONE;
     }
     p->gen = s_gen;
