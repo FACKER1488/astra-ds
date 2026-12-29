@@ -6861,8 +6861,26 @@ static void typers_text(char *b, size_t bn) {
 static int s_ml_n;
 static u64 s_ml_hash;
 static u64 hstep(u64 h, const void *p, size_t n) {
+    /* Блочный 64-битный микс: по 8 байт за шаг вместо побайтового FNV — lay_hash
+     * зовётся каждый кадр и хеширует все Message/User целиком. */
     const u8 *b = (const u8 *)p;
-    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;   /* FNV-1a 64 */
+    h ^= (u64)n + 0x9E3779B97F4A7C15ull;
+    h *= 0x9E3779B185EBCA87ull;
+    while (n >= 8) {
+        u64 w;
+        memcpy(&w, b, 8);
+        h ^= w;
+        h = (h << 27 | h >> 37) * 0xC2B2AE3D27D4EB4Full;
+        b += 8;
+        n -= 8;
+    }
+    if (n) {
+        u64 t = 0;
+        memcpy(&t, b, n);
+        h ^= t;
+        h *= 0x9E3779B185EBCA87ull;
+        h = h << 31 | h >> 33;
+    }
     return h;
 }
 static u64 lay_hash(int tw) {

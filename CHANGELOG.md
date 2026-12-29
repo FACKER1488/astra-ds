@@ -1,5 +1,18 @@
 # Changelog - форк FACKER1488/astra-ds (Astra DS Video)
 
+## 1.1.3 (Beta) - оптимизация ОЗУ и ЦП 29.12.2026
+
+- **Меньше лишней работы в горячих путях загрузок, кэша картинок и раскладки ленты.**
+  - `img.c`: занятые записи `s_e[192]` отмечены битовой картой `s_act` (3 × 64 бита) и счётчиками `s_nact`/`s_want_n`; смена состояния `state` идёт только через `ent_set`, поиск свободной записи — через `__builtin_ctzll(~s_act[w])`, обходы записей (`kept_lru`, `kept_bytes`, `find`, `find_bg`, `anim_lru`, `bg_lru`, `bg_img_lru`, `av_bg_lru`, `live_total`, `live_make_room`, `live_deadline`, `live_tick`, `anim_tick`, `anim_deadline`, `dl_start`, `anim_room`, `gif_count`, `sticker_count`, `img_frame`, `img_expire`, `img_expire_deadline`, `img_bg_inval`, `img_anim_seq` и др.) идут только по занятым (`FOR_ACT`); `dl_start` сразу выходит при `s_want_n == 0`; `img_forget` и `ent_free` держат карту и счётчики в согласии.
+  - `img.c`: класс URL (`heavy_url`, `dl_heavy`, `.json`) считается один раз при установке/смене `url` и кэшируется в `Ent.ufl` (`url_flags`/`ent_url_cache`/`ent_flags`); `is_heavy`, `dl_write`, `dl_finish` больше не вызывают `strstr` на каждом write/опросе.
+  - `img.c`: `DlSlot` кэширует предел ответа `lim` и признак `heavy` (посчитаны в `dl_start`); `dl_write` при первой записи берёт `Content-Length` и выделяет под ответ ровно `cl` байт (в пределах `lim`) вместо роста до степени двойки с лишним `wipe`/`memcpy`.
+  - `img.c`: `pa_decode` (непотоковые GIF/APNG) сначала считает кадры, затем выделяет ровно `want = ceil(total / stride)` кадров (не больше `cap`), бюджет `s_pabytes` и `pa_slot` считаются по факту; раньше под анимацию резервировался весь `PANIM_ONE` (8 МБ) с последующей поправкой.
+  - `ui.c`: `hstep`/`lay_hash` переведены с побайтового FNV-1a на блочный 64-битный микс (по 8 байт + хвост с длиной) — `lay_hash` зовётся каждый кадр и хеширует все `Message`/`User`.
+  - `img.c`: `img_limits_selftest` (в `--imgtest`) дополнен проверками согласованности битовой карты и счётчиков с `state`, кэша класса URL и его сброса при смене адреса, а также очистки карты после `ent_free`.
+  - Лимиты памяти и анимаций 1.1.2 не менялись (`GIF_MAX` 3, `stick_max()` 4/8, `NPANIM` 12, `PANIM_TOTAL` 42 МБ, `PANIM_ONE` 8 МБ); поведение, интерфейс, звук, демо, GIF, стикеры, аватары, лента и превью камеры не затронуты.
+- **Проверки:** `--imgtest` - 13 ok, 0 FAIL; `--selftest` (`ST_SKIP_LEAK=1`, с тестовым манифестом 1.1.4) - 731 ok, 0 FAIL, 0 ДЕФЕКТ; демо `--shot` — частная память до ~2,7 МБ (2,70 МБ), все BMP побайтово совпали с 1.1.2 (SHA256 `f058cb5004fd8359` / `e2288a7557464447`), профили `run_prof.py`/`run_perf_keys.py` — без заметных изменений (`loop: rend=0 wait=380/750 inp=0 svc=0 tick=0` и `wait=54/110 dl=14/10`). Классический интерфейс (opencode выключен) не менялся; живой аккаунт не затрагивался.
+- **Версия:** `1.1.3 (Beta)` (`ASTRA_VERSION` = `1.1.3`).
+
 ## 1.1.2 (Beta) - лимиты анимаций в памяти 29.12.2026
 
 - **Больше гифок и стикеров в памяти одновременно (лимит кэша анимаций 28 → 42 МБ).**

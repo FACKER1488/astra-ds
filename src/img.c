@@ -986,11 +986,45 @@ typedef struct {
     u8 panim;                                   /* эта загрузка — растровые кадры анимации (APNG/GIF для слота) */
     u8 astk;                                    /* клеточные кадры: 1 — стикер (общий предел 3/6), 0 — GIF */
     u8 txt;                                     /* эта загрузка — текстовое вложение (превью первых КБ) */
+    u8 ufl;                                     /* кэш класса url: биты UF_* (см. url_flags) */
     u32 *fit_dst; int fit_dw, fit_dh; u32 fit_bar;   /* последний вписанный кадр (K_BG): тот же запрос — без пересборки */
     u8 fit_noup;                                /* тот кадр вписан с no_up (мелкие — натуральный размер) */
     int fit_zoom, fit_px, fit_py;               /* тот кадр: масштаб (проценты вписанного) и панорама */
 } Ent;
 static Ent s_e[NENT];
+#define ACT_WORDS ((NENT + 63) / 64)
+static u64 s_act[ACT_WORDS];                    /* занятые записи s_e: бит i — state != ST_FREE */
+static int s_nact;                              /* сколько занято (count_used без обхода) */
+static int s_want_n;                            /* сколько ждёт загрузки (state == ST_WANT) */
+/* Единственная точка смены state: держит битовую карту и счётчики в согласии. */
+static void ent_set(Ent *e, u8 st) {
+    u8 old = e->state;
+    if (old != st) {
+        if (old == ST_WANT) s_want_n--;
+        if (st == ST_WANT) s_want_n++;
+    }
+    int i = (int)(e - s_e);
+    u64 m = 1ull << (i & 63);
+    if (st == ST_FREE) {
+        if (s_act[i >> 6] & m) { s_act[i >> 6] &= ~m; s_nact--; }
+    } else if (!(s_act[i >> 6] & m)) {
+        s_act[i >> 6] |= m;
+        s_nact++;
+    }
+    e->state = st;
+}
+static Ent *free_ent(void) {
+    for (int w = 0; w < ACT_WORDS; w++) {
+        u64 inv = ~s_act[w];
+        if (w == ACT_WORDS - 1 && (NENT & 63)) inv &= (1ull << (NENT & 63)) - 1;
+        if (inv) return &s_e[(w << 6) + __builtin_ctzll(inv)];
+    }
+    return NULL;
+}
+#define FOR_ACT(e) \
+    for (int _aw = 0; _aw < ACT_WORDS; _aw++) \
+        for (u64 _ab = s_act[_aw]; _ab; _ab &= _ab - 1) \
+            for (Ent *e = &s_e[(_aw << 6) + __builtin_ctzll(_ab)], *_ae = e; _ae; _ae = NULL)
 static bool s_on, s_frames;
 static u32 s_gen;
 static size_t s_bytes;
@@ -1036,14 +1070,11 @@ static void ent_free(Ent *e) {
     if (e->adel) { wipe(e->adel, (size_t)e->animn * sizeof(u16)); free(e->adel); }
     if (e->pix) { size_t nb = ent_bytes(e); s_bgbytes -= nb; wipe(e->pix, nb); free(e->pix); fr += nb; }
     free(e->url);
+    ent_set(e, ST_FREE);
     memset(e, 0, sizeof *e);
     mem_trim_note(fr);                           /* крупные растры/кадры — вернуть системе (mem_trim_tick) */
 }
-static int count_used(void) {
-    int n = 0;
-    for (int i = 0; i < NENT; i++) if (s_e[i].state != ST_FREE) n++;
-    return n;
-}
+static int count_used(void) { return s_nact; }
 static void fail_add(u64 key, i64 until) {
     for (int i = 0; i < NFAIL; i++) if (s_fail[i].key == key) { s_fail[i].until = until; return; }
     s_fail[s_nfail].key = key;
@@ -1075,14 +1106,34 @@ static void heavy_add_ent(Ent *e, u64 key) {
 static bool heavy_url(const char *u) {
     return u && (strstr(u, "format=gif") || (strstr(u, "/stickers/") && (strstr(u, ".png") || strstr(u, ".json"))));
 }
-static size_t anim_dl_max(const char *u) {
-    if (!prefs()->stickheavy) return GIF_DL_MAX;
-    return u && strstr(u, ".json") ? LOTTIE_DL_MAX : HEAVY_DL_MAX;
+/* Тяжёлая загрузка (GIF/Lottie: файл нужен целиком) — отдельный предел одновременности. */
+static bool dl_heavy(const char *u) {
+    return u && (strstr(u, "format=gif") || strstr(u, ".json") != NULL ||
+                 (strstr(u, "/stickers/") && strstr(u, ".png")));
 }
-/* Предел ответа CDN по классу запроса: BGRA-растр — BG_DL_MAX; тяжёлая анимация — anim_dl_max; прочее — DL_MAX. */
-static size_t dl_cap(const char *u, int kind) {
-    if (kind == K_BG) return heavy_url(u) ? anim_dl_max(u) : BG_DL_MAX;
-    return dl_heavy(u) ? (heavy_url(u) ? anim_dl_max(u) : GIF_DL_MAX) : DL_MAX;
+enum { UF_VALID = 1, UF_HURL = 2, UF_DHEAVY = 4, UF_JSON = 8 };
+/* Класс адреса считается один раз при установке/смене url, а не в каждом write/scan. */
+static u8 url_flags(const char *u) {
+    u8 f = UF_VALID;
+    if (heavy_url(u)) f |= UF_HURL;
+    if (dl_heavy(u)) f |= UF_DHEAVY;
+    if (u && strstr(u, ".json")) f |= UF_JSON;
+    return f;
+}
+static u8 ent_flags(const Ent *e) {
+    if (e->ufl & UF_VALID) return e->ufl;
+    return url_flags(e->url);                    /* временные Ent в тестах и до want */
+}
+static void ent_url_cache(Ent *e) { e->ufl = url_flags(e->url); }
+static size_t ent_anim_dl_max(const Ent *e) {
+    if (!prefs()->stickheavy) return GIF_DL_MAX;
+    return (ent_flags(e) & UF_JSON) ? LOTTIE_DL_MAX : HEAVY_DL_MAX;
+}
+/* Предел ответа CDN по классу запроса: BGRA-растр — BG_DL_MAX; тяжёлая анимация — ent_anim_dl_max; прочее — DL_MAX. */
+static size_t ent_dl_cap(const Ent *e) {
+    u8 f = ent_flags(e);
+    if (e->kind == K_BG) return (f & UF_HURL) ? ent_anim_dl_max(e) : BG_DL_MAX;
+    return (f & UF_DHEAVY) ? ((f & UF_HURL) ? ent_anim_dl_max(e) : GIF_DL_MAX) : DL_MAX;
 }
 /* Переключатель настройки: забыть отметки «тяжёлая» и паузу таких загрузок — интерфейс переспросит их. */
 void img_heavy_reset(void) {
@@ -1101,7 +1152,7 @@ static bool failed_recently(u64 key) {
 static void fail_rearm(Ent *e) {
     if (e->state != ST_FAIL || failed_recently(e->key) || !e->url) return;
     if (e->kind != K_AV && !e->av) return;
-    e->state = ST_WANT;
+    ent_set(e, ST_WANT);
     e->gen = s_gen;
     e->seen_at = e->shown_at = now_ms();
 }
@@ -1109,32 +1160,30 @@ static void fail_rearm(Ent *e) {
 /* Аватар, ушедший с экрана (не запрошен в этом кадре), которого дольше всех не показывали; NULL — нет. */
 static Ent *kept_lru(void) {
     Ent *o = NULL;
-    for (int i = 0; i < NENT; i++) {
-        Ent *e = &s_e[i];
+    FOR_ACT(e)
         if (e->state == ST_READY && e->kind == K_AV && e->gen != s_gen && (!o || (int32_t)(e->gen - o->gen) < 0)) o = e;
-    }
     return o;
 }
 static size_t kept_bytes(void) {
     size_t n = 0;
-    for (int i = 0; i < NENT; i++)
-        if (s_e[i].state == ST_READY && s_e[i].kind == K_AV && s_e[i].gen != s_gen) n += ent_bytes(&s_e[i]);
+    FOR_ACT(e)
+        if (e->state == ST_READY && e->kind == K_AV && e->gen != s_gen) n += ent_bytes(e);
     return n;
 }
 static Ent *find(u64 key, int kind, int w, int h) {
-    for (int i = 0; i < NENT; i++)
-        if (s_e[i].state != ST_FREE && s_e[i].key == key && s_e[i].kind == kind && s_e[i].w == w && s_e[i].h == h) {
-            if (s_e[i].state == ST_FAIL) fail_rearm(&s_e[i]);   /* пауза вышла — качаем снова, не дожидаясь прокрутки */
-            return &s_e[i];
+    FOR_ACT(e)
+        if (e->key == key && e->kind == kind && e->w == w && e->h == h) {
+            if (e->state == ST_FAIL) fail_rearm(e);   /* пауза вышла — качаем снова, не дожидаясь прокрутки */
+            return e;
         }
     return NULL;
 }
 /* K_BG: пришедший размер может отличаться от запрошенного (прокси/CDN не обязан точно) — ищем по ключу. */
 static Ent *find_bg(u64 key) {
-    for (int i = 0; i < NENT; i++)
-        if (s_e[i].state != ST_FREE && s_e[i].key == key && s_e[i].kind == K_BG) {
-            if (s_e[i].state == ST_FAIL) fail_rearm(&s_e[i]);   /* пауза вышла — качаем снова, не дожидаясь прокрутки */
-            return &s_e[i];
+    FOR_ACT(e)
+        if (e->key == key && e->kind == K_BG) {
+            if (e->state == ST_FAIL) fail_rearm(e);   /* пауза вышла — качаем снова, не дожидаясь прокрутки */
+            return e;
         }
     return NULL;
 }
@@ -1143,8 +1192,7 @@ static Ent *want(u64 key, int kind, int w, int h, const char *url, int maxf) {
         static i64 lt; if (now_ms() - lt >= 1000) { lt = now_ms(); win_log("img: want %llx kind=%d %dx%d -> fail pause", (unsigned long long)key, kind, w, h); }
         return NULL;
     }
-    Ent *e = NULL;
-    for (int i = 0; i < NENT && !e; i++) if (s_e[i].state == ST_FREE) e = &s_e[i];
+    Ent *e = free_ent();
     if (!e && (e = kept_lru()) != NULL) ent_free(e);   /* место видимому — за счёт аватара вне экрана */
     if (!e && (e = anim_lru(NULL)) != NULL) ent_free(e);   /* и за счёт давней анимации вне экрана */
     if (!e) {
@@ -1155,11 +1203,12 @@ static Ent *want(u64 key, int kind, int w, int h, const char *url, int maxf) {
     e->maxf = (u8)(maxf > 0 && maxf < 255 ? maxf : 0);   /* предел кадров (стикер под слоем: статичный) */
     e->av = (u8)(strncmp(url, "https://cdn.discordapp.com/avatars/", 35) == 0);   /* K_BG: растр аватара — свой лимит */
     e->orig = 0;
-    e->state = ST_WANT;
     e->gen = s_gen;
     e->seen_at = now_ms();
     e->shown_at = e->seen_at;
     e->url = xstrdup(url);
+    ent_url_cache(e);
+    ent_set(e, ST_WANT);
     return e;
 }
 /* Готовые клетки -> в кадр (cells переходят во владение модуля). Сверх FRAME_MAX_BYTES не держим:
@@ -1173,23 +1222,22 @@ static void put_ready(Ent *e, ImgCell *cells) {
                 (unsigned long long)need, (unsigned long long)s_bytes);
         wipe(cells, need);
         free(cells);
-        e->state = ST_FAIL;
+        ent_set(e, ST_FAIL);
         fail_add(e->key, now_ms() + 30000);     /* тесно: rearm не штормом, а через 30 с (url сохранён) */
         return;
     }
     free(e->url);
     e->url = NULL;
+    ent_url_cache(e);
     e->cells = cells;
     s_bytes += need;
-    e->state = ST_READY;
+    ent_set(e, ST_READY);
 }
 /* Старейший невидимый кадр анимации (GIF/стикер ушёл с экрана) — под вытеснение. */
 static Ent *anim_lru(const Ent *skip) {
     Ent *o = NULL;
-    for (int i = 0; i < NENT; i++) {
-        Ent *e = &s_e[i];
+    FOR_ACT(e)
         if (e != skip && e->state == ST_READY && e->anim && e->gen != s_gen && (!o || (int32_t)(e->gen - o->gen) < 0)) o = e;
-    }
     return o;
 }
 /* Кадры анимации -> в кадр (block и adel переходят во владение модуля). Свой бюджет ANIM_MAX_BYTES
@@ -1208,58 +1256,51 @@ static bool put_anim(Ent *e, ImgCell *block, int n, u16 *del) {
     if (s_anbytes + need > ANIM_MAX_BYTES) return false;
     free(e->url);
     e->url = NULL;
+    ent_url_cache(e);
     e->anim = block;
     e->adel = del;
     e->animn = (u16)n;
     e->animi = 0;
     e->anim_t = now_ms() + del[0];
     s_anbytes += need;
-    e->state = ST_READY;
+    ent_set(e, ST_READY);
     return true;
 }
 /* K_BG: аватар/значок клеток не трогаем; вытесняем самый старый невидимый растр. */
 static Ent *bg_lru(void) {
     Ent *o = NULL;
-    for (int i = 0; i < NENT; i++) {
-        Ent *e = &s_e[i];
+    FOR_ACT(e)
         if (e->state == ST_READY && e->kind == K_BG && e->gen != s_gen && (!o || (int32_t)(e->gen - o->gen) < 0)) o = e;
-    }
     return o;
 }
 /* Лимит растров картинок (не аватаров): не больше BG_KEEP_N — старейший невидимый выгружается. */
 static int bg_img_n(void) {
     int n = 0;
-    for (int i = 0; i < NENT; i++)
-        if (s_e[i].state == ST_READY && s_e[i].kind == K_BG && !s_e[i].av && (s_e[i].pix || s_e[i].lrun)) n++;
+    FOR_ACT(e)
+        if (e->state == ST_READY && e->kind == K_BG && !e->av && (e->pix || e->lrun)) n++;
     return n;
 }
 static Ent *bg_img_lru(const Ent *skip) {
     Ent *o = NULL;
-    for (int i = 0; i < NENT; i++) {
-        Ent *e = &s_e[i];
+    FOR_ACT(e)
         if (e != skip && e->state == ST_READY && e->kind == K_BG && !e->av && (e->pix || e->lrun) &&
             e->gen != s_gen && (!o || (int32_t)(e->gen - o->gen) < 0)) o = e;
-    }
     return o;
 }
 /* Лимит растров аватаров: счёт AV_BG_N и байты AV_BG_BYTES — старейший невидимый выгружается. */
 static int av_bg_n(size_t *bytes) {
     int n = 0;
     size_t b = 0;
-    for (int i = 0; i < NENT; i++) {
-        const Ent *e = &s_e[i];
+    FOR_ACT(e)
         if (e->state == ST_READY && e->kind == K_BG && e->av && e->pix) { n++; b += ent_bytes(e); }
-    }
     if (bytes) *bytes = b;
     return n;
 }
 static Ent *av_bg_lru(const Ent *skip) {
     Ent *o = NULL;
-    for (int i = 0; i < NENT; i++) {
-        Ent *e = &s_e[i];
+    FOR_ACT(e)
         if (e != skip && e->state == ST_READY && e->kind == K_BG && e->av && e->pix &&
             e->gen != s_gen && (!o || (int32_t)(e->gen - o->gen) < 0)) o = e;
-    }
     return o;
 }
 static void put_ready_pix(Ent *e, u32 *pix) {
@@ -1268,16 +1309,17 @@ static void put_ready_pix(Ent *e, u32 *pix) {
     if (s_bgbytes + need > BG_KEEP_BYTES) {
         wipe(pix, need);
         free(pix);
-        e->state = ST_FAIL;
+        ent_set(e, ST_FAIL);
         fail_add(e->key, now_ms() + 30000);     /* тесно: rearm не штормом, а через 30 с (url сохранён) */
         return;
     }
     free(e->url);
     e->url = NULL;
+    ent_url_cache(e);
     e->pix = pix;
     s_bgbytes += need;
     e->shown_at = now_ms();                     /* растр готов: окно 2-3 мин даже без нового показа */
-    e->state = ST_READY;
+    ent_set(e, ST_READY);
     if (!e->av) {                               /* картинки: LRU — не больше BG_KEEP_N растров */
         while (bg_img_n() > BG_KEEP_N) {
             Ent *k = bg_img_lru(e);
@@ -1315,8 +1357,7 @@ void img_enable(bool on) { if (!on) img_forget(); s_on = on; win_log("img: enabl
 void img_expire(void) {
     if (!s_frames) return;
     i64 now = now_ms();
-    for (int i = 0; i < NENT; i++) {
-        Ent *e = &s_e[i];
+    FOR_ACT(e) {
         if (e->state != ST_READY || e->kind != K_BG || e->gen == s_gen) continue;
         if (!e->pix && !e->lrun) continue;
         if (now - e->shown_at >= BG_KEEP_MS) ent_free(e);
@@ -1326,8 +1367,7 @@ void img_expire(void) {
 i64 img_expire_deadline(void) {
     if (!s_frames) return INT64_MAX;
     i64 t = INT64_MAX;
-    for (int i = 0; i < NENT; i++) {
-        const Ent *e = &s_e[i];
+    FOR_ACT(e) {
         if (e->state != ST_READY || e->kind != K_BG || e->gen == s_gen) continue;
         if (!e->pix && !e->lrun) continue;
         if (e->shown_at + BG_KEEP_MS < t) t = e->shown_at + BG_KEEP_MS;
@@ -1338,17 +1378,17 @@ i64 img_expire_deadline(void) {
 void img_frame(void) {
     if (s_frames) {
         i64 now = now_ms();
-        for (int i = 0; i < NENT; i++) {
-            if (s_e[i].state == ST_WANT && s_e[i].seen_at > now) s_e[i].gen = s_gen;   /* отложена: ждёт раскадровки Lottie, не терять */
-            bool keep = s_e[i].state == ST_READY && (s_e[i].kind == K_AV || s_e[i].kind == K_BG || s_e[i].anim);
-            if (!keep && s_e[i].kind == K_BG && s_e[i].state == ST_LOAD) keep = true;
+        FOR_ACT(e) {
+            if (e->state == ST_WANT && e->seen_at > now) e->gen = s_gen;   /* отложена: ждёт раскадровки Lottie, не терять */
+            bool keep = e->state == ST_READY && (e->kind == K_AV || e->kind == K_BG || e->anim);
+            if (!keep && e->kind == K_BG && e->state == ST_LOAD) keep = true;
             /* растровые кадры (Lottie live, APNG/GIF) просят не каждый кадр: слой мелкой сетки
              * пересылается только при изменении. Даём записи дожить до конца загрузки, иначе
              * она создаётся и выбрасывается по кругу и картинка никогда не начнёт качаться. */
-            if (!keep && (s_e[i].lrp || s_e[i].panim) && s_e[i].state == ST_WANT &&
-                now - s_e[i].seen_at < 5000) { keep = true; s_e[i].gen = s_gen; }   /* и пусть качается */
-            if (s_e[i].state != ST_FREE && s_e[i].gen != s_gen && !s_e[i].busy && !keep)
-                ent_free(&s_e[i]);
+            if (!keep && (e->lrp || e->panim) && e->state == ST_WANT &&
+                now - e->seen_at < 5000) { keep = true; e->gen = s_gen; }   /* и пусть качается */
+            if (e->gen != s_gen && !e->busy && !keep)
+                ent_free(e);
         }
         /* Бюджет невидимых аватаров — ДО s_gen++: запрошенные в прошлом кадре ещё «на экране»
          * (gen == s_gen) и не считаются ушедшими. Иначе крупный аватар (AVB: 240x120 = 225 КБ)
@@ -1670,11 +1710,9 @@ u32 img_anim_seq(const char *url) {
         char u[700];
         if (!att_url(url, 2, 2, true, u, sizeof u, &key)) return 0;
     }
-    for (int i = 0; i < NENT; i++) {
-        const Ent *e = &s_e[i];
+    FOR_ACT(e)
         if (e->state == ST_READY && e->kind == K_PV && e->key == key && e->anim && e->animn > 1)
             return e->animi + 1;
-    }
     return 0;
 }
 bool img_attachment(const char *url, int sw, int sh, int maxw, int maxh, ImgCell *out, int *outw, int *outh) {    if (!out) return false;
@@ -1818,7 +1856,7 @@ static void bg_fit_zoom(const u32 *src, int sw, int sh, u32 bar, u32 *dst, int d
  * тот же адрес под другой запрос — кэш вписывания записи останется «валидным», а содержимое буфера
  * чужое. Заявитель зовёт это при каждом освобождении/перевыделении своего буфера. */
 void img_bg_inval(void) {
-    for (int i = 0; i < NENT; i++) { s_e[i].fit_dst = NULL; s_e[i].fit_dw = 0; s_e[i].fit_dh = 0; }
+    FOR_ACT(e) { e->fit_dst = NULL; e->fit_dw = 0; e->fit_dh = 0; }
 }
 /* 1 — dst перезаполнен, 2 — без изменений с прошлого раза. Буфер может быть один на многих
  * заявителей (просмотр картинок перелистывает URL в один и тот же буфер): вписывание затирает
@@ -1827,8 +1865,8 @@ static int bg_ready(Ent *e, u32 bar, u32 *dst, int dw, int dh, bool no_up, int z
     if (e->fit_dst == dst && e->fit_dw == dw && e->fit_dh == dh && e->fit_bar == bar &&
         e->fit_noup == (u8)no_up && e->fit_zoom == zoom_pct && e->fit_px == px && e->fit_py == py) return 2;
     bg_fit_zoom(e->pix, e->w, e->h, bar, dst, dw, dh, no_up, zoom_pct, px, py);
-    for (int i = 0; i < NENT; i++)
-        if (s_e[i].fit_dst == dst && &s_e[i] != e) { s_e[i].fit_dst = NULL; s_e[i].fit_dw = 0; s_e[i].fit_dh = 0; }
+    FOR_ACT(k)
+        if (k->fit_dst == dst && k != e) { k->fit_dst = NULL; k->fit_dw = 0; k->fit_dh = 0; }
     e->fit_dst = dst;
     e->fit_dw = dw;
     e->fit_dh = dh;
@@ -1870,14 +1908,15 @@ static int img_bgra_impl(const char *url, int sw, int sh, int aw, int ah, u32 ba
     if ((e->w < rw || e->h < rh) && (rw > (int)e->up || rh > (int)e->up)) {   /* в кэше мельче нужного (превью/прошлый зум): перекачать крупнее */
         if (e->pix) { s_bgbytes -= ent_bytes(e); wipe(e->pix, ent_bytes(e)); free(e->pix); e->pix = NULL; }
         e->fit_dst = NULL; e->fit_dw = 0; e->fit_dh = 0;
-        for (int i = 0; i < NENT; i++)          /* вписанные кадры ссылались на стёртые пиксели */
-            if (s_e[i].fit_dst == dst) { s_e[i].fit_dst = NULL; s_e[i].fit_dw = 0; s_e[i].fit_dh = 0; }
+        FOR_ACT(k)                              /* вписанные кадры ссылались на стёртые пиксели */
+            if (k->fit_dst == dst) { k->fit_dst = NULL; k->fit_dw = 0; k->fit_dh = 0; }
         e->up = (u16)(rw > rh ? rw : rh);      /* запомнили заказ: тот же размер повторно не качаем */
         e->w = (u16)rw; e->h = (u16)rh;
         free(e->url);
         e->url = xstrdup(u);
+        ent_url_cache(e);
         e->orig = (u8)ou;
-        e->state = ST_WANT;
+        ent_set(e, ST_WANT);
         e->seen_at = e->shown_at = now_ms();
         win_log("img: bgv up %dx%d -> req %dx%d%s", aw, ah, rw, rh, ou ? " orig" : "");   /* диагностика */
         return IMG_BG_NONE;                     /* «загрузка...», пока качается крупный */
@@ -1960,13 +1999,14 @@ static int bg_square(u64 key, const char *base, int aw, int ah, u32 bar, u32 *ds
     if (e->state != ST_READY || !e->pix) return IMG_BG_NONE;
     if (e->w < side && side > (int)e->up) {      /* кэш мельче заказа (список 32/64, а открыт крупный): перекачать крупнее */
         if (e->pix) { s_bgbytes -= ent_bytes(e); wipe(e->pix, ent_bytes(e)); free(e->pix); e->pix = NULL; }
-        for (int i = 0; i < NENT; i++)          /* вписанный кадр ссылался на стёртые пиксели */
-            if (s_e[i].fit_dst == dst) { s_e[i].fit_dst = NULL; s_e[i].fit_dw = 0; s_e[i].fit_dh = 0; }
+        FOR_ACT(k)                              /* вписанный кадр ссылался на стёртые пиксели */
+            if (k->fit_dst == dst) { k->fit_dst = NULL; k->fit_dw = 0; k->fit_dh = 0; }
         e->up = (u16)side;                      /* запомнили заказ: CDN мог отдать меньше — повторно не штормим */
         e->w = e->h = (u16)side;
         free(e->url);
         e->url = xstrdup(url);
-        e->state = ST_WANT;
+        ent_url_cache(e);
+        ent_set(e, ST_WANT);
         e->seen_at = e->shown_at = now_ms();
         win_log("img: bg up key=%llx side=%d", (unsigned long long)key, side);
         return IMG_BG_NONE;                     /* клетки/заглушка, пока качается крупный */
@@ -2041,16 +2081,15 @@ static void raw_frame(void *ud, const u32 *pix, int sw, int sh, int delay_ms) {
 /* Сколько байт занимают все сохранённые кадры живых анимаций. */
 static size_t live_total(void) {
     size_t n = 0;
-    for (int i = 0; i < NENT; i++)
-        if (s_e[i].lframes && s_e[i].lrun) n += (size_t)lottie_run_count(s_e[i].lrun) * (size_t)s_e[i].lfw * (size_t)s_e[i].lfh * 4;
+    FOR_ACT(e)
+        if (e->lframes && e->lrun) n += (size_t)lottie_run_count(e->lrun) * (size_t)e->lfw * (size_t)e->lfh * 4;
     return n;
 }
 /* Место под кадры: самые давние невидимые анимации теряют кадры (перерисуются при возврате). */
 static void live_make_room(size_t need, const Ent *keep) {
     while (live_total() + need > LIVE_TOTAL_BYTES) {
         Ent *victim = NULL;
-        for (int i = 0; i < NENT; i++) {
-            Ent *e = &s_e[i];
+        FOR_ACT(e) {
             if (e == keep || !e->lframes || e->gen == s_gen) continue;
             if (!victim || e->shown_at < victim->shown_at) victim = e;
         }
@@ -2120,8 +2159,7 @@ int img_sticker_live(u64 id, unsigned fmt, int aw, int ah, u32 bar, u32 *dst) {
 /* Ближайшая смена кадра живого рендера (INT64_MAX — нет живых на экране). */
 static i64 live_deadline(void) {
     i64 t = INT64_MAX;
-    for (int i = 0; i < NENT; i++) {
-        const Ent *e = &s_e[i];
+    FOR_ACT(e) {
         if (e->state != ST_READY || !e->lrun || e->gen != s_gen) continue;
         if (e->lfn < lottie_run_count(e->lrun)) return now_ms();   /* кадры ещё рендерить — не ждать */
         if (e->lft < t) t = e->lft;
@@ -2139,8 +2177,7 @@ static bool anim_paint_due(i64 now) {
 /* Живой рендер на экране: кадр пора менять или докадровать — разбудить отрисовку. */
 static void live_tick(void) {
     i64 now = now_ms();
-    for (int i = 0; i < NENT; i++) {
-        const Ent *e = &s_e[i];
+    FOR_ACT(e) {
         if (e->state != ST_READY || !e->lrun || e->gen != s_gen) continue;
         if (e->lfn < lottie_run_count(e->lrun) || e->lft <= now) {
             if (anim_paint_due(now)) ui_dirty_anim();
@@ -2159,8 +2196,11 @@ typedef struct {
     Ent *ent;
     u8 *buf;
     size_t len, cap;
+    size_t lim;                                 /* предел ответа для этой загрузки (кэш dl_cap) */
+    size_t clen;                                /* Content-Length (0 — неизвестен) — точная ёмкость буфера */
     bool over;
     bool size_checked;
+    bool heavy;                                 /* кэш is_heavy на время загрузки */
     i64 t0;                                     /* начало загрузки — для лога времени */
 } DlSlot;
 static struct {
@@ -2204,20 +2244,20 @@ static size_t dl_write(char *p, size_t sz, size_t n, void *ud) {
         curl_off_t cl = -1;
         if (curl_easy_getinfo(s->e, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl) == CURLE_OK && cl > 0) {
             const char *u = s->ent->url;
-            if (u && heavy_url(u) && cl > (curl_off_t)anim_dl_max(u)) {   /* тяжелее предела — целиком не качаем: плашка */
+            if ((ent_flags(s->ent) & UF_HURL) && cl > (curl_off_t)ent_anim_dl_max(s->ent)) {   /* тяжелее предела — целиком не качаем: плашка */
                 heavy_add_ent(s->ent, s->ent->key);
                 s->over = true;
                 win_log("img: heavy %lldКБ -> не запускается url=%.80s", (long long)(cl >> 10), u);
                 return 0;
             }
+            if ((size_t)cl <= s->lim) s->clen = (size_t)cl;   /* точная ёмкость: без роста до степени двойки */
         }
     }
-    size_t lim = s->ent ? dl_cap(s->ent->url, s->ent->kind) : DL_MAX;   /* предел по классу запроса */
-    if (s->ent && s->ent->txt && lim > TXT_MAX) lim = TXT_MAX;   /* тексту на превью хватает первых КБ */
+    size_t lim = s->lim;                        /* предел по классу запроса (посчитан в dl_start) */
     if (s->len + t > lim) {
         /* нет Content-Length: тяжёлую анимацию ловим по факту переполнения — так же помечаем
          * «не запускается», иначе лента осталась бы на вечной «загрузке» и качала бы заново */
-        if (s->ent && s->ent->url && heavy_url(s->ent->url)) {
+        if (s->ent && (ent_flags(s->ent) & UF_HURL)) {
             heavy_add_ent(s->ent, s->ent->key);
             win_log("img: heavy >%lldКБ (нет длины ответа) -> не скачивается url=%.80s", (long long)(lim >> 10), s->ent->url);
         }
@@ -2226,6 +2266,7 @@ static size_t dl_write(char *p, size_t sz, size_t n, void *ud) {
     }
     if (s->len + t > s->cap) {                   /* рост с затиранием старого блока */
         size_t c = s->cap ? s->cap : 4096;
+        if (s->clen && s->len + t <= s->clen) c = s->clen;   /* известна длина ответа — ровно её */
         while (c < s->len + t) c *= 2;
         if (c > lim) c = lim;
         u8 *nb = malloc(c);
@@ -2335,13 +2376,6 @@ static void dl_route_check(void) {
     if (!rt || strcmp(rt, D.route)) dl_multi_close();   /* туннель пропал — старые соединения тоже вон */
 }
 
-/* Файл, который нужен целиком ради кадров: GIF (обычно 50 КБ - 2 МБ), Lottie-стикер (.json до
- * сотен КБ) и APNG-стикер (.png). Первый кадр JPEG весил бы 3 КБ — анимации не было бы. */
-static bool dl_heavy(const char *u) {
-    return u && (strstr(u, "format=gif") || strstr(u, ".json") != NULL ||
-                 (strstr(u, "/stickers/") && strstr(u, ".png")));
-}
-
 /* Видна в последнем кадре (или кадры не размечаются) и видна не меньше LOAD_DELAY_MS. */
 static bool visible(const Ent *e) { return !s_frames || e->gen == s_gen; }
 static bool eligible(const Ent *e, i64 now) {
@@ -2349,7 +2383,7 @@ static bool eligible(const Ent *e, i64 now) {
 }
 
 static void dl_fail(Ent *e, i64 retry_ms) {
-    e->state = ST_FAIL;                         /* пока на экране — не повторять (по сроку оживит fail_rearm в find) */
+    ent_set(e, ST_FAIL);                        /* пока на экране — не повторять (по сроку оживит fail_rearm в find) */
     fail_add(e->key, now_ms() + retry_ms);      /* и после возврата на экран — не раньше срока */
 }
 
@@ -2377,27 +2411,27 @@ static bool scroll_waiting(i64 now) { return s_scroll_pend && now < s_scroll_unt
 /* Тяжёлая загрузка: анимация целиком (GIF/Lottie/APNG) или крупный растр (просмотр/фото во весь
  * экран). Мелкие растры (аватары, значки, эмодзи, превью в ленте) — не тяжёлые: идут параллельно. */
 static bool is_heavy(const Ent *e) {
-    if (dl_heavy(e->url)) return true;
+    if (ent_flags(e) & UF_DHEAVY) return true;
     return e->kind == K_BG && (i64)e->w * e->h > (256 * 256);
 }
 
 static void dl_start(void) {
     i64 now = now_ms();
+    if (!s_want_n) return;                       /* очередь пуста: ни одной ST_WANT */
     if (scroll_waiting(now)) return;             /* листают: ни одной новой загрузки */
     for (;;) {
         int heavy = 0;
         DlSlot *sl = NULL;
         for (int i = 0; i < DL_PAR; i++) {
             if (!D.sl[i].ent) { if (!sl) sl = &D.sl[i]; continue; }
-            if (is_heavy(D.sl[i].ent)) heavy++;
+            if (D.sl[i].heavy) heavy++;
         }
         if (!sl) break;                          /* все слоты заняты */
         /* Тяжёлые через VLESS — по одной (общий туннель: голос/WS не должны ждать), напрямую — до DL_HEAVY_PAR */
         const char *rt = route();
         int heavy_max = rt && rt[0] ? 1 : DL_HEAVY_PAR;
         Ent *best = NULL;
-        for (int i = 0; i < NENT; i++) {
-            Ent *e = &s_e[i];
+        FOR_ACT(e) {
             if (!eligible(e, now)) continue;
             if (is_heavy(e) && heavy >= heavy_max) continue;   /* тяжёлые — не больше heavy_max одновременно */
             if (!best || e->seen_at < best->seen_at) best = e;   /* дольше всех видна */
@@ -2425,20 +2459,25 @@ static void dl_start(void) {
         curl_easy_setopt(h, CURLOPT_URL, best->url);
         curl_easy_setopt(h, CURLOPT_HTTPHEADER, &acc);
         curl_easy_setopt(h, CURLOPT_HTTPGET, 1L);
-        curl_easy_setopt(h, CURLOPT_TIMEOUT, is_heavy(best) ? 60L : 15L);   /* растр — файлы по 1-3 МБ через туннель: не гнать */
-        curl_easy_setopt(h, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)dl_cap(best->url, best->kind));
+        bool bhv = is_heavy(best);
+        curl_easy_setopt(h, CURLOPT_TIMEOUT, bhv ? 60L : 15L);   /* растр — файлы по 1-3 МБ через туннель: не гнать */
+        size_t blim = ent_dl_cap(best);
+        if (best->txt && blim > TXT_MAX) blim = TXT_MAX;         /* тексту на превью хватает первых КБ */
+        curl_easy_setopt(h, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)blim);
         /* предел скорости приёма: туннель один на всех (голосовой WS - его RTT и есть показанный пинг,
          * UDP голоса/видео, REST). Через VLESS вспышка 1-3 МБ на полной скорости забивала VLESS-TCP -
          * heartbeat стоял в очереди за загрузкой, пинг 400-7000 мс, поэтому через туннель режем до
          * 384 КБ/с (мелкие — 128 КБ/с). Без VLESS (напрямую) туннеля нет: тяжёлые анимации и растровые
          * загрузки не душим — GIF на 4-5 МБ должен скачиваться за секунды, а не 13 с. */
         if (proxy[0]) {
-            curl_off_t rate = is_heavy(best) ? (curl_off_t)(384 << 10) : (curl_off_t)(128 << 10);
+            curl_off_t rate = bhv ? (curl_off_t)(384 << 10) : (curl_off_t)(128 << 10);
             curl_easy_setopt(h, CURLOPT_MAX_RECV_SPEED_LARGE, rate);
         }
         memset(sl, 0, sizeof *sl);
         sl->e = h;
         sl->ent = best;
+        sl->lim = blim;
+        sl->heavy = bhv;
         sl->t0 = now_ms();
         D.idle_at = 0;
         curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, dl_write);
@@ -2449,7 +2488,7 @@ static void dl_start(void) {
             dl_fail(best, 30000);
             continue;
         }
-        best->state = ST_LOAD;
+        ent_set(best, ST_LOAD);
         win_log("img: dl start kind=%d %dx%d px=%d url=%.110s", best->kind, best->w, best->h, (int)best->px, best->url ? best->url : "-");
     }
 }
@@ -2863,15 +2902,15 @@ static int stick_max(void) { return prefs()->stickopt ? 8 : 4; }
 static int gif_count(void) {
     int n = 0;
     for (int k = 0; k < NPANIM; k++) if (s_pa[k].frames && !s_pa[k].stk) n++;
-    for (int i = 0; i < NENT; i++) if (s_e[i].anim && !s_e[i].astk) n++;   /* клеточный GIF — тоже гифка */
+    FOR_ACT(e) if (e->anim && !e->astk) n++;   /* клеточный GIF — тоже гифка */
     return n;
 }
 static int sticker_count(void) {
     int n = 0;
     for (int k = 0; k < NPANIM; k++) if (s_pa[k].frames && s_pa[k].stk) n++;
-    for (int i = 0; i < NENT; i++) {
-        if (s_e[i].lrun) n++;                    /* живой Lottie */
-        else if (s_e[i].anim && s_e[i].astk) n++;   /* клеточный APNG/Lottie */
+    FOR_ACT(e) {
+        if (e->lrun) n++;                    /* живой Lottie */
+        else if (e->anim && e->astk) n++;    /* клеточный APNG/Lottie */
     }
     return n;
 }
@@ -2894,13 +2933,11 @@ static bool anim_room(bool stk) {
         if (pv) { pa_drop(pv); continue; }
         {   /* клеточные кадры того же вида: самый давний невидимый */
             Ent *ev = NULL;
-            for (int i = 0; i < NENT; i++) {
-                Ent *q = &s_e[i];
+            FOR_ACT(q) {
                 if (!q->anim || q->gen == s_gen || (bool)q->astk != stk) continue;
                 if (!ev || q->shown_at < ev->shown_at) ev = q;
             }
-            for (int i = 0; i < NENT && !ev; i++) {   /* затем любые невидимые клеточные */
-                Ent *q = &s_e[i];
+            if (!ev) FOR_ACT(q) {               /* затем любые невидимые клеточные */
                 if (!q->anim || q->gen == s_gen) continue;
                 if (!ev || q->shown_at < ev->shown_at) ev = q;
             }
@@ -2908,8 +2945,7 @@ static bool anim_room(bool stk) {
         }
         if (stk) {                              /* живые Lottie-растры: самый давний невидимый */
             Ent *ev = NULL;
-            for (int i = 0; i < NENT; i++) {
-                Ent *q = &s_e[i];
+            FOR_ACT(q) {
                 if (!q->lrun || q->gen == s_gen) continue;
                 if (!ev || q->shown_at < ev->shown_at) ev = q;
             }
@@ -3146,33 +3182,37 @@ static bool pa_decode(Ent *e, bool apng) {
                 stk ? sticker_count() : gif_count(), stk ? stick_max() : GIF_MAX, gif_count(), sticker_count());
         return false;
     }
-    PixAnim *p = pa_slot((size_t)cap * (size_t)w * (size_t)h * 4);
+    int stride = 1, total = 0;
+    {   /* кадров может быть больше, чем влезает: сначала считаем, потом берём ровно нужное */
+        int cntmax = 500;
+        if (apng) apng_decode(D.buf, D.len, cntmax, count_frame, &total);
+        else gif_decode(D.buf, D.len, cntmax, count_frame, &total);
+        if (total > cap) stride = (total + cap - 1) / cap;   /* выборка: все кадры не влезают — берём каждый stride-й */
+    }
+    int want = total > 0 ? (total + stride - 1) / stride : cap;
+    if (want < 1) want = 1;
+    if (want > cap) want = cap;
+    size_t fbytes = (size_t)w * (size_t)h * 4;
+    PixAnim *p = pa_slot((size_t)want * fbytes);
     if (!p) return false;
     memset(p, 0, sizeof *p);
     p->key = e->key;
     p->w = w;
     p->h = h;
-    p->n = cap;
+    p->n = want;
     p->stk = (u8)stk;
-    p->frames = (u32 *)malloc((size_t)cap * (size_t)w * (size_t)h * 4);
-    p->del = (u16 *)malloc((size_t)cap * sizeof(u16));
+    p->frames = (u32 *)malloc((size_t)want * fbytes);
+    p->del = (u16 *)malloc((size_t)want * sizeof(u16));
     if (!p->frames || !p->del) { free(p->frames); free(p->del); memset(p, 0, sizeof *p); return false; }
-    s_pabytes += (size_t)cap * (size_t)w * (size_t)h * 4;
-    int stride = 1, total = 0;
-    {   /* кадров может быть больше, чем влезает */
-        int cntmax = prefs()->stickheavy ? 1000 : 500;       /* тяжёлые стикеры/GIF: считаем до 1000 кадров */
-        if (apng) apng_decode(D.buf, D.len, cntmax, count_frame, &total);
-        else gif_decode(D.buf, D.len, cntmax, count_frame, &total);
-        if (total > cap) stride = (total + cap - 1) / cap;   /* выборка: все кадры не влезают — берём каждый stride-й */
-    }
+    s_pabytes += (size_t)want * fbytes;
     int total_log = total;
-    PaCtx c = { p, cap, 0, stride, 0, 0 };
+    PaCtx c = { p, want, 0, stride, 0, 0 };
     int dmax = stride > 1 ? total : cap;          /* при выборке декодировать ВЕСЬ файл, иначе останутся только первые кадры */
     if (dmax > 1000) dmax = 1000;
     bool ok = apng ? apng_decode(D.buf, D.len, dmax, pa_frame, &c)
                    : gif_decode(D.buf, D.len, dmax, pa_frame, &c);
     if (!ok || c.n < 1) { pa_drop(p); return false; }
-    s_pabytes -= (size_t)(cap - c.n) * (size_t)w * (size_t)h * 4;
+    s_pabytes -= (size_t)(want - c.n) * fbytes;
     p->n = c.n;
     p->i = 0;
     p->t = now_ms() + p->del[0];
@@ -3290,8 +3330,7 @@ static void pa_expire(void) {
 static void anim_tick(void) {
     i64 now = now_ms();
     bool dirty = false;
-    for (int i = 0; i < NENT; i++) {
-        Ent *e = &s_e[i];
+    FOR_ACT(e) {
         if (e->state != ST_READY || !e->anim || e->animn < 2 || !visible(e)) continue;
         if (now < e->anim_t) continue;
         e->animi = (u16)((e->animi + 1) % e->animn);
@@ -3307,8 +3346,7 @@ static void anim_tick(void) {
 /* Ближайший момент смены кадра (INT64_MAX — анимаций на экране нет). */
 static i64 anim_deadline(void) {
     i64 t = INT64_MAX;
-    for (int i = 0; i < NENT; i++) {
-        const Ent *e = &s_e[i];
+    FOR_ACT(e) {
         if (e->state == ST_READY && e->anim && e->animn > 1 && visible(e) && e->anim_t < t) t = e->anim_t;
     }
     return t;
@@ -3322,10 +3360,10 @@ static void dl_finish(CURLcode rc) {
         /* Тяжёлую анимацию помечаем и здесь: libcurl мог оборвать её по CURLOPT_MAXFILESIZE_LARGE
          * ещё до первого write, и тогда write-проверка не сработает — лента осталась бы без плашки. */
         const char *hu = e->url;
-        if (hu && heavy_url(hu)) {
+        if (hu && (ent_flags(e) & UF_HURL)) {
             curl_off_t hcl = -1;
             if (D.e) curl_easy_getinfo(D.e, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &hcl);
-            if (hcl > (curl_off_t)anim_dl_max(hu) || rc == CURLE_FILESIZE_EXCEEDED) {
+            if (hcl > (curl_off_t)ent_anim_dl_max(e) || rc == CURLE_FILESIZE_EXCEEDED) {
                 if (!heavy_has(e->key)) {
                     heavy_add_ent(e, e->key);
                     win_log("img: heavy %lldКБ -> не скачивается url=%.80s", (long long)(hcl > 0 ? hcl >> 10 : 0), hu);
@@ -3349,7 +3387,7 @@ static void dl_finish(CURLcode rc) {
                 t->trunc = cl > 0 ? (curl_off_t)n < cl : D.over;
                 t->shown_at = now_ms();
             }
-            e->state = ST_READY;
+            ent_set(e, ST_READY);
         } else dl_fail(e, 60000);
         dl_end();
         ui_dirty();
@@ -3379,7 +3417,7 @@ static void dl_finish(CURLcode rc) {
                 e->lrun = r;
                 e->lfi = 0;
                 e->lft = 0;
-                e->state = ST_READY;
+                ent_set(e, ST_READY);
                 ui_dirty();
                 win_log("img: lottie live %dx%d кадров=%d", aw, ah, lottie_run_count(r));
             } else dl_fail(e, 60000);
@@ -3391,7 +3429,7 @@ static void dl_finish(CURLcode rc) {
             bool done = anim && pa_decode(e, apng);
             dl_end();                           /* затирает скачанные байты */
             if (done) {
-                e->state = ST_READY;
+                ent_set(e, ST_READY);
                 ui_dirty();
             } else dl_fail(e, 600000);          /* клеточная версия живёт отдельной записью; длинную гифку не долбить */
             return;
@@ -3417,9 +3455,10 @@ static void dl_finish(CURLcode rc) {
                 if (nu) {
                     free(e->url);
                     e->url = nu;
+                    ent_url_cache(e);
                     e->orig = 0;
                     e->up = (u16)(e->w > e->h ? e->w : e->h);   /* заказ этого размера уже был: повтор не просит оригинал снова */
-                    e->state = ST_WANT;
+                    ent_set(e, ST_WANT);
                     e->seen_at = now_ms();
                     dl_end();                   /* затирает скачанные байты */
                     win_log("img: orig не разобран -> proxy %dx%d", rqw, rqh);
@@ -3446,7 +3485,7 @@ static void dl_finish(CURLcode rc) {
             else if (D.buf[0] == '{' && strstr(surl, ".json")) {   /* Lottie-стикер: по кадру за тик */
                 if (dl_lottie_begin(e)) { dl_end(); return; }
                 if (LR.run) {                   /* рендер уже идёт: подождать очереди, это не неудача */
-                    e->state = ST_WANT;
+                    ent_set(e, ST_WANT);
                     e->seen_at = now_ms() + 1000;   /* eligible — через паузу загрузки после этого */
                     dl_end();
                     return;
@@ -3478,7 +3517,8 @@ static void dl_finish(CURLcode rc) {
         char *q = strstr(e->url, "&quality=100");
         if (q) {
             memmove(q, q + 12, strlen(q + 12) + 1);
-            e->state = ST_WANT;                 /* снова в очередь сразу, без памяти о неудаче */
+            ent_url_cache(e);
+            ent_set(e, ST_WANT);                /* снова в очередь сразу, без памяти о неудаче */
             return;
         }
         /* Прокси отверг format=gif (415/400: например, спойлер-вложение или файл не конвертируется) —
@@ -3499,7 +3539,8 @@ static void dl_finish(CURLcode rc) {
                 g = strstr(e->url, "format=gif");   /* после realloc указатель мог сдвинуться */
                 memcpy(g, add, (size_t)an);
                 memmove(g + an, g + glen + (oldtail - tail), tail + 1);
-                e->state = ST_WANT;             /* повтор сразу, без памяти о неудаче */
+                ent_url_cache(e);
+                ent_set(e, ST_WANT);            /* повтор сразу, без памяти о неудаче */
                 win_log("img: gif отверг st=%ld -> jpeg-повтор url=%.170s", status, e->url);
                 return;
             }
@@ -3510,9 +3551,10 @@ static void dl_finish(CURLcode rc) {
         if (nu) {
             free(e->url);
             e->url = nu;
+            ent_url_cache(e);
             e->orig = 0;
             e->up = (u16)(e->w > e->h ? e->w : e->h);   /* заказ этого размера уже был: повтор не просит оригинал снова */
-            e->state = ST_WANT;
+            ent_set(e, ST_WANT);
             e->seen_at = now_ms();
             win_log("img: orig st=%ld -> proxy %dx%d", status, e->w, e->h);
             return;
@@ -3642,9 +3684,9 @@ i64 img_next_wake(void) {
     /* Листание: загрузки придерживаются (dl_start), поэтому сроки «пора начинать» — не повод
      * крутить цикл с нулевым таймаутом. Разбудит конец удержания (s_scroll_until выше). */
     if (!scroll_waiting(now_ms()))
-    for (int i = 0; i < NENT; i++)              /* ближайший конец паузы видимой картинки */
-        if (s_e[i].state == ST_WANT && visible(&s_e[i]) && s_e[i].seen_at + LOAD_DELAY_MS < t)
-            t = s_e[i].seen_at + LOAD_DELAY_MS;
+    FOR_ACT(e)                                   /* ближайший конец паузы видимой картинки */
+        if (e->state == ST_WANT && visible(e) && e->seen_at + LOAD_DELAY_MS < t)
+            t = e->seen_at + LOAD_DELAY_MS;
     return t;                                   /* INT64_MAX: будить нечем (срок простоя учтён выше) */
 }
 
@@ -3661,8 +3703,11 @@ void img_forget(void) {
     }
     dl_end();
     dl_multi_close();
-    for (int i = 0; i < NENT; i++) if (s_e[i].state != ST_FREE) ent_free(&s_e[i]);
+    FOR_ACT(e) ent_free(e);
     for (int i = 0; i < NPANIM; i++) if (s_pa[i].frames) pa_drop(&s_pa[i]);
+    memset(s_act, 0, sizeof s_act);
+    s_nact = 0;
+    s_want_n = 0;
     s_bytes = 0;
     s_anbytes = 0;
     s_bgbytes = 0;
@@ -3682,9 +3727,8 @@ void img_forget(void) {
 void img_mem_free(bool all) {
     i64 now = now_ms();
     if (all) for (int k = 0; k < NPANIM; k++) if (s_pa[k].frames) pa_drop(&s_pa[k]);   /* потоковые анимации: файл+декодер тоже тяжёлые */
-    for (int i = 0; i < NENT; i++) {
-        Ent *e = &s_e[i];
-        if (e->state == ST_FREE || e->kind != K_BG) continue;
+    FOR_ACT(e) {
+        if (e->kind != K_BG) continue;
         if (!all && (e->gen == s_gen || now - e->shown_at < BG_KEEP_MS)) continue;   /* на экране или в окне 2-3 мин — оставить */
         ent_free(e);
     }
@@ -3820,7 +3864,7 @@ static int sof_at(const u8 *p, size_t n) {
 /* Временная клеточная анимация для проверки пределов: своя запись s_e, кадры 2 x (4x4). */
 static Ent *lim_ent(Ent *e, u8 stk, u32 gen) {
     ent_free(e);
-    e->state = ST_READY;
+    ent_set(e, ST_READY);
     e->w = 4;
     e->h = 4;
     e->animn = 2;
@@ -3881,7 +3925,7 @@ int img_limits_selftest(void (*check)(bool ok, const char *what)) {
     {   /* точка входа клеточных кадров: сверх предела put_anim отказывает */
         Ent *t = &s_e[20];
         ent_free(t);
-        t->state = ST_READY;
+        ent_set(t, ST_READY);
         t->w = 4;
         t->h = 4;
         t->astk = 0;
@@ -3907,10 +3951,46 @@ int img_limits_selftest(void (*check)(bool ok, const char *what)) {
         check(small_bg && big_bg && gif && cell_small && DL_PAR >= 4 && DL_HEAVY_PAR >= 1,
               "загрузки: мелкие растры и клетки — лёгкие (параллельно), GIF и крупный растр — тяжёлые");
     }
+    {   /* битовая карта занятых записей и счётчики согласованы; кэш класса url следует за сменой url */
+        Ent probe;
+        memset(&probe, 0, sizeof probe);
+        const char *u_gif = "https://cdn.discordapp.com/attachments/1/2/a.gif?format=gif";
+        const char *u_stk = "https://cdn.discordapp.com/stickers/1/a.png";
+        const char *u_json = "https://cdn.discordapp.com/stickers/1/a.json";
+        const char *u_jpg = "https://cdn.discordapp.com/attachments/1/2/a.jpg?format=jpeg";
+        bool cls = (url_flags(u_gif) == (UF_VALID | UF_HURL | UF_DHEAVY)) &&
+                   (url_flags(u_stk) == (UF_VALID | UF_HURL | UF_DHEAVY)) &&
+                   (url_flags(u_json) == (UF_VALID | UF_HURL | UF_DHEAVY | UF_JSON)) &&
+                   (url_flags(u_jpg) == UF_VALID) && url_flags(NULL) == UF_VALID;
+        probe.url = (char *)u_gif; ent_url_cache(&probe);
+        cls = cls && probe.ufl == (UF_VALID | UF_HURL | UF_DHEAVY);
+        probe.url = (char *)u_jpg; ent_url_cache(&probe);
+        cls = cls && probe.ufl == UF_VALID;
+        int want0 = s_want_n;
+        Ent *w = want(0x51a7ull, K_AV, 16, 8, u_jpg, 0);
+        int want1 = s_want_n;
+        Ent *f = w ? find(w->key, K_AV, 16, 8) : NULL;
+        bool mapok = w && f == w && want1 == want0 + 1 && w->ufl == UF_VALID && find_bg(w->key) == NULL;
+        if (w) ent_free(w);
+        int nact = 0, nw = 0;
+        for (int i = 0; i < NENT; i++) {
+            bool bit = ((s_act[i >> 6] >> (i & 63)) & 1ull) != 0;
+            if (s_e[i].state != ST_FREE) nact++;
+            if (s_e[i].state == ST_WANT) nw++;
+            if (bit != (s_e[i].state != ST_FREE)) mapok = false;
+        }
+        mapok = mapok && nact == s_nact && nw == s_want_n && s_want_n == want0;
+        check(cls && mapok, "память/кэш: битовая карта и счётчики записей согласованы, класс url кэшируется");
+    }
     for (int i = 0; i < NENT; i++) ent_free(&s_e[i]);
     memset(s_pa, 0, sizeof s_pa);
     s_pabytes = s_anbytes = 0;
     prefs()->stickopt = saved;
+    {
+        bool empty = s_nact == 0 && s_want_n == 0;
+        for (int w = 0; w < ACT_WORDS; w++) if (s_act[w]) empty = false;
+        check(empty, "память/кэш: после очистки битовая карта пуста, счётчики обнулены");
+    }
     return 0;
 }
 int img_selftest(void (*check)(bool ok, const char *what)) {
@@ -4422,8 +4502,8 @@ int img_selftest(void (*check)(bool ok, const char *what)) {
             img_frame();
         }
         int keptn = 0;
-        for (int i = 0; i < NENT; i++)
-            if (s_e[i].state == ST_READY && s_e[i].kind == K_BG && !s_e[i].av && s_e[i].pix) keptn++;
+        FOR_ACT(e)
+            if (e->state == ST_READY && e->kind == K_BG && !e->av && e->pix) keptn++;
         lru = lru && keptn == BG_KEEP_N;
         /* лимит аватаров: счёт AV_BG_N и байты AV_BG_BYTES, старейший невидимый вон */
         img_forget();
