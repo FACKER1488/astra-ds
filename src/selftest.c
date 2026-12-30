@@ -2670,7 +2670,7 @@ static void t_tabs(void) {
     ui_notice_clear();
 }
 /* ---- переводчик сообщений (trans.c + внешний POST в net.c) ---- */
-static char tr_h_url[256], tr_h_body[1600], tr_h_hdr[256];
+static char tr_h_url[256], tr_h_body[65536], tr_h_hdr[256];
 static int tr_h_calls, tr_d_n;
 static long tr_h_status;
 static const char *tr_h_resp;
@@ -2685,12 +2685,19 @@ static bool tr_hook(const char *url, const char *body, const char *hdr, Resp *ou
 }
 static void tr_dummy_cb(Resp *r, void *ctx) { (void)r; (void)ctx; tr_d_n++; }
 static void tr_inject(u64 id, u64 author, const char *content) {
-    char j[800];
-    snprintf(j, sizeof j, "{\"id\":\"%llu\",\"channel_id\":\"%llu\",\"author\":{\"id\":\"%llu\",\"username\":\"u%llu\"},"
-             "\"content\":\"%s\",\"timestamp\":\"2026-12-29T10:00:00+00:00\"}",
-             (unsigned long long)id, (unsigned long long)S.open_ch, (unsigned long long)author,
-             (unsigned long long)author, content);
-    ev("MESSAGE_CREATE", j);
+    Buf j = {0};
+    buf_printf(&j, "{\"id\":\"%llu\",\"channel_id\":\"%llu\",\"author\":{\"id\":\"%llu\",\"username\":\"u%llu\"},"
+               "\"content\":\"", (unsigned long long)id, (unsigned long long)S.open_ch,
+               (unsigned long long)author, (unsigned long long)author);
+    for (const char *p = content; *p; p++) {
+        if (*p == '\\' || *p == '"') buf_put(&j, "\\", 1);
+        if (*p == '\n') { buf_puts(&j, "\\n"); continue; }
+        if (*p == '\r') { buf_puts(&j, "\\r"); continue; }
+        buf_put(&j, p, 1);
+    }
+    buf_puts(&j, "\",\"timestamp\":\"2026-12-29T10:00:00+00:00\"}");
+    ev("MESSAGE_CREATE", j.p ? j.p : "{}");
+    buf_free(&j);
 }
 static void t_trans(void) {
     bool demo0 = O.demo, nosave0 = O.no_save, ro0 = g_readonly;
@@ -2710,22 +2717,41 @@ static void t_trans(void) {
     bool p4 = !trans_parse_response("[]", 2, &pt, ps, sizeof ps) && pt.len == 0;
     buf_free(&pt);
     check(p1 && p2 && p3 && p4, "переводчик: ответ translate_a/single — сегменты склеены, язык из [2], битый JSON и ошибка — отказ");
-    /* подготовка текста: вложения (ATT_MARK) выкидываются, лимит 4000 байт по границе UTF-8 */
+    /* подготовка текста: вложения (ATT_MARK) выкидываются, сообщение до 16000 байт уходит целиком */
     Buf q = {0};
     bool r1 = trans_prepare("Первая\r\nвторая\n\x01вложение: файл\nтретья", &q) && q.p && !strcmp(q.p, "Первая\nвторая\nтретья") &&
               !memchr(q.p, ATT_MARK, q.len);
     buf_free(&q); q = (Buf){0};
     bool r2 = !trans_prepare("\x01только вложение\n", &q) && q.len == 0;
     Buf big = {0};
-    for (int i = 0; i < 400; i++) buf_puts(&big, "Привет ");
-    bool r3 = trans_prepare(big.p, &q) && q.len > 3900 && q.len <= 4000;
+    for (int i = 0; i < 400; i++) buf_puts(&big, "Привет ");   /* 5200 байт: раньше обрезалось на 4000 */
+    bool r3 = trans_prepare(big.p, &q) && q.len == big.len && !memcmp(q.p, big.p, big.len);
     if (r3) {
         size_t k = 0; u32 c; int step;
         while (k < q.len && (step = utf8_dec(q.p + k, &c)) > 0 && c != 0xFFFD) k += (size_t)step;
         r3 = k == q.len;
     }
     buf_free(&big); buf_free(&q);
-    check(r1 && r2 && r3, "переводчик: текст для перевода без вложений-строк (ATT_MARK), обрезка до 4000 байт не рвёт UTF-8");
+    Buf cjk = {0};
+    for (int i = 0; i < 4; i++) {                              /* 4 строки CJK: 4809 байт, хвост не теряется */
+        for (int k = 0; k < 400; k++) buf_puts(&cjk, "快");
+        if (i < 3) buf_puts(&cjk, "\n");
+    }
+    buf_puts(&cjk, " ZZTAIL");
+    bool r4 = trans_prepare(cjk.p, &q) && q.len == cjk.len && !memcmp(q.p, cjk.p, cjk.len) &&
+              strstr(q.p, "ZZTAIL") != NULL && q.len > 4000;
+    buf_free(&q); q = (Buf){0};
+    buf_free(&cjk);
+    Buf over = {0};
+    for (int i = 0; i < 1300; i++) buf_puts(&over, "Привет "); /* 16900 байт: режется до 16000 по границе UTF-8 */
+    bool r5 = trans_prepare(over.p, &q) && q.len > 15000 && q.len <= 16000;
+    if (r5) {
+        size_t k = 0; u32 c; int step;
+        while (k < q.len && (step = utf8_dec(q.p + k, &c)) > 0 && c != 0xFFFD) k += (size_t)step;
+        r5 = k == q.len;
+    }
+    buf_free(&over); buf_free(&q);
+    check(r1 && r2 && r3 && r4 && r5, "переводчик: текст для перевода без вложений-строк (ATT_MARK), лимит 16000 байт не рвёт UTF-8 и длинные сообщения (>4000 байт) уходят целиком");
     /* определение языка по письменности */
     const char *d;
     bool dd = (d = trans_detect("Привет, мир")) && !strcmp(d, "ru") &&
@@ -2760,6 +2786,33 @@ static void t_trans(void) {
         say("    отладка: w1=%d w2=%d w3=%d w4=%d w5=%d d=%d calls=%d url=[%s] body=[%s] hdr=[%s]\n",
             w1, w2, w3, w4, w5, tr_d_n, tr_h_calls, tr_h_url, tr_h_body, tr_h_hdr);
     check(w1 && w2 && w3 && w5, "переводчик: внешний POST только на точный https-URL translate.googleapis.com, без O.demo/g_readonly; заголовок только Content-Type");
+    /* длинное сообщение (4 строки CJK, 4809 байт): в запрос уходит целиком, а не первые 4000 байт */
+    O.demo = true;
+    ui_open_channel(3001);
+    msgs_clear();
+    prefs()->trlang = 0; prefs()->trauto = false;
+    {
+        Buf lc = {0};
+        for (int i = 0; i < 4; i++) {
+            for (int k = 0; k < 400; k++) buf_puts(&lc, "快");
+            if (i < 3) buf_puts(&lc, "\n");
+        }
+        buf_puts(&lc, " ZZTAIL");
+        tr_inject(750102, 1002, lc.p);
+        tr_h_status = 200; tr_h_resp = good; tr_h_calls = 0;
+        trans_clear();
+        trans_request(750102);
+        http_service();
+        bool lg = trans_state(750102) == TRANS_OK && tr_h_calls == 1 &&
+                  strlen(tr_h_body) > 14000 && strstr(tr_h_body, "ZZTAIL") != NULL &&
+                  trans_text(750102) && !strcmp(trans_text(750102), "Привет, мир!");
+        if (!lg) say("    отладка длинного перевода: state=%d calls=%d bodylen=%d tail=%d\n",
+                     trans_state(750102), tr_h_calls, (int)strlen(tr_h_body), strstr(tr_h_body, "ZZTAIL") != NULL);
+        buf_free(&lc);
+        check(lg, "переводчик: длинное сообщение (4 строки CJK, >4000 байт) уходит в запрос целиком, хвост на месте");
+    }
+    msgs_clear();
+    trans_clear();
     /* ручной перевод: NONE → LOADING → OK → скрыть; запрос и ответ */
     O.demo = true;
     ui_open_channel(3001);
