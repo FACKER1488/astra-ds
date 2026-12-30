@@ -6968,14 +6968,24 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
      * ростом msg_scroll, чтобы верхняя строка осталась на месте. Рост индексов сверху (подгрузка
      * старых) и смена ширины (другой перенос) компенсации не требуют - их отсекают pv_first/tw. */
     {
-        static int pv_nml, pv_tw, pv_nmsgs;
+        static int pv_nml, pv_tw, pv_nmsgs, pv_tgen = -1;
         static u64 pv_first, pv_last;
         (void)pv_first;
+        int tgen = trans_gen();
         bool has_last = false;                   /* прежнее последнее сообщение ещё в ленте */
         for (int i = 0; i < S.nmsgs && !has_last; i++) if (S.msgs[i].id == pv_last) has_last = true;
         /* дописано снизу (в т.ч. когда сверху уже вытесняли старые): последнее сменилось, старое на месте */
         bool appended = pv_last && has_last && S.nmsgs > pv_nmsgs && S.msgs[S.nmsgs - 1].id != pv_last;
         if (appended && tw == pv_tw && U.msg_scroll > 0 && nml > pv_nml) U.msg_scroll += nml - pv_nml;
+        /* перевод добавил/убрал строки в той же ленте: при прокрутке вверх держим верхнюю видимую
+         * строку на месте (иначе окно уезжает вниз и переводы «проскакивают» мимо экрана) */
+        else if (pv_tgen >= 0 && tgen != pv_tgen && U.msg_scroll > 0 && tw == pv_tw &&
+                 S.nmsgs == pv_nmsgs && pv_last && S.nmsgs && S.msgs[S.nmsgs - 1].id == pv_last &&
+                 nml != pv_nml) {
+            U.msg_scroll += nml - pv_nml;
+            if (U.msg_scroll < 0) U.msg_scroll = 0;
+        }
+        pv_tgen = tgen;
         pv_nml = nml;
         pv_tw = tw;
         pv_nmsgs = S.nmsgs;

@@ -2828,16 +2828,16 @@ static void t_trans(void) {
     http_service();
     bool fl2 = trans_state(750201) == TRANS_ERR && trans_state(750202) == TRANS_OK && trans_state(750205) == TRANS_OK && tr_h_calls == 5;
     check(fl1 && fl2, "переводчик: одновременно не больше 4 запросов, старый вытесняется в ошибку, поздний ответ его не портит");
-    /* кэш: 192 записи, самые старые вытесняются */
+    /* кэш: 512 записей, самые старые вытесняются */
     trans_clear(); tr_h_calls = 0;
-    for (int i = 0; i < 194; i++) {
+    for (int i = 0; i < 514; i++) {
         tr_inject(750400u + (u64)i, 1002, "Cache test text");
         trans_request(750400u + (u64)i);
         http_service();
     }
     bool ca = trans_state(750400) == TRANS_NONE && trans_state(750401) == TRANS_NONE &&
-              trans_state(750402) == TRANS_OK && trans_state(750593) == TRANS_OK && tr_h_calls == 194;
-    check(ca, "переводчик: кэш ограничен (192 записи), старые переводы вытесняются");
+              trans_state(750402) == TRANS_OK && trans_state(750913) == TRANS_OK && tr_h_calls == 514;
+    check(ca, "переводчик: кэш ограничен (512 записей), старые переводы вытесняются");
     /* автоперевод: только входящие не на целевом языке, по одному, с паузой; ошибка не залипает */
     O.demo = false;
     msgs_clear();
@@ -2882,51 +2882,109 @@ static void t_trans(void) {
     trans_tick();
     bool f4 = trans_state(750306) == TRANS_NONE && tr_h_calls == 1 && trans_next_wake() == INT64_MAX;
     check(f1 && f2 && f3 && f4, "переводчик: ошибка автоперевода не залипает строкой ошибки, повтор позже; выключенный — молчит");
-    /* автоперевод: видимые старые сообщения после прокрутки вверх, а не только последние 40 */
+    /* автоперевод: видимые первыми, затем вся загруженная история (не только последние 40) */
     msgs_clear();
     trans_clear();
     prefs()->trlang = 0; prefs()->trauto = true;
-    u64 old_id = 760001;
-    tr_inject(old_id, 1002, "Old visible English message");
-    for (int i = 1; i < 60; i++) {
+    u64 old_a = 760001, old_b = 760002;
+    tr_inject(old_a, 1002, "Old hidden English message");
+    tr_inject(old_b, 1002, "Old visible English message");
+    for (int i = 2; i < 60; i++) {
         char tt[64];
         snprintf(tt, sizeof tt, "Русский текст %d", i);
-        tr_inject(old_id + (u64)i, 1002, tt);
+        tr_inject(old_a + (u64)i, 1002, tt);
     }
     tr_h_status = 200; tr_h_resp = good; tr_h_calls = 0;
     trans_clear();
-    trans_tick();
-    bool v1 = trans_state(old_id) == TRANS_NONE;
-    u64 vids[1] = { old_id };
+    u64 vids[1] = { old_b };
     trans_set_view(vids, 1);
     trans_tick();
-    bool v2 = trans_state(old_id) == TRANS_LOADING;
+    bool v1 = trans_state(old_b) == TRANS_LOADING && trans_state(old_a) == TRANS_NONE && tr_h_calls == 0;
     http_service();
-    bool v3 = trans_state(old_id) == TRANS_OK && trans_text(old_id) && !strcmp(trans_text(old_id), "Привет, мир!");
-    check(v1 && v2 && v3, "переводчик: автоперевод берёт видимые старые сообщения после прокрутки вверх (вне последних 40)");
-    /* лента сама отдаёт видимые сообщения: колесо вверх — переводится старое сообщение */
+    bool v2 = trans_state(old_b) == TRANS_OK && trans_state(old_a) == TRANS_NONE && tr_h_calls == 1;
+    plat_sleep_ms(450);
+    trans_tick();
+    bool v3 = trans_state(old_a) == TRANS_LOADING && tr_h_calls == 1;
+    http_service();
+    bool v4 = trans_state(old_a) == TRANS_OK && trans_text(old_a) && !strcmp(trans_text(old_a), "Привет, мир!") && tr_h_calls == 2;
+    if (!(v1 && v2 && v3 && v4)) say("    отладка автоперевода истории: v=%d%d%d%d calls=%d\n", v1, v2, v3, v4, tr_h_calls);
+    check(v1 && v2 && v3 && v4, "переводчик: автоперевод берёт видимые старые сообщения первыми, затем остальную загруженную историю");
+    prefs()->trauto = false; trans_clear();
+    /* свежие 40 сообщений по-прежнему впереди остальной старой истории */
     msgs_clear();
     trans_clear();
-    u64 sc_id = 770001;
+    prefs()->trauto = true;
+    u64 rec_old = 765001, rec_new = 765060;
+    tr_inject(rec_old, 1002, "Very old English message");
+    for (int i = 1; i <= 58; i++) {
+        char tt[64];
+        snprintf(tt, sizeof tt, "Русский текст %d", i);
+        tr_inject(rec_old + (u64)i, 1002, tt);
+    }
+    tr_inject(rec_new, 1002, "Recent English message");
+    tr_h_status = 200; tr_h_resp = good; tr_h_calls = 0;
+    trans_clear();
+    trans_tick();
+    bool n1 = trans_state(rec_new) == TRANS_LOADING && trans_state(rec_old) == TRANS_NONE && tr_h_calls == 0;
+    http_service();
+    bool n2 = trans_state(rec_new) == TRANS_OK && trans_state(rec_old) == TRANS_NONE && tr_h_calls == 1;
+    plat_sleep_ms(450);
+    trans_tick();
+    bool n3 = trans_state(rec_old) == TRANS_LOADING && tr_h_calls == 1;
+    http_service();
+    bool n4 = trans_state(rec_old) == TRANS_OK && tr_h_calls == 2;
+    if (!(n1 && n2 && n3 && n4)) say("    отладка автоперевода свежих: n=%d%d%d%d calls=%d\n", n1, n2, n3, n4, tr_h_calls);
+    check(n1 && n2 && n3 && n4, "переводчик: автоперевод переводит свежие 40 сообщений раньше остальной старой истории");
+    /* лента сама отдаёт видимые сообщения: колесо вверх — видимое старое сообщение раньше свежего */
+    msgs_clear();
+    trans_clear();
+    u64 sc_id = 770001, sc_rec = 770060;
     tr_inject(sc_id, 1002, "Scrolled old English message");
-    for (int i = 1; i < 60; i++) {
+    for (int i = 1; i <= 58; i++) {
         char tt[64];
         snprintf(tt, sizeof tt, "Русский текст %d", i);
         tr_inject(sc_id + (u64)i, 1002, tt);
     }
+    tr_inject(sc_rec, 1002, "Recent English message");
     tr_h_status = 200; tr_h_resp = good; tr_h_calls = 0;
     trans_clear();
     cur_take();
-    trans_tick();
-    bool s1 = trans_state(sc_id) == TRANS_NONE;
+    trans_clear();
     for (int i = 0; i < 80; i++) mouse_at(4, 90, 15);
     cur_take();
     trans_tick();
-    bool s2 = trans_state(sc_id) == TRANS_LOADING;
+    bool s1 = trans_state(sc_id) == TRANS_LOADING && trans_state(sc_rec) == TRANS_NONE && tr_h_calls == 0;
     http_service();
-    bool s3 = trans_state(sc_id) == TRANS_OK && tr_h_calls == 1;
-    if (!(s1 && s2 && s3)) say("    отладка автоперевода прокрутки: s=%d%d%d state=%d calls=%d\n", s1, s2, s3, trans_state(sc_id), tr_h_calls);
-    check(s1 && s2 && s3, "переводчик: прокрутка ленты вверх — автоперевод переводит видимые старые сообщения");
+    bool s2 = trans_state(sc_id) == TRANS_OK && tr_h_calls == 1;
+    cur_take();
+    bool s3 = scr_has(&cur, "Scrolled old English message") && scr_has(&cur, "Привет, мир!");
+    if (!(s1 && s2 && s3)) { say("    отладка автоперевода прокрутки: s=%d%d%d sc=%d rec=%d calls=%d\n", s1, s2, s3, trans_state(sc_id), trans_state(sc_rec), tr_h_calls); if (!s3) scr_print(&cur); }
+    check(s1 && s2 && s3, "переводчик: прокрутка ленты вверх — автоперевод переводит видимое старое сообщение раньше свежих, окно не уезжает");
+    /* ошибка одного сообщения не блокирует остальные: оно пропускается на паузу повтора */
+    msgs_clear();
+    trans_clear();
+    prefs()->trauto = true;
+    u64 bad_id = 780001, good_id = 780002;
+    tr_inject(bad_id, 1002, "First failing English message");
+    tr_inject(good_id, 1002, "Second good English message");
+    tr_h_status = 500; tr_h_resp = NULL; tr_h_calls = 0;
+    trans_clear();
+    u64 fvids[1] = { bad_id };
+    trans_set_view(fvids, 1);
+    trans_tick();
+    bool x1 = trans_state(bad_id) == TRANS_LOADING;
+    http_service();
+    bool x2 = trans_state(bad_id) == TRANS_NONE && tr_h_calls == 1;
+    tr_h_status = 200; tr_h_resp = good;
+    trans_tick();
+    bool x3 = trans_state(good_id) == TRANS_NONE && tr_h_calls == 1;
+    plat_sleep_ms(2100);
+    trans_tick();
+    bool x4 = trans_state(good_id) == TRANS_LOADING && trans_state(bad_id) == TRANS_NONE;
+    http_service();
+    bool x5 = trans_state(good_id) == TRANS_OK && trans_state(bad_id) == TRANS_NONE && tr_h_calls == 2;
+    if (!(x1 && x2 && x3 && x4 && x5)) say("    отладка пропуска ошибки: x=%d%d%d%d%d bad=%d good=%d calls=%d\n", x1, x2, x3, x4, x5, trans_state(bad_id), trans_state(good_id), tr_h_calls);
+    check(x1 && x2 && x3 && x4 && x5, "переводчик: ошибка одного сообщения не блокирует автоперевод остальных (пауза повтора)");
     prefs()->trauto = false;
     trans_clear();
     /* настройки: раздел «Переводчик» — язык и автоперевод */

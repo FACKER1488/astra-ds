@@ -6,19 +6,25 @@
  * вытесняются по давности (LRU), кроме тех, что в полёте; до 4 запросов одновременно, у каждого свой
  * токен — поздний ответ не портит новую запись. Ответ — cJSON-массив: [0] — сегменты перевода
  * ([i][0] — строка), [2] — определённый сервисом язык оригинала.
- * Автоперевод идёт по видимым в ленте сообщениям (ui.c передаёт их через trans_set_view) и по
- * последним TR_AUTO_SCAN сообщениям канала (входящие, если лента прокручена вверх). */
+ * Автоперевод идёт по видимым в ленте сообщениям (ui.c передаёт их через trans_set_view), затем
+ * по последним TR_AUTO_SCAN сообщениям канала (входящие), затем по остальной загруженной истории
+ * (от видимого окна вверх, к более старым) — так переводятся и старые сообщения после прокрутки.
+ * Ошибочный запрос не блокирует очередь: сообщение пропускается на время паузы повтора. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "mc.h"
 
 #define TR_URL "https://translate.googleapis.com/translate_a/single"
-#define TR_CACHE_MAX 192                        /* записей кэша: видимые (<=128) + свежие (40) + запас */
+#define TR_CACHE_MAX 512                        /* записей кэша: вся загруженная лента (MAX_MSGS=400) + запас */
 #define TR_FLIGHTS 4                            /* запросов в полёте одновременно */
 #define TR_TEXT_MAX 4000                        /* байт исходного текста на запрос */
 #define TR_AUTO_SCAN 40                         /* автоперевод: свежие сообщения канала (в дополнение к видимым) */
 #define TR_AUTO_GAP_MS 250                      /* пауза между автозапросами (плюс небольшой разброс до 400 мс) */
+#define TR_FAIL_MAX 96                           /* сообщений, ждущих повтора после ошибки автоперевода */
+#define TR_FAIL_BASE_MS 15000                    /* первая пауза перед повтором ошибки автоперевода */
+#define TR_FAIL_CAP_MS 600000                    /* максимальная пауза повтора (10 мин) */
+#define TR_AUTO_BACKOFF_CAP_MS 30000             /* общая пауза после серии ошибок (до 30 с) */
 
 /* Названия языков — по-русски (кириллица допустима в подписях, ui_en.h переводит их для EN-интерфейса). */
 static const struct { const char *code, *name; } LANGS[] = {
@@ -67,6 +73,47 @@ static i64 s_auto_next;
 static int s_auto_fail;
 static u64 s_vis[TRANS_VIEW_MAX];                /* видимые сообщения ленты, сверху вниз */
 static int s_nvis;
+typedef struct { u64 id; i64 retry_at; u8 n; } TrFail;
+static TrFail s_fail[TR_FAIL_MAX];               /* ошибки автоперевода: id и время следующей попытки */
+static int s_nfail;
+
+static TrFail *fail_find(u64 id) {
+    for (int i = 0; i < s_nfail; i++) if (s_fail[i].id == id) return &s_fail[i];
+    return NULL;
+}
+static void fail_forget(u64 id) {
+    TrFail *f = fail_find(id);
+    if (!f) return;
+    int i = (int)(f - s_fail);
+    if (i >= 0 && i < s_nfail - 1) s_fail[i] = s_fail[s_nfail - 1];
+    if (s_nfail > 0) { s_nfail--; memset(&s_fail[s_nfail], 0, sizeof s_fail[s_nfail]); }
+}
+static void fail_note(u64 id) {
+    TrFail *f = fail_find(id);
+    if (!f) {
+        if (s_nfail >= TR_FAIL_MAX) {             /* таблица полна: вытесняем самый старый повтор */
+            int vic = 0;
+            for (int i = 1; i < s_nfail; i++) if (s_fail[i].retry_at < s_fail[vic].retry_at) vic = i;
+            f = &s_fail[vic];
+        } else f = &s_fail[s_nfail++];
+        memset(f, 0, sizeof *f);
+        f->id = id;
+    }
+    if (f->n < 15) f->n++;
+    i64 d = TR_FAIL_BASE_MS;
+    for (int i = 1; i < f->n && d < TR_FAIL_CAP_MS; i++) d *= 2;
+    if (d > TR_FAIL_CAP_MS) d = TR_FAIL_CAP_MS;
+    f->retry_at = now_ms() + d;
+}
+static bool fail_blocked(u64 id, i64 now) {
+    const TrFail *f = fail_find(id);
+    return f && now < f->retry_at;
+}
+static i64 fail_next_wake(void) {
+    i64 t = INT64_MAX;
+    for (int i = 0; i < s_nfail; i++) if (s_fail[i].retry_at < t) t = s_fail[i].retry_at;
+    return t;
+}
 
 static TrEnt *ent_find(u64 id) {
     for (int i = 0; i < s_ne; i++) if (s_e[i].id == id) return &s_e[i];
@@ -257,12 +304,17 @@ static void tr_cb(Resp *r, void *ctx) {
         e->src = xstrdup(src);
         e->state = TRANS_OK;
         e->auto_req = false;
+        fail_forget(id);
         s_auto_fail = 0;
     } else if (e->auto_req) {
-        /* автоперевод: ошибку строкой в ленте не показываем — убираем запись и позже попробуем снова */
+        /* автоперевод: ошибку строкой в ленте не показываем — убираем запись и позже пробуем снова;
+         * само сообщение на время паузы пропускается, чтобы ошибка не задерживала остальные */
         ent_remove(e);
-        if (s_auto_fail < 6) s_auto_fail++;
-        s_auto_next = now_ms() + 2000 * s_auto_fail;
+        fail_note(id);
+        if (s_auto_fail < 15) s_auto_fail++;
+        i64 d = 2000LL * s_auto_fail;
+        if (d > TR_AUTO_BACKOFF_CAP_MS) d = TR_AUTO_BACKOFF_CAP_MS;
+        s_auto_next = now_ms() + d;
     } else {
         ent_clear_text(e);
         e->state = TRANS_ERR;
@@ -366,6 +418,8 @@ void trans_clear(void) {
     memset(s_fl, 0, sizeof s_fl);
     s_nfl = 0;
     s_nvis = 0;
+    s_nfail = 0;
+    memset(s_fail, 0, sizeof s_fail);
     s_epoch++;
     s_gen++;
     s_auto_next = 0;
@@ -385,11 +439,11 @@ static int msg_index(u64 id) {
     }
     return -1;
 }
-static bool auto_ok(int i, const char *tcode) {
+static bool auto_ok(int i, const char *tcode, i64 now) {
     const Message *m = &S.msgs[i];
     if (!m->id || m->author_id == S.me_id || m->state != MS_SENT) return false;
     const char *s = m->content;
-    if (!s || !s[0] || ent_find(m->id)) return false;
+    if (!s || !s[0] || ent_find(m->id) || fail_blocked(m->id, now)) return false;
     if (strchr(s, ATT_MARK)) {
         Buf q = {0};
         bool ok = trans_prepare(s, &q) && q.len > 0;
@@ -401,21 +455,36 @@ static bool auto_ok(int i, const char *tcode) {
     const char *det = trans_detect(s);
     return det && strcmp(det, tcode) != 0;
 }
-static bool auto_candidate(int *out_i) {
+static bool auto_candidate(i64 now, int *out_i) {
     if (!prefs()->trauto || O.demo || O.cli || S.nmsgs <= 0) return false;
     int tl = prefs()->trlang;
     if (tl < 0 || tl >= TRANS_LANG_COUNT) tl = 0;
     const char *tcode = trans_lang_code(tl);
     /* 1. Видимые в ленте сообщения, сверху вниз (как читает пользователь): после прокрутки
      * вверх переводятся именно они, а не только последние TR_AUTO_SCAN сообщений канала. */
+    int first_vis = -1, last_vis = -1;
     for (int k = 0; k < s_nvis; k++) {
         int idx = msg_index(s_vis[k]);
-        if (idx >= 0 && auto_ok(idx, tcode)) { *out_i = idx; return true; }
+        if (idx < 0) continue;
+        if (first_vis < 0 || idx < first_vis) first_vis = idx;
+        if (idx > last_vis) last_vis = idx;
+        if (auto_ok(idx, tcode, now)) { *out_i = idx; return true; }
     }
     /* 2. Свежие входящие канала — новые первыми (и запас, если лента ещё не отрисована). */
     int lo = S.nmsgs - TR_AUTO_SCAN;
     if (lo < 0) lo = 0;
-    for (int i = S.nmsgs - 1; i >= lo; i--) if (auto_ok(i, tcode)) { *out_i = i; return true; }
+    for (int i = S.nmsgs - 1; i >= lo; i--) if (auto_ok(i, tcode, now)) { *out_i = i; return true; }
+    /* 3. Остальная загруженная история: сначала ближайшие выше видимого окна (туда листают
+     * дальше вверх), затем промежуток до свежих сообщений, затем дыры внутри видимого окна. */
+    if (first_vis > 0) {
+        for (int i = first_vis - 1; i >= 0; i--) if (auto_ok(i, tcode, now)) { *out_i = i; return true; }
+    }
+    if (last_vis >= 0) {
+        for (int i = last_vis + 1; i < lo; i++) if (auto_ok(i, tcode, now)) { *out_i = i; return true; }
+        for (int i = last_vis - 1; i > first_vis; i--) if (auto_ok(i, tcode, now)) { *out_i = i; return true; }
+    } else {
+        for (int i = lo - 1; i >= 0; i--) if (auto_ok(i, tcode, now)) { *out_i = i; return true; }
+    }
     return false;
 }
 void trans_tick(void) {
@@ -424,13 +493,15 @@ void trans_tick(void) {
     i64 now = now_ms();
     if (now < s_auto_next) return;
     int idx = -1;
-    if (!auto_candidate(&idx)) return;
+    if (!auto_candidate(now, &idx)) return;
     if (tr_start(S.msgs[idx].id, true)) s_auto_next = now + TR_AUTO_GAP_MS + (now % 150);
 }
 i64 trans_next_wake(void) {
     if (!prefs()->trauto || O.demo || O.cli || S.nmsgs <= 0) return INT64_MAX;
     if (s_nfl > 0) return INT64_MAX;
+    i64 now = now_ms();
+    if (s_auto_next > now) return s_auto_next;
     int idx = -1;
-    if (!auto_candidate(&idx)) return INT64_MAX;
-    return s_auto_next;
+    if (auto_candidate(now, &idx)) return s_auto_next;
+    return fail_next_wake();
 }
