@@ -14,6 +14,7 @@
 #include <dwmapi.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <usp10.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,8 +39,18 @@ static double qpc_ms(void) {                     /* ASTRA_PERF: точные м�
 static bool s_diag_vis;                         /* ASTRA_DIAG_VIS: показать за экраном без активации (A/B CPU) */
 static HFONT f_norm, f_bold;
 static HFONT f_ital;                            /* курсив (SGR 3), при первой нужде */
-static HFONT f_wide;                            /* запасной шрифт для символов, которых нет в основном (CJK и пр.) */
-static bool f_wide_tried;
+#define FB_MAX 28
+static const WCHAR *const f_fb_faces[FB_MAX] = { /* запасные шрифты для символов, которых нет в основном (CJK, значки, эмодзи и пр.) */
+    L"MS Gothic", L"Yu Gothic", L"Microsoft YaHei", L"SimSun", L"Malgun Gothic",
+    L"Segoe UI Symbol", L"Segoe UI Emoji", L"Segoe UI Historic", L"Segoe UI",
+    L"Cambria Math", L"Ebrima", L"Gadugi", L"Javanese Text", L"Microsoft Himalaya",
+    L"Mongolian Baiti", L"Nirmala UI", L"Leelawadee UI", L"Myanmar Text",
+    L"Microsoft New Tai Lue", L"Microsoft Tai Le", L"Microsoft PhagsPa", L"MV Boli",
+    L"Sylfaen", L"Tahoma", L"Lucida Sans Unicode"
+};
+static HFONT f_fb[FB_MAX];                      /* создаются лениво, по первому нужному символу */
+static u8 f_fb_state[FB_MAX];                   /* 0 — ещё не пробовали, 1 — шрифта нет, 2 — создан */
+static struct { u32 cp; u8 style; u8 res; } fb_cache[512];   /* кэш: cp+начертание -> шрифт (0 — основной, 1..FB_MAX — f_fb[res-1], 255 — нет ни в одном) */
 static HFONT f_small[5];                        /* мелкая сетка картинок: высота клетки / K, K = 2..4 */
 static const WCHAR *face_used = L"Consolas";
 static int cw = 8, chh = 16, asc = 12;          /* клетка и базовая линия, пикселы */
@@ -114,11 +125,11 @@ static void fonts_make(void) {
     if (!b) b = n;
     if (f_bold && f_bold != f_norm) DeleteObject(f_bold);
     if (f_norm) DeleteObject(f_norm);
-    if (f_wide) DeleteObject(f_wide);
-    f_wide = NULL;
+    for (int i = 0; i < FB_MAX; i++) { if (f_fb[i]) DeleteObject(f_fb[i]); f_fb[i] = NULL; }
+    memset(f_fb_state, 0, sizeof f_fb_state);
+    memset(fb_cache, 0, sizeof fb_cache);
     if (f_ital) DeleteObject(f_ital);
     f_ital = NULL;
-    f_wide_tried = false;
     f_norm = n;
     f_bold = b;
     HGDIOBJ old = SelectObject(dc, f_norm);
@@ -359,16 +370,6 @@ static void fill(HDC dc, const RECT *r, u32 rgb) {
     SetBkColor(dc, cref(rgb));
     ExtTextOutW(dc, 0, 0, ETO_OPAQUE, r, NULL, 0, NULL);
 }
-/* Запасной шрифт той же высоты: подстановка шрифтов GDI (font linking) для CJK срабатывает не всегда —
- * тот же «日» то рисовался, то выходил квадратиком. Создаётся один раз, при первой нужде. */
-static HFONT wide_font(HDC dc) {
-    if (f_wide_tried) return f_wide;
-    f_wide_tried = true;
-    static const WCHAR *const faces[] = { L"MS Gothic", L"Yu Gothic", L"Microsoft YaHei", L"SimSun", L"Malgun Gothic", L"Segoe UI Symbol" };
-    int h = font_h();
-    for (size_t i = 0; i < sizeof faces / sizeof *faces && !f_wide; i++) f_wide = font_try(faces[i], h, FW_NORMAL, dc);
-    return f_wide;
-}
 /* Курсив (SGR 3): тот же шрифт с наклоном, создаётся при первой нужде. */
 static HFONT ital_font(HDC dc) {
     if (f_ital) return f_ital;
@@ -378,6 +379,69 @@ static HFONT ital_font(HDC dc) {
     f_ital = CreateFontIndirectW(&lf);
     (void)dc;
     return f_ital ? f_ital : f_norm;
+}
+/* Подстановка шрифтов для символов, которых нет в основном: GDI font linking срабатывает не для всех
+ * шрифтов и блоков Unicode (Cascadia/Consolas не подхватывают CJK, значки и эмодзи — выходили
+ * квадратики). Запасные шрифты той же высоты создаются лениво, по первому нужному символу; для
+ * каждого символа один раз проверяется, в каком шрифте есть глиф (BMP — GetGlyphIndicesW, вне BMP —
+ * ScriptShape из usp10), результат кладётся в fb_cache (сбрасывается в fonts_make). */
+static bool glyph_has(HDC dc, HFONT f, u32 cp) {
+    if (!f) return false;
+    HGDIOBJ old = SelectObject(dc, f);
+    bool ok = false;
+    if (cp <= 0xFFFF) {
+        WCHAR w = (WCHAR)cp;
+        WORD gi = 0xFFFF;
+        if (GetGlyphIndicesW(dc, &w, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR) ok = gi != 0xFFFF && gi != 0;
+    } else {
+        WCHAR w[2];
+        u32 v = cp - 0x10000;
+        w[0] = (WCHAR)(0xD800 + (v >> 10));
+        w[1] = (WCHAR)(0xDC00 + (v & 0x3FF));
+        SCRIPT_CACHE sc = NULL;
+        SCRIPT_ITEM it[4];
+        SCRIPT_CONTROL ctl = {0};
+        SCRIPT_STATE st = {0};
+        int ni = 0;
+        if (SUCCEEDED(ScriptItemize(w, 2, 4, &ctl, &st, it, &ni)) && ni >= 1) {
+            SCRIPT_ANALYSIS sa = it[0].a;
+            WORD gl[8], lc[8];
+            SCRIPT_VISATTR va[8];
+            int ng = 0;
+            if (SUCCEEDED(ScriptShape(dc, &sc, w, 2, 8, &sa, gl, lc, va, &ng)) && !sa.fNoGlyphIndex && ng > 0 && gl[0] != 0) ok = true;
+        }
+        if (sc) ScriptFreeCache(&sc);
+    }
+    SelectObject(dc, old);
+    return ok;
+}
+static HFONT fb_get(HDC dc, int i) {
+    if (i < 0 || i >= FB_MAX) return NULL;
+    if (!f_fb_state[i]) {
+        f_fb[i] = f_fb_faces[i] ? font_try(f_fb_faces[i], font_h(), FW_NORMAL, dc) : NULL;
+        f_fb_state[i] = f_fb[i] ? 2 : 1;
+    }
+    return f_fb_state[i] == 2 ? f_fb[i] : NULL;
+}
+static HFONT fb_pick(HDC dc, u32 cp, u8 style) {
+    HFONT mainf = style == 1 ? f_bold : style == 2 ? ital_font(dc) : f_norm;
+    if (cp <= 0x7E) return mainf;                /* ASCII есть в основном всегда */
+    unsigned h = ((cp * 2654435761u) ^ (style * 0x9E3779B9u)) & 511u;
+    u8 res;
+    if (fb_cache[h].cp == cp && fb_cache[h].style == style) res = fb_cache[h].res;
+    else {
+        res = 0;
+        if (!glyph_has(dc, mainf, cp)) {
+            res = 255;
+            for (int i = 0; i < FB_MAX; i++) {
+                HFONT f = fb_get(dc, i);
+                if (f && glyph_has(dc, f, cp)) { res = (u8)(i + 1); break; }
+            }
+        }
+        fb_cache[h].cp = cp; fb_cache[h].style = style; fb_cache[h].res = res;
+    }
+    if (res >= 1 && res <= FB_MAX) return f_fb[res - 1];
+    return mainf;
 }
 static int s_grey_cells, s_grey_x, s_grey_y;    /* диагностика: клетки с bg=0 (тема #313338) в кадре */
 static void draw_text(HDC dc, size_t ci, const RECT *r, const WCHAR *s, int n, const INT *dx) {
@@ -391,15 +455,48 @@ static void draw_text(HDC dc, size_t ci, const RECT *r, const WCHAR *s, int n, c
     if (G.ui && !G.bg[ci]) bg = 0x202225u;      /* как cell_bg: bg=0 — не тема #313338, а фон ленты */
     SetTextColor(dc, cref(fg));
     SetBkColor(dc, cref(bg));
-    SelectObject(dc, (a & A_ITAL) ? ital_font(dc) : (a & A_BOLD) ? f_bold : f_norm);
-    if (!dx && n >= 1 && s[0] > 0x7F) {          /* одиночный символ (широкий / вне BMP): есть ли он в основном шрифте */
-        WORD gi[2] = { 0, 0 };
-        if (GetGlyphIndicesW(dc, s, n, gi, GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR && gi[0] == 0xFFFF) {
-            HFONT wf = wide_font(dc);
-            if (wf) SelectObject(dc, wf);
+    u8 style = (a & A_ITAL) ? 2 : (a & A_BOLD) ? 1 : 0;
+    HFONT mainf = style == 2 ? ital_font(dc) : style == 1 ? f_bold : f_norm;
+    bool ascii = true;
+    for (int i = 0; i < n; i++) if ((u32)(unsigned short)s[i] > 0x7F) { ascii = false; break; }
+    if (ascii) {
+        SelectObject(dc, mainf);
+        ExtTextOutW(dc, r->left, r->top, ETO_OPAQUE | ETO_CLIPPED, r, s, (UINT)n, dx);
+    } else {
+        /* прогон режется на отрезки с одинаковым выбранным шрифтом; позиции клеток сохраняются */
+        int i = 0;
+        while (i < n) {
+            int start = i;
+            u32 cp; int ul;
+            if (s[i] >= 0xD800 && s[i] <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
+                cp = 0x10000u + (((u32)(unsigned short)s[i] - 0xD800u) << 10) + ((u32)(unsigned short)s[i + 1] - 0xDC00u);
+                ul = 2;
+            } else { cp = (u32)(unsigned short)s[i]; ul = 1; }
+            HFONT use = fb_pick(dc, cp, style);
+            i += ul;
+            while (i < n) {
+                u32 c2; int u2;
+                if (s[i] >= 0xD800 && s[i] <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
+                    c2 = 0x10000u + (((u32)(unsigned short)s[i] - 0xD800u) << 10) + ((u32)(unsigned short)s[i + 1] - 0xDC00u);
+                    u2 = 2;
+                } else { c2 = (u32)(unsigned short)s[i]; u2 = 1; }
+                if (fb_pick(dc, c2, style) != use) break;
+                i += u2;
+            }
+            RECT sr = *r;
+            const INT *sdx = dx;
+            if (dx) {
+                int off = 0, w = 0;
+                for (int k = 0; k < start; k++) off += dx[k];
+                for (int k = start; k < i; k++) w += dx[k];
+                sr.left = r->left + off;
+                sr.right = sr.left + w;
+                sdx = dx + start;
+            }
+            SelectObject(dc, use);
+            ExtTextOutW(dc, sr.left, sr.top, ETO_OPAQUE | ETO_CLIPPED, &sr, s + start, (UINT)(i - start), sdx);
         }
     }
-    ExtTextOutW(dc, r->left, r->top, ETO_OPAQUE | ETO_CLIPPED, r, s, (UINT)n, dx);
     if (a & A_UL) {
         int t = (int)dpi / 96;
         RECT u = { r->left, r->top + asc + 1, r->right, r->top + asc + 1 + (t < 1 ? 1 : t) };

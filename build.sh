@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Сборка форка FACKER1488/astra-ds (Astra DS Video 1.1.7 Beta): Windows x64, Git Bash + WinLibs GCC (ucrt64).
+# Сборка форка FACKER1488/astra-ds (Astra DS Video 1.1.8 Beta): Windows x64, Git Bash + WinLibs GCC (ucrt64).
 # Сначала зависимости: bash deps/build-deps.sh
 #   ./build.sh               — Astra DS Video (build/astra-ds-video.exe), единственная сборка форка
 #   ./build.sh check         — только компиляция объектов
@@ -27,7 +27,7 @@ INC="-I$PFX/include"
 PLAT_SRC="src/plat_win.c src/audio_wasapi.c src/gui_win.c src/gui_grid.c"
 DEFS="$DEFS -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DUNICODE -D_UNICODE -DASTRA_RASTER"   # окно умеет растр-картинки (просмотр фото)
 LDFLAGS="-static -static-libgcc -static-libstdc++ -Wl,--gc-sections -Wl,--dynamicbase -Wl,--nxcompat -Wl,--high-entropy-va"
-SYSLIBS="-lws2_32 -lcrypt32 -lsecur32 -lbcrypt -ladvapi32 -lole32 -loleaut32 -luuid -lavrt -lwer -lwinmm -liphlpapi -lksuser -luser32 -lgdi32 -ldwmapi -lshell32 -lshlwapi -lwintrust -ld3d11 -ldxgi -ldxguid -ldcomp"
+SYSLIBS="-lws2_32 -lcrypt32 -lsecur32 -lbcrypt -ladvapi32 -lole32 -loleaut32 -luuid -lavrt -lwer -lwinmm -liphlpapi -lksuser -luser32 -lgdi32 -lusp10 -ldwmapi -lshell32 -lshlwapi -lwintrust -ld3d11 -ldxgi -ldxguid -ldcomp"
 INC="$INC -isystem third_party/webview2"   # WebView2.h (капча при входе, src/captcha.c): официальный заголовок, без -Werror
 # Astra DS Video (демонстрация экрана, просмотр трансляций, камера) — единственная сборка форка
 EXE=$OUT/astra-ds-video.exe
