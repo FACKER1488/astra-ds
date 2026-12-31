@@ -2073,7 +2073,7 @@ void profile_apply(const cJSON *j) {
     const char *bio = jstr(gp, "bio");
     if (!bio || !*bio) bio = jstr(up, "bio");
     if (!bio || !*bio) bio = jstr(u, "bio");
-    pf_s[3] = pf_str(bio, true, 400);
+    pf_s[3] = pf_str(bio, true, 2000);
     PF.name = pf_s[0] ? pf_s[0] : "?";
     PF.username = pf_s[1] ? pf_s[1] : "";
     PF.pronouns = pf_s[2] ? pf_s[2] : "";

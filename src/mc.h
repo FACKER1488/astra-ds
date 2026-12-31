@@ -539,7 +539,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.1.10"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.1.11"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
@@ -941,6 +941,7 @@ void ui_dirty(void);
 void ui_dirty_anim(void);                        /* грязно только от анимации растра: без перестройки интерфейса */
 void ui_notice_clear(void);
 const char *ui_notice_text(void);                /* selftest: текст текущей плашки */
+void ui_test_card(u64 uid);                      /* selftest: открыть карточку профиля */
 void ui_render_if_dirty(void);
 void ui_notice(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Перевод видимой строки на язык интерфейса (ui.c, таблица ui_en.h); нет перевода — русская как есть.

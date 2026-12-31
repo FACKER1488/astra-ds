@@ -8319,8 +8319,18 @@ static void date_short(i64 unix_s, char *out, size_t n) {
     plat_localtime(unix_s, &t);
     snprintf(out, n, TR("%d %s %d г."), t.tm_mday, tr(mon[(t.tm_mon % 12 + 12) % 12]), t.tm_year + 1900);
 }
+static int card_bio_off, card_bio_max, card_bio_rows;   /* прокрутка «О СЕБЕ» в карточке */
+static int card_px, card_py, card_bw, card_bh;
+static u64 card_seen_uid;
+static void card_bio_scroll(int d) {
+    if (card_bio_max <= 0) return;
+    card_bio_off += d;
+    if (card_bio_off < 0) card_bio_off = 0;
+    if (card_bio_off > card_bio_max) card_bio_off = card_bio_max;
+}
 static void draw_card(int W, int H) {
     u64 uid = U.card_uid;
+    if (card_seen_uid != uid) { card_seen_uid = uid; card_bio_off = 0; card_bio_max = 0; }
     const Profile *pf = profile_state();
     bool have = pf && pf->id == uid && !pf->busy && !pf->error[0];
     int bw = 42;
@@ -8328,10 +8338,9 @@ static void draw_card(int W, int H) {
     char **bio = NULL;
     int nbio = 0;
     if (have && pf->bio && *pf->bio) {
-        char *b = san(pf->bio, false);
+        char *b = san(pf->bio, true);               /* переносы строк из «О СЕБЕ» сохраняем */
         nbio = help_wrap(b, bw - 4, &bio);
         free(b);
-        if (nbio > 4) { for (int i = 4; i < nbio; i++) free(bio[i]); nbio = 4; }
     }
     /* №99: полный профиль — по кнопке; общие серверы, друзья, связи — строками внизу */
     int ncn = have && pf->full ? (pf->nconn < 3 ? pf->nconn : 3) : 0;
@@ -8349,14 +8358,26 @@ static void draw_card(int W, int H) {
     extra += note_rows;
     const Relation *rc = rel_find(uid);
     bool actrow = rc && rc->type == REL_FRIEND && rc->act != MLA_NONE;   /* строка «игра - сколько играет» */
-    int bh = 13 + extra + (actrow ? 1 : 0) + (nbio ? nbio + 2 : 0) + (have && pf->nroles ? 1 : 0) + (have && pf->member_since_unix > 0 ? 1 : 0);
+    int nbio_all = nbio, nbio_vis = nbio;
+    int bh_base = 13 + extra + (actrow ? 1 : 0) + (have && pf->nroles ? 1 : 0) + (have && pf->member_since_unix > 0 ? 1 : 0);
+    if (nbio_all) {
+        int cap = H - 2 - bh_base - 2;              /* «О СЕБЕ» + строки + пустая строка после */
+        if (cap < 1) cap = 1;
+        if (nbio_vis > cap) nbio_vis = cap;         /* остальное — прокруткой */
+    }
+    int bh = bh_base + (nbio_all ? nbio_vis + 2 : 0);
     if (bh > H - 2) bh = H - 2;
-    if (bh < 10) { for (int i = 0; i < nbio; i++) free(bio[i]); free(bio); return; }
+    if (bh < 10) { for (int i = 0; i < nbio_all; i++) free(bio[i]); free(bio); return; }
+    card_bio_max = nbio_all > nbio_vis ? nbio_all - nbio_vis : 0;
+    card_bio_rows = nbio_vis;
+    if (card_bio_off > card_bio_max) card_bio_off = card_bio_max;
+    if (card_bio_off < 0) card_bio_off = 0;
     int px = U.card_x + 2, py = U.card_y - bh / 2;
     if (px + bw > W - 1) px = U.card_x - bw - 1;
     if (px < 0) px = 0;
     if (py + bh > H - 1) py = H - 1 - bh;
     if (py < 1) py = 1;
+    card_px = px; card_py = py; card_bw = bw; card_bh = bh;
     ovl_cut(px, py, bw, bh);
     u32 ut = bg_at(px, py), ub = bg_at(px, py + bh - 1);
     g_rect(px, py, bw, bh, C_MENU);
@@ -8401,11 +8422,18 @@ static void draw_card(int W, int H) {
     y++;
     if (pf && pf->id == uid && pf->busy) g_text(px + 2, y++, TR("загрузка профиля..."), bw - 4, C_MUTED, 0);
     else if (pf && pf->id == uid && pf->error[0]) { char *e = san(pf->error, false); g_texte(px + 2, y++, e, bw - 4, C_RED, 0); free(e); }
-    if (nbio) {
+    if (nbio_vis) {
+        if (nbio_all > nbio_vis) {
+            char sc[24];
+            snprintf(sc, sizeof sc, "%d-%d/%d", card_bio_off + 1, card_bio_off + nbio_vis, nbio_all);
+            int sl = (int)strlen(sc);
+            if (sl < bw - 8) g_text(px + bw - 2 - sl, y, sc, sl, C_MUTED, 0);
+        }
         g_text(px + 2, y++, TR("О СЕБЕ"), bw - 4, C_WHITE, AT_B);
-        for (int i = 0; i < nbio; i++) { g_text(px + 2, y++, bio[i], bw - 4, C_TEXT, 0); free(bio[i]); }
+        for (int i = 0; i < nbio_vis; i++) g_text(px + 2, y++, bio[card_bio_off + i], bw - 4, C_TEXT, 0);
         y++;
     }
+    for (int i = 0; i < nbio_all; i++) free(bio[i]);
     free(bio);
     {
         /* создание аккаунта видно по id и без запроса */
@@ -13114,6 +13142,7 @@ void ui_open_dm(u64 channel_id) {
 static void user_card(u64 uid, int x, int y) {
     if (!uid) return;
     if (U.card_uid) profile_close();
+    card_seen_uid = 0; card_bio_off = 0; card_bio_max = 0;
     U.card_uid = uid;
     U.card_x = x;
     U.card_y = y;
@@ -13121,6 +13150,7 @@ static void user_card(u64 uid, int x, int y) {
     Channel *c = chan_find(S.open_ch);
     profile_open(uid, c ? c->guild_id : 0);     /* о себе, местоимения, даты — по щелчку, без кэша */
 }
+void ui_test_card(u64 uid) { user_card(uid, 8, 4); }
 /* Открыть канал по id из любого места (#канал в тексте, Ctrl+K, переходы): выбрать его сервер. */
 void ui_open_channel(u64 id) {
     Channel *c = chan_find(id);
@@ -13881,6 +13911,11 @@ static void cancel_mode(void) {
 static void wheel(int x, int y, bool up) {
     if (U.menu) { U.menu = false; return; }
     img_scroll_hold(160);                        /* листаем: новые картинки — после остановки */
+    if (U.card_uid && card_bw > 0 && x >= card_px && x < card_px + card_bw && y >= card_py && y < card_py + card_bh) {
+        card_bio_scroll(up ? -3 : 3);
+        U.dirty = true;
+        return;
+    }
     switch (hit_area(x, y)) {
     case A_AR_HELP: U.help_scroll += up ? -3 : 3; if (U.help_scroll < 0) U.help_scroll = 0; break;
     case A_AR_RULES: rule_scroll += up ? -3 : 3; rules_scroll_clamp(); break;
@@ -14825,6 +14860,11 @@ static void handle_key(const Key *k) {
     if (U.card_uid && !U.help && !U.settings) {
         U.dirty = true;
         if (k->code == K_ENTER) { button(B_CARD_MSG, 0, 0); return; }
+        if (card_bio_max > 0 && (k->code == K_UP || k->code == K_DOWN || k->code == K_PGUP || k->code == K_PGDN)) {
+            int step = k->code == K_UP || k->code == K_DOWN ? 1 : (card_bio_rows > 1 ? card_bio_rows - 1 : 1);
+            card_bio_scroll(k->code == K_UP || k->code == K_PGUP ? -step : step);
+            return;
+        }
         U.card_uid = 0; profile_close();
         if (k->code == K_ESC) return;
     }

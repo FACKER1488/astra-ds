@@ -1952,6 +1952,41 @@ static void t_wave1(void) {
           "профиль (демо): имя, местоимения, о себе (многострочно), на сервере с, роли, цвет");
     profile_close();
     check(!pf->id && !pf->roles, "profile_close: освобождено, без кэша");
+    /* карточка: «О СЕБЕ» длинное, с пустыми строками, • и ★ — переносы сохраняются, текст листается целиком */
+    {
+        Buf jb = {0};
+        buf_puts(&jb, "{\"user\":{\"id\":\"1001\",\"username\":\"alice\",\"global_name\":\"Алиса\"},\"user_profile\":{\"bio\":\""
+            "RU(100%)\\nUA(100%)\\nENG(60%)\\n\\n"
+            "•furry•\\n•femboy•\\n•bisexual/gay•\\n\\n"
+            "Life a graph and Im at the BOTTOM\\n\\n"
+            "Certified clown,  unofficially licensed\\n\\n"
+            "I Main games:\\nDBD★\\nLethal Company★\\nCS2\\nRoblox\\nPvZGW2\\nWar Thunder\\nCasualties unknown★\\ndeadlock★\\n\\n"
+            "sleep: idk\"}}");
+        ui_test_card(1001);
+        cJSON *pj = json_parse(jb.p, jb.len);
+        profile_apply(pj);
+        json_done();
+        buf_free(&jb);
+        cur_take();
+        int xr, yr, xu, yu, xe, ye, xf, yf, xl, yl, xc, yc, xk, yk;
+        bool f1 = scr_find_ex(&cur, "RU(100%)", &xr, &yr, false) && scr_find_ex(&cur, "UA(100%)", &xu, &yu, false) &&
+                  scr_find_ex(&cur, "ENG(60%)", &xe, &ye, false) && scr_find_ex(&cur, "•furry•", &xf, &yf, false) &&
+                  scr_find_ex(&cur, "Life a graph and Im at the BOTTOM", &xl, &yl, false) &&
+                  scr_find_ex(&cur, "Certified clown,  unofficially", &xc, &yc, false) &&
+                  scr_find_ex(&cur, "licensed", &xk, &yk, false);
+        bool m1 = f1 && yu == yr + 1 && yf == ye + 2 && yl == yf + 4 && yk == yc + 1;   /* пустые строки и перенос сохранены */
+        bool m2 = !scr_has(&cur, "I Main games:") && scr_has(&cur, "О СЕБЕ");
+        bool m3 = false;
+        for (int i = 0; i < 8 && !m3; i++) { key(K_PGDN, 0); cur_take(); m3 = scr_has(&cur, "sleep: idk"); }
+        bool m4 = m3 && scr_has(&cur, "I Main games:") && scr_has(&cur, "DBD★") && scr_has(&cur, "Casualties unknown★") &&
+                  scr_has(&cur, "deadlock★");
+        key(K_UP, 0); cur_take();
+        bool m5 = !scr_has(&cur, "sleep: idk");                /* вверх на строку — последняя строка ушла из окна */
+        key(K_ESC, 0);
+        bool m6 = !profile_state()->id && !profile_state()->bio;
+        check(m1 && m2 && m3 && m4 && m5 && m6,
+              "карточка: «О СЕБЕ» сохраняет пустые строки и переносы (•, ★), листается (PgDn/Up) до I Main games ... sleep: idk, Esc закрывает");
+    }
     /* один экземпляр */
     if (!single_instance()) say("  (один экземпляр: уже запущен другой Astra DS — проверка пропущена)\n");
     else check(!single_instance(), "один экземпляр: второй запуск видит первый (мьютекс/абстрактный сокет, без файлов)");
