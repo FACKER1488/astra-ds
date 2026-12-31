@@ -1487,8 +1487,17 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND: return 1;               /* фон рисует WM_PAINT вместе с текстом: без мерцания */
     case WM_SIZE:
-        if (wp == SIZE_MINIMIZED && O.tray && !hidden) { tray_add(); if (tray_added) ShowWindow(h, SW_HIDE); return 0; }   /* --tray */
-        if (wp != SIZE_MINIMIZED && !hidden) on_size();
+        if (wp == SIZE_MINIMIZED) {
+            /* кнопка «свернуть»: в трей (настройка) или обычно — на панель задач; в обоих случаях
+             * тяжёлые буферы (GIF/стикеры/картинки/слои) освобождаем сразу, не дожидаясь ui_tick. */
+            if (app_min_to_tray() && !hidden) {
+                tray_add();
+                if (tray_added) { ShowWindow(h, SW_HIDE); ui_mem_release(); return 0; }
+            }
+            if (!hidden) ui_mem_release();
+            return 0;
+        }
+        if (!hidden) { on_size(); ui_dirty(); }
         return 0;
     case WM_DROPFILES: {                        /* перетащили файл в окно: первый — в отправку файла */
         HDROP hd = (HDROP)wp;
@@ -1513,7 +1522,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_HOTKEY:                            /* глобальные клавиши: 1 — показать/спрятать (HK_GSHOW), 2 — микрофон (HK_MIC с Ctrl/Alt) */
         if (wp == 1) {
-            if (IsWindowVisible(h) && !IsIconic(h)) { tray_add(); if (tray_added) ShowWindow(h, SW_HIDE); }
+            if (IsWindowVisible(h) && !IsIconic(h)) { tray_add(); if (tray_added) { ShowWindow(h, SW_HIDE); ui_mem_release(); } }
             else tray_show(h);
         } else if (wp == 2) {
             voice_toggle_mute();               /* работает и без фокуса окна: игра или другая программа */
@@ -1593,7 +1602,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
          * иначе — выход, как Ctrl+Q: интерфейс завершится сам и вернёт всё на место. */
         if (O.tray && prefs()->close_tray) {
             tray_add();
-            if (tray_added) { ShowWindow(h, SW_HIDE); return 0; }
+            if (tray_added) { ShowWindow(h, SW_HIDE); ui_mem_release(); return 0; }
         }
         tray_del();
         G.closed = true;

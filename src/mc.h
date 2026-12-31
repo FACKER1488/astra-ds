@@ -539,7 +539,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.1.11"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.1.12"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
@@ -942,6 +942,7 @@ void ui_dirty_anim(void);                        /* грязно только о
 void ui_notice_clear(void);
 const char *ui_notice_text(void);                /* selftest: текст текущей плашки */
 void ui_test_card(u64 uid);                      /* selftest: открыть карточку профиля */
+void ui_mem_release(void);                       /* окно свернули: тяжёлые буферы сразу освободить */
 void ui_render_if_dirty(void);
 void ui_notice(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Перевод видимой строки на язык интерфейса (ui.c, таблица ui_en.h); нет перевода — русская как есть.
@@ -1070,7 +1071,8 @@ extern char g_invite_url[1024];                 /* ссылка-приглаше
 enum { HK_QS, HK_FIND, HK_INBOX, HK_QUIT, HK_FULL, HK_HELP, HK_MIC, HK_SND, HK_LEAVE,
        HK_CALL, HK_ANSWER, HK_DECLINE, HK_VFX, HK_PTT, HK_VADDN, HK_VADUP, HK_GSHOW, HK_PANIC, HK_N };
 typedef struct {
-    bool tray;          /* сворачивать в трей (кнопка минус) */
+    bool tray;          /* трей включён: значок у часов, уведомления */
+    bool min_tray;      /* кнопка «свернуть» убирает окно в трей (false — на панель задач) */
     bool close_tray;    /* крестик окна — в трей, а не выход */
     bool sound;         /* звук уведомлений (короткий сигнал) */
     bool autostart;     /* запускать вместе с Windows */
@@ -1096,6 +1098,7 @@ typedef struct {
                          * открытых каналов и бесед; false — в шапке только текущий канал. По умолчанию вкл. */
     int trlang;         /* встроенный переводчик: целевой язык (индекс TRANS_LANG_*, по умолчанию ru) */
     bool trauto;        /* автоперевод входящих сообщений на trlang (по умолчанию выкл) */
+    bool eco;           /* режим сверх экономии: грузится только то, что на экране; ушло с экрана — сразу из ОЗУ */
 } AppPrefs;
 AppPrefs *prefs(void);
 void prefs_load(void);
@@ -1104,6 +1107,7 @@ void prefs_wipe(void);                          /* паник-кей: запис
 void prefs_apply(void);                         /* трей, режим уведомлений, автозапуск (реестр) */
 void img_photo_apply(void);                     /* включить/выключить img.c по настройке картинок */
 bool app_start_hidden(void);                    /* старт сразу свёрнутым в трей */
+bool app_min_to_tray(void);                     /* кнопка «свернуть»: в трей (а не на панель задач) */
 const Key *hk_combo(int action);                /* текущее сочетание действия (0..HK_N-1) */
 bool hk_match(int action, const Key *k);        /* эта клавиша — назначенное действие? */
 bool hk_set(int action, const Key *k);          /* назначить; false — сочетание недопустимо */

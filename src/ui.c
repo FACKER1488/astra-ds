@@ -150,7 +150,7 @@ enum {
     B_ADDSRV, B_GMENU, B_GINVITE, B_ADDFRIEND, B_TXT_EXP, B_TXT_DL, B_STARTASK, B_RV_X, B_EPH_HIDE, B_EMBEDS, B_MRETRY, B_MDISCARD,
     B_MICTEST, B_ZOOM_DN, B_ZOOM_0, B_ZOOM_UP, B_IV_X, B_IV_PREV, B_IV_NEXT, B_FSORT, B_FPREV, B_FNEXT, B_CSEL_X, B_CSEL_OK, B_ALERTS, B_REQS, B_RQTAB, B_RQ_OK, B_RQ_NO, B_CARD_KICK, B_CARD_FULL, B_RING_AGAIN, B_RING_STOP, B_RING_ALL_STOP, B_FULL, B_FILTER, B_STREAMER, B_NOTIFY, B_AVBIG, B_ARCH_X, B_FNEW, B_MEPROF, B_TM_X, B_RAMBAR, B_IMGCLICK, B_FSPOIL, B_FALT, B_MOD, B_FSEND, B_CARD_IGN, B_CARD_NOTE, B_NOTE_EDIT, B_RULES, B_RULES_OK, B_RULES_X, B_SOUNDS, B_HPF, B_LANG, B_UP_APPLY, B_UP_LATER, B_UP_RESTART, B_UP_CHECK, B_DUCK, B_SHARE, B_UP_ANYWAY, B_UP_CANCEL, B_PTT_SET, B_PTT_CLR, B_VADAUTO, B_VSTATUS, B_NS_OFF, B_NS_SPX, B_NS_RNN, B_WATCH, B_WATCH_STOP, B_WATCH_PICK, B_WATCH_FULL, B_WATCH_CHAT, B_WATCH_SHOW, B_CAM, B_CAM_PV, B_CAM_VIEW, B_CAM_TILE, B_ANON, B_MICG_DN, B_MICG_UP, B_MICG_0, B_HIDECAP,
     B_SP_PREV, B_SP_NEXT,
-    B_NSOUND, B_SNDTEST, B_TRAY, B_CLOSETRAY, B_AUTOST, B_STARTHID, B_HKRESET,
+    B_NSOUND, B_SNDTEST, B_TRAY, B_MINTRAY, B_CLOSETRAY, B_AUTOST, B_STARTHID, B_ECO, B_HKRESET,
     B_HK_BASE,                                  /* + HK_N строк-кнопок назначений клавиш (u8: до 255) */
     B_PHOTOM = B_HK_BASE + HK_N                 /* + 3 радио: мелкие / крупные / выкл (178..180, ВНЕ диапазона HK) */
 };
@@ -6345,11 +6345,14 @@ static void draw_settings(int W, int H) {
     case SS_APP: {
         AppPrefs *ap = prefs();
         g_text(x, y, TR("ТРЕЙ (ЗНАЧОК У ЧАСОВ)"), w, C_MUTED, AT_B);
-        g_button(x, y + 1, ap->tray ? TR("[x] Сворачивать в трей (кнопка минус)") : TR("[ ] Сворачивать в трей (кнопка минус)"),
+        g_button(x, y + 1, ap->tray ? TR("[x] Значок в трее и уведомления") : TR("[ ] Значок в трее и уведомления"),
                  w, ap->tray ? 1 : 0, B_TRAY);
-        g_button(x, y + 2, ap->close_tray ? TR("[x] Крестик окна - в трей, а не выход") : TR("[ ] Крестик окна - в трей, а не выход"),
+        if (ap->tray)
+            g_button(x, y + 2, ap->min_tray ? TR("[x] Кнопка свернуть - в трей, а не на панель задач") : TR("[ ] Кнопка свернуть - в трей, а не на панель задач"),
+                     w, ap->min_tray ? 1 : 0, B_MINTRAY);
+        g_button(x, y + (ap->tray ? 3 : 2), ap->close_tray ? TR("[x] Крестик окна - в трей, а не выход") : TR("[ ] Крестик окна - в трей, а не выход"),
                  w, ap->close_tray ? 1 : 0, B_CLOSETRAY);
-        y += 4;
+        y += ap->tray ? 5 : 4;
         g_text(x, y, TR("АВТОЗАПУСК"), w, C_MUTED, AT_B);
         g_button(x, y + 1, ap->autostart ? TR("[x] Запускать вместе с Windows") : TR("[ ] Запускать вместе с Windows"),
                  w, ap->autostart ? 1 : 0, B_AUTOST);
@@ -6391,7 +6394,13 @@ static void draw_settings(int W, int H) {
             snprintf(mb, sizeof mb, TR("Под картинки занято сейчас: %llu КБ (+аватары до 64 КБ)."),
                      (unsigned long long)(img_cache_bytes() / 1024));
             g_texte(x, cy + 3 + dr, mb, w, C_MUTED, 0);
+            y = cy + 4 + dr;
         }
+        g_text(x, y, TR("ПАМЯТЬ"), w, C_MUTED, AT_B);
+        g_button(x, y + 1, ap->eco ? TR("[x] Режим сверх экономии (только то, что на экране)") : TR("[ ] Режим сверх экономии (только то, что на экране)"),
+                 w, ap->eco ? 1 : 0, B_ECO);
+        lg_para(x, y + 2, w, TR("Всё, что ушло с экрана, сразу удаляется из ОЗУ; вернётся - загрузится заново. Экономнее всего, но прокрутка и картинки чуть медленнее."),
+                ap->eco ? C_GOLD : C_MUTED, false);
         break;
     }
     case SS_TRANS: {
@@ -11843,7 +11852,7 @@ static void fine_cell(char *e, u32 ch, u32 fg, u32 bg) {
  * выделяются по мере нужды. Наведение мыши перекрашивает строку ленты, и слой аватаров уходит заново —
  * без этого запаса круглая маска (а в демо и синтетика) пересчитывалась бы на каждое движение мыши. */
 #define FC_N 24
-static struct { u64 id; u32 under; short w, h; u8 kind; unsigned age; ImgCell *px; } fcache[FC_N];
+static struct { u64 id; u32 under; short w, h; u8 kind; unsigned age, fr; ImgCell *px; } fcache[FC_N];
 static unsigned fc_clock;
 static bool fine_pic(int kind, u64 id, int pw, int ph, u32 under, ImgCell *dst) {
     size_t n = (size_t)pw * (size_t)ph;
@@ -11852,6 +11861,7 @@ static bool fine_pic(int kind, u64 id, int pw, int ph, u32 under, ImgCell *dst) 
         if (fcache[i].px && fcache[i].id == id && fcache[i].kind == kind && fcache[i].w == pw && fcache[i].h == ph &&
             (kind != PK_AVR || fcache[i].under == under)) {
             fcache[i].age = ++fc_clock;
+            fcache[i].fr = frame_no;
             memcpy(dst, fcache[i].px, n * sizeof(ImgCell));
             return true;
         }
@@ -11862,10 +11872,16 @@ static bool fine_pic(int kind, u64 id, int pw, int ph, u32 under, ImgCell *dst) 
     if (!fcache[lru].px || (size_t)fcache[lru].w * (size_t)fcache[lru].h < n) { free(fcache[lru].px); fcache[lru].px = xmalloc(n * sizeof(ImgCell)); }
     memcpy(fcache[lru].px, dst, n * sizeof(ImgCell));
     fcache[lru].id = id; fcache[lru].kind = (u8)kind; fcache[lru].w = (short)pw; fcache[lru].h = (short)ph;
-    fcache[lru].under = under; fcache[lru].age = ++fc_clock;
+    fcache[lru].under = under; fcache[lru].age = ++fc_clock; fcache[lru].fr = frame_no;
     return true;
 }
-static void fine_cache_drop(void) { for (int i = 0; i < FC_N; i++) { free(fcache[i].px); fcache[i].px = NULL; fcache[i].age = 0; } }
+static void fine_cache_drop(void) { for (int i = 0; i < FC_N; i++) { free(fcache[i].px); fcache[i].px = NULL; fcache[i].age = 0; fcache[i].fr = 0; } }
+/* Сверх экономия: в кэше слоёв остаётся только то, что нарисовано в этом кадре. */
+static void fine_cache_eco_sweep(void) {
+    if (!prefs()->eco) return;
+    for (int i = 0; i < FC_N; i++)
+        if (fcache[i].px && fcache[i].fr != frame_no) { free(fcache[i].px); fcache[i].px = NULL; fcache[i].age = 0; fcache[i].fr = 0; }
+}
 
 /* ---- диагностика: почему картинка пошла мелкой сеткой, а не пикселями (причины отказа раstra) ---- */
 static bool menu_olap(int x, int y, int w, int h) {
@@ -11896,6 +11912,22 @@ static void picpool_drop(void) {
     }
     s_pic_bytes = 0;
     img_bg_inval();                             /* все адреса буферов ушли — кэш вписывания недействителен */
+}
+/* Сверх экономия: буферы превью, не заявленные в этом кадре, сразу освобождаются (копии в слотах
+ * окна живут только свой кадр и очищаются сами в gpic_commit). */
+static void picpool_eco_sweep(void) {
+    if (!prefs()->eco) return;
+    bool any = false;
+    for (int i = 0; i < PIC_POOL; i++) {
+        if (!picpool[i].buf || picpool[i].used == frame_no) continue;
+        wipe(picpool[i].buf, picpool[i].cap); free(picpool[i].buf);
+        s_pic_bytes = s_pic_bytes > picpool[i].cap ? s_pic_bytes - picpool[i].cap : 0;
+        picpool[i].buf = NULL; picpool[i].cap = 0;
+        free(picpool[i].url); picpool[i].url = NULL;
+        picpool[i].dw = picpool[i].dh = 0; picpool[i].bar = 0; picpool[i].used = 0;
+        any = true;
+    }
+    if (any) img_bg_inval();
 }
 /* Демо (--demo без сети): тот же синтез, что рисует клетки (pic_attach -> synth_eval), но сразу
  * в пиксели области — в окне превью тоже чистое, а не мыльное. */
@@ -12146,7 +12178,9 @@ static bool ui_anim_refresh(void) {
         } else if (giv_pic(a->x, a->y, a->w, a->h, picpool[a->pi].buf, a->pw, a->ph) < 0) { s_afr = 4; return false; }
         any = true;
     }
-    return any || skip;                          /* skip: только Lottie, их не рисовали — полный кадр не нужен */
+    bool ok = any || skip;                       /* skip: только Lottie, их не рисовали — полный кадр не нужен */
+    if (ok) picpool_eco_sweep();
+    return ok;
 }
 
 static bool av_raster_at(int x, int y, int w, int h, u64 uid, u32 bar) {
@@ -12680,6 +12714,8 @@ static void render(void) {
         t_term = now_ms();
         f->len = 0;
         emit_fine(f);
+        picpool_eco_sweep();
+        fine_cache_eco_sweep();
         t_fine = now_ms();
         s_draw_ms = t_draw - t_render;
         s_fine_ms = now_ms() - t_draw;
@@ -14115,7 +14151,19 @@ static void button(int id, int x, int y) {
         prefs()->tray = !prefs()->tray;
         O.tray = prefs()->tray && !O.no_tray;
         prefs_save();
-        ui_notice("%s", TR(prefs()->tray ? "сворачивание в трей включено" : "сворачивание в трей выключено"));
+        ui_notice("%s", TR(prefs()->tray ? "трей включён: значок у часов и уведомления" : "трей выключен"));
+        U.dirty = true;
+        break;
+    case B_MINTRAY:                                  /* кнопка «свернуть»: в трей или на панель задач */
+        prefs()->min_tray = !prefs()->min_tray;
+        prefs_save();
+        ui_notice("%s", TR(prefs()->min_tray ? "кнопка свернуть снова убирает окно в трей" : "кнопка свернуть сворачивает окно на панель задач"));
+        U.dirty = true;
+        break;
+    case B_ECO:                                      /* сверх экономия: только то, что на экране */
+        prefs()->eco = !prefs()->eco;
+        prefs_save();
+        ui_notice("%s", TR(prefs()->eco ? "режим сверх экономии включён: всё вне экрана сразу удаляется из ОЗУ" : "режим сверх экономии выключен"));
         U.dirty = true;
         break;
     case B_CLOSETRAY:
@@ -15197,6 +15245,11 @@ static void ui_mem_shrink(bool all) {
     fine_cache_drop();                           /* буферы слоёв окна: пересоберутся сами (в трее — безвредно, на экране — один тяжёлый кадр) */
     mem_trim_force();                            /* вернуть системе освободившиеся страницы кучи; в звонке отложится до его конца (mem_trim_tick) */
 }
+static bool mem_released;                        /* тяжёлые буферы уже освобождены при сворачивании окна */
+void ui_mem_release(void) {                      /* gui_win.c: кнопка «свернуть»/трей — освободить сразу, не ждав ui_tick */
+    ui_mem_shrink(true);
+    mem_released = true;
+}
 void ui_tick(void) {
     i64 now = now_ms();
     trans_tick();                                /* автоперевод входящих (если включён) */
@@ -15321,9 +15374,10 @@ void ui_tick(void) {
         static i64 mem_next;
         static bool hid_was;
         bool hid = gb_hidden();
-        if (hid && !hid_was) ui_mem_shrink(true);
+        if (hid && !hid_was) { if (!mem_released) ui_mem_shrink(true); }
         else if (!hid && now >= mem_next) { ui_mem_shrink(false); mem_next = now + 10 * 60 * 1000; }
         if (hid) mem_next = now + 10 * 60 * 1000;
+        if (!hid) mem_released = false;
         if (!hid) img_expire();                  /* растры старше 2-3 мин — вон; кадры могли не идти (окно простаивает) */
         mem_trim_tick();                         /* вернуть куче освобождённое крупными порциями (не чаще раза в 5 с, не в звонке) */
         hid_was = hid;

@@ -1359,20 +1359,23 @@ void img_enable(bool on) { if (!on) img_forget(); s_on = on; win_log("img: enabl
 void img_expire(void) {
     if (!s_frames) return;
     i64 now = now_ms();
+    bool eco = prefs()->eco;
     FOR_ACT(e) {
         if (e->state != ST_READY || e->kind != K_BG || e->gen == s_gen) continue;
         if (!e->pix && !e->lrun) continue;
-        if (now - e->shown_at >= BG_KEEP_MS) ent_free(e);
+        if (eco || now - e->shown_at >= BG_KEEP_MS) ent_free(e);   /* сверх экономия: ушло с экрана — сразу вон */
     }
 }
 /* Ближайший срок выгрузки растра (для цикла ожидания): пока кадры не идут, проснуться ровно к нему. */
 i64 img_expire_deadline(void) {
     if (!s_frames) return INT64_MAX;
     i64 t = INT64_MAX;
+    bool eco = prefs()->eco;
     FOR_ACT(e) {
         if (e->state != ST_READY || e->kind != K_BG || e->gen == s_gen) continue;
         if (!e->pix && !e->lrun) continue;
-        if (e->shown_at + BG_KEEP_MS < t) t = e->shown_at + BG_KEEP_MS;
+        i64 due = eco ? now_ms() : e->shown_at + BG_KEEP_MS;
+        if (due < t) t = due;
     }
     return t;
 }
@@ -1380,14 +1383,15 @@ i64 img_expire_deadline(void) {
 void img_frame(void) {
     if (s_frames) {
         i64 now = now_ms();
+        bool eco = prefs()->eco;                 /* сверх экономия: ничего не держим вне экрана */
         FOR_ACT(e) {
             if (e->state == ST_WANT && e->seen_at > now) e->gen = s_gen;   /* отложена: ждёт раскадровки Lottie, не терять */
-            bool keep = e->state == ST_READY && (e->kind == K_AV || e->kind == K_BG || e->anim);
-            if (!keep && e->kind == K_BG && e->state == ST_LOAD) keep = true;
+            bool keep = !eco && e->state == ST_READY && (e->kind == K_AV || e->kind == K_BG || e->anim);
+            if (e->kind == K_BG && e->state == ST_LOAD && (!eco || e->gen == s_gen)) keep = true;
             /* растровые кадры (Lottie live, APNG/GIF) просят не каждый кадр: слой мелкой сетки
              * пересылается только при изменении. Даём записи дожить до конца загрузки, иначе
              * она создаётся и выбрасывается по кругу и картинка никогда не начнёт качаться. */
-            if (!keep && (e->lrp || e->panim) && e->state == ST_WANT &&
+            if (!keep && (e->lrp || e->panim) && e->state == ST_WANT && (!eco || e->gen == s_gen) &&
                 now - e->seen_at < 5000) { keep = true; e->gen = s_gen; }   /* и пусть качается */
             if (e->gen != s_gen && !e->busy && !keep)
                 ent_free(e);
@@ -3318,9 +3322,10 @@ int img_anim_bgra(const char *url, int aw, int ah, u32 bar, u32 *dst) {
 /* Давно не показанные растровые кадры анимаций — вон (зовётся из img_frame). */
 static void pa_expire(void) {
     i64 now = now_ms();
+    bool eco = prefs()->eco;
     for (int k = 0; k < NPANIM; k++) {
         PixAnim *p = &s_pa[k];
-        if (p->frames && p->gen != s_gen && now - p->shown_at >= BG_KEEP_MS) pa_drop(p);
+        if (p->frames && p->gen != s_gen && (eco || now - p->shown_at >= BG_KEEP_MS)) pa_drop(p);
     }
 }
 
@@ -3727,11 +3732,14 @@ void img_forget(void) {
  * (dl_end); state после освобождения — ST_FREE, следующий запрос качает картинку заново. */
 void img_mem_free(bool all) {
     i64 now = now_ms();
+    bool eco = prefs()->eco;
     if (all) for (int k = 0; k < NPANIM; k++) if (s_pa[k].frames) pa_drop(&s_pa[k]);   /* потоковые анимации: файл+декодер тоже тяжёлые */
     FOR_ACT(e) {
-        if (e->kind != K_BG) continue;
-        if (!all && (e->gen == s_gen || now - e->shown_at < BG_KEEP_MS)) continue;   /* на экране или в окне 2-3 мин — оставить */
-        ent_free(e);
+        if (!all) {
+            if (e->kind != K_BG) continue;
+            if (e->gen == s_gen || (!eco && now - e->shown_at < BG_KEEP_MS)) continue;   /* на экране или в окне 2-3 мин — оставить */
+        }
+        ent_free(e);                             /* all: и лёгкие клетки/кадры анимаций — всё вон */
     }
 }
 
@@ -4200,6 +4208,67 @@ int img_selftest(void (*check)(bool ok, const char *what)) {
         vis = vis && big_ok;
     }
     check(dflt && vis, "картинки: стандартный аватар без сети; аватары вне экрана — до 64 КБ, вытесняются давние; пауза 150 мс");
+    /* сверх экономия: грузится и живёт в ОЗУ только то, что на экране; ушло с экрана — сразу вон */
+    {
+        bool eco0 = prefs()->eco;
+        prefs()->eco = true;
+        img_forget();
+        s_on = true;
+        O.demo = false;
+        img_frame();
+        u64 ida[2] = { 9101, 9102 };
+        for (int i = 0; i < 2; i++) {
+            snprintf(hsh, sizeof hsh, "%032x", i + 1);
+            img_avatar(ida[i], hsh, 4, 2, av);
+            Ent *e = find(square_key("avatars", ida[i], hsh), K_AV, 4, 2);
+            if (e) { ImgCell *c2 = malloc(sizeof(ImgCell) * 8); memset(c2, ' ', sizeof(ImgCell) * 8); put_ready(e, c2); }
+        }
+        u32 ebuf[20 * 10];
+        const char *eu = "https://cdn.discordapp.com/attachments/1/2/e.jpg";
+        char ue[700];
+        u64 ek = 0;
+        att_url(eu, 40, 20, false, ue, sizeof ue, &ek);
+        img_bgra(eu, 0, 0, 20, 10, 0x0d0e10u, ebuf);
+        Ent *be = find_bg(ek);
+        if (be) {
+            u32 *pp = malloc((size_t)be->w * be->h * 4);
+            if (pp) { memset(pp, 0x40, (size_t)be->w * be->h * 4); put_ready_pix(be, pp); }
+        }
+        u64 ak = 0xabcdef12u;
+        Ent *ae = want(ak, K_AV, 4, 2, "https://cdn.discordapp.com/avatars/9191/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg?size=128", 0);
+        if (ae) {
+            ae->animn = 2;
+            ae->anim = calloc((size_t)2 * ae->w * ae->h, sizeof(ImgCell));
+            ae->adel = calloc(2, sizeof(u16));
+            ae->astk = 0;
+            ae->anim_t = now_ms();
+            s_anbytes += anim_bytes(ae);
+            ent_set(ae, ST_READY);
+        }
+        memset(&s_pa[0], 0, sizeof s_pa[0]);
+        s_pa[0].frames = malloc(16);
+        s_pa[0].w = 2; s_pa[0].h = 2; s_pa[0].n = 1;
+        s_pa[0].gen = s_gen;
+        s_pa[0].shown_at = now_ms();
+        s_pabytes += 16;
+        img_frame();                                /* новый кадр: запрошенное в прошлом кадре ещё живо */
+        bool eco_ok = count_used() == 4 && ae && ae->state == ST_READY && s_pa[0].frames != NULL;
+        snprintf(hsh, sizeof hsh, "%032x", 2);
+        img_avatar(ida[1], hsh, 4, 2, av);          /* на экране остаётся только аватар 9102 */
+        img_bgra(eu, 0, 0, 20, 10, 0x0d0e10u, ebuf);        /* и растровый кадр */
+        img_frame();                                /* начало следующего кадра: невидимое — сразу вон */
+        Ent *a2 = find(square_key("avatars", ida[1], hsh), K_AV, 4, 2);
+        char h1[40];
+        snprintf(h1, sizeof h1, "%032x", 1);
+        Ent *a1 = find(square_key("avatars", ida[0], h1), K_AV, 4, 2);
+        Ent *bg2 = find_bg(ek);
+        eco_ok = eco_ok && a2 && a2->state == ST_READY && !a1 && !find(ak, K_AV, 4, 2) &&
+                 bg2 && bg2->state == ST_READY && count_used() == 2 && s_pa[0].frames == NULL && s_pabytes == 0;
+        img_forget();
+        prefs()->eco = eco0;
+        img_frame();
+        check(eco_ok, "картинки: сверх экономия — вне экрана аватары, растры, GIF-кадры и потоковые анимации освобождаются сразу");
+    }
     /* предел кадра и память неудач */
     img_frame();
     bool lim = true;

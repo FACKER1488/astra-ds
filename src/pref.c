@@ -31,11 +31,11 @@ void win_log(const char *fmt, ...);              /* plat_win.c: журнал о�
 
 /* ---------- настройки ---------- */
 
-static AppPrefs PR = { .tray = true, .close_tray = true, .sound = true,
+static AppPrefs PR = { .tray = true, .min_tray = true, .close_tray = true, .sound = true,
                        .autostart = true, .start_hidden = true, .notify = NOTIFY_PLAIN,
                        .photo = 1, .media = true, .stickopt = false, .stickheavy = true, .chatimg = false, .hwdec = true,
                        .opencode = false, .autoupdate = true, .tabs = true,
-                       .trlang = 0, .trauto = false };
+                       .trlang = 0, .trauto = false, .eco = false };
 static bool loaded;                             /* настройки прочитаны: изменения сохраняются */
 
 AppPrefs *prefs(void) { return &PR; }
@@ -60,6 +60,12 @@ bool app_start_hidden(void) {                   /* старт свёрнутым
     if (O.minimized) return true;
     if (O.autostarted) return PR.start_hidden && O.tray;
     return false;
+}
+
+/* Кнопка «свернуть»: в трей, только если трей включён и так выбрано в настройках;
+ * иначе окно сворачивается обычно — на панель задач. */
+bool app_min_to_tray(void) {
+    return O.tray && !O.no_tray && PR.min_tray;
 }
 
 /* ---------- горячие клавиши ---------- */
@@ -292,6 +298,7 @@ static void prefs_parse(const char *s) {
                 const char *key = ln, *val = eq + 1;
                 bool v = false;
                 if (!strcmp(key, "tray") && num_val(val, &v)) PR.tray = v;
+                else if (!strcmp(key, "mintray") && num_val(val, &v)) PR.min_tray = v;
                 else if (!strcmp(key, "close") && num_val(val, &v)) PR.close_tray = v;
                 else if (!strcmp(key, "sound") && num_val(val, &v)) PR.sound = v;
                 else if (!strcmp(key, "autostart") && num_val(val, &v)) PR.autostart = v;
@@ -316,6 +323,7 @@ static void prefs_parse(const char *s) {
                     if (ok && lv >= 0 && lv < TRANS_LANG_COUNT) PR.trlang = lv;
                 }
                 else if (!strcmp(key, "trauto") && num_val(val, &v)) PR.trauto = v;
+                else if (!strcmp(key, "eco") && num_val(val, &v)) PR.eco = v;
                 else if (!strncmp(key, "hk_", 3) && *val) {
                     for (int i = 0; i < HK_N; i++)
                         if (!strcmp(key + 3, HK_ID[i])) {
@@ -341,11 +349,11 @@ void prefs_load(void) {
 void prefs_save(void) {
     if (!loaded) return;                         /* --demo, --no-save: значения только в памяти */
     char *b = xmalloc(APP_CAP);
-    int k = snprintf(b, APP_CAP, APP_HEAD "tray=%d\nclose=%d\nsound=%d\nautostart=%d\nstart=%d\nnotify=%d\nphoto=%d\nmedia=%d\nstickopt=%d\nstickheavy=%d\nchatimg=%d\nhwdec=%d\nopencode=%d\nautoupdate=%d\ntabs=%d\ntrlang=%d\ntrauto=%d\n",
-                     PR.tray ? 1 : 0, PR.close_tray ? 1 : 0, PR.sound ? 1 : 0,
+    int k = snprintf(b, APP_CAP, APP_HEAD "tray=%d\nmintray=%d\nclose=%d\nsound=%d\nautostart=%d\nstart=%d\nnotify=%d\nphoto=%d\nmedia=%d\nstickopt=%d\nstickheavy=%d\nchatimg=%d\nhwdec=%d\nopencode=%d\nautoupdate=%d\ntabs=%d\ntrlang=%d\ntrauto=%d\neco=%d\n",
+                     PR.tray ? 1 : 0, PR.min_tray ? 1 : 0, PR.close_tray ? 1 : 0, PR.sound ? 1 : 0,
                      PR.autostart ? 1 : 0, PR.start_hidden ? 1 : 0, PR.notify, PR.photo, PR.media ? 1 : 0, PR.stickopt ? 1 : 0,
                      PR.stickheavy ? 1 : 0, PR.chatimg ? 1 : 0, PR.hwdec ? 1 : 0, PR.opencode ? 1 : 0, PR.autoupdate ? 1 : 0,
-                     PR.tabs ? 1 : 0, PR.trlang, PR.trauto ? 1 : 0);
+                     PR.tabs ? 1 : 0, PR.trlang, PR.trauto ? 1 : 0, PR.eco ? 1 : 0);
     for (int i = 0; i < HK_N && k > 0 && (size_t)k < APP_CAP - 80; i++) {
         char c[48];
         combo_text(&HK[i], c, sizeof c);
@@ -545,6 +553,35 @@ int prefs_selftest(void (*check)(bool ok, const char *what)) {
         prefs_parse(APP_HEAD "trauto=0\n");
         check(!PR.trauto, "pref: автоперевод выключается"); if (PR.trauto) st |= 1;
         PR.trlang = wl; PR.trauto = wa;
+        n0++;
+    }
+    {   /* кнопка «свернуть»: трей по настройке mintray; без трея — всегда панель задач */
+        bool was = PR.min_tray;
+        PR.min_tray = true;
+        prefs_parse(APP_HEAD "mintray=0\n");
+        check(!PR.min_tray, "pref: кнопка свернуть — на панель задач (mintray=0)"); if (PR.min_tray) st |= 1;
+        prefs_parse(APP_HEAD "mintray=1\n");
+        check(PR.min_tray, "pref: кнопка свернуть — в трей (mintray=1)"); if (!PR.min_tray) st |= 1;
+        PR.min_tray = was;
+        bool wt = O.tray, wn = O.no_tray; PR.min_tray = true; O.no_tray = false; O.tray = true;
+        bool a = app_min_to_tray();
+        PR.min_tray = false; bool b = app_min_to_tray();
+        PR.min_tray = true; O.tray = false; bool c = app_min_to_tray();
+        O.tray = wt; O.no_tray = wn; PR.min_tray = was;
+        check(a && !b && !c, "pref: сворачивание в трей — по mintray и только при включённом трее");
+        if (!(a && !b && !c)) st |= 1;
+        n0++;
+    }
+    {   /* режим сверх экономии: по умолчанию выкл, читается/сохраняется ключом eco */
+        bool was = PR.eco;
+        PR.eco = false;
+        prefs_parse(APP_HEAD "eco=1\n");
+        check(PR.eco, "pref: режим сверх экономии включается (eco=1)"); if (!PR.eco) st |= 1;
+        prefs_parse(APP_HEAD "eco=0\n");
+        check(!PR.eco, "pref: режим сверх экономии выключается (eco=0)"); if (PR.eco) st |= 1;
+        prefs_parse(APP_HEAD "eco=2\n");
+        check(!PR.eco, "pref: мусор в eco игнор"); if (PR.eco) st |= 1;
+        PR.eco = was;
         n0++;
     }
     hk_reset();                                  /* проверки меняли сочетания — вернуть по умолчанию */
