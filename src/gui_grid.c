@@ -288,8 +288,10 @@ static void put_cell(int x, int y, u32 c, u8 a, u8 f, u8 b) {
 static void erase(int y, int x0, int x1) {          /* [x0, x1) строки y */
     if (x0 < 0) x0 = 0;
     if (x1 > G.cols) x1 = G.cols;
-    if (x0 > 0 && x0 < G.cols && G.ch[(size_t)y * G.cols + x0] == 0) x0--;   /* не резать широкий символ */
-    if (x1 < G.cols && G.ch[(size_t)y * G.cols + x1] == 0) put_cell(x1, y, ' ', 0, 0, G.cur_bg);
+    if (x0 > x1) x0 = x1;
+    /* не резать широкий символ (2 и больше клеток): расширяем стирание до его границ */
+    while (x0 > 0 && x0 < G.cols && G.ch[(size_t)y * G.cols + x0] == 0) x0--;
+    while (x1 < G.cols && x1 > x0 && G.ch[(size_t)y * G.cols + x1] == 0) x1++;
     for (int x = x0; x < x1; x++) put_cell(x, y, ' ', 0, 0, G.cur_bg);
 }
 static void erase_all(void) { for (int y = 0; y < G.rows; y++) erase(y, 0, G.cols); }
@@ -319,12 +321,20 @@ static void print_cp(u32 c) {
         if (w > G.cols) return;
     }
     int x = G.cx, y = G.cy;
-    size_t i = (size_t)y * G.cols + x;
-    if (G.ch[i] == 0 && x > 0) put_cell(x - 1, y, ' ', G.at[i - 1], G.fg[i - 1], G.bg[i - 1]);   /* затёрта правая половина */
-    int end = x + w;                             /* после символа: хвост чужого широкого символа */
-    if (end < G.cols && G.ch[i + (size_t)w] == 0) put_cell(end, y, ' ', G.at[i + (size_t)w], G.fg[i + (size_t)w], G.bg[i + (size_t)w]);
+    size_t row = (size_t)y * G.cols, i = row + x;
+    /* x внутри чужого широкого символа: его начало и левые продолжения затираем пробелами */
+    if (G.ch[i] == 0 && x > 0) {
+        int s = x;
+        while (s > 0 && G.ch[row + s] == 0) s--;
+        for (int k = s; k < x; k++) put_cell(k, y, ' ', G.at[row + k], G.fg[row + k], G.bg[row + k]);
+    }
+    int end = x + w;                             /* после символа: хвост чужого широкого символа (нули-продолжения) */
+    while (end < G.cols && G.ch[row + end] == 0) {
+        put_cell(end, y, ' ', G.at[row + end], G.fg[row + end], G.bg[row + end]);
+        end++;
+    }
     put_cell(x, y, c, G.cur_at, G.cur_fg, G.cur_bg);
-    if (w == 2) put_cell(x + 1, y, 0, G.cur_at, G.cur_fg, G.cur_bg);
+    for (int k = 1; k < w; k++) put_cell(x + k, y, 0, G.cur_at, G.cur_fg, G.cur_bg);
     G.cx += w;
 }
 

@@ -187,7 +187,9 @@ static const Range WIDE[] = {
     {0x2728, 0x2728}, {0x274C, 0x274C}, {0x274E, 0x274E}, {0x2753, 0x2755}, {0x2757, 0x2757}, {0x2795, 0x2797},
     {0x27B0, 0x27B0}, {0x27BF, 0x27BF}, {0x2B1B, 0x2B1C}, {0x2B50, 0x2B50}, {0x2B55, 0x2B55}, {0x2E80, 0x303E},
     {0x3041, 0x33FF}, {0x3400, 0x4DBF}, {0x4E00, 0x9FFF}, {0xA000, 0xA4CF}, {0xA960, 0xA97F}, {0xAC00, 0xD7A3},
-    {0xF900, 0xFAFF}, {0xFE10, 0xFE19}, {0xFE30, 0xFE6F}, {0xFF00, 0xFF60}, {0xFFE0, 0xFFE6}, {0x16FE0, 0x16FE4},
+    {0xF900, 0xFAFF}, {0xFE10, 0xFE19}, {0xFE30, 0xFE6F}, {0xFF00, 0xFF60}, {0xFFE0, 0xFFE6},
+    {0x12000, 0x1254F},  /* клинопись (Segoe UI Historic): без GUI-хука 2 клетки; окно меряет реальную ширину глифа */
+    {0x16FE0, 0x16FE4},
     {0x17000, 0x18CFF}, {0x1B000, 0x1B2FF}, {0x1F000, 0x1FAFF}, {0x20000, 0x2FFFD}, {0x30000, 0x3FFFD},
 };
 static bool in_ranges(const Range *r, int n, u32 c) {
@@ -200,10 +202,13 @@ static bool in_ranges(const Range *r, int n, u32 c) {
     }
     return false;
 }
+static int (*width_hook)(u32 cp);              /* GUI уточняет ширину редких знаков вне BMP по реальному шрифту */
+void cp_width_hook(int (*fn)(u32 cp)) { width_hook = fn; }
 int cp_width(u32 c) {
     if (c == 0 || c == 0x200D) return 0;
     if (c < 0x300) return 1;
     if (in_ranges(ZERO, (int)(sizeof ZERO / sizeof *ZERO), c)) return 0;
+    if (c > 0xFFFF && width_hook) { int w = width_hook(c); if (w > 0) return w; }
     if (in_ranges(WIDE, (int)(sizeof WIDE / sizeof *WIDE), c)) return 2;
     return 1;
 }

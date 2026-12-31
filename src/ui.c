@@ -1055,7 +1055,7 @@ static void in_clear(void) { buf_wipe(&U.in); U.cur = 0; }
 /* ======================= сетка клеток ======================= */
 /* Стиль описан в DESIGN.md. Графика интерфейса — только символы ASCII 0x20..0x7E; цвет — палитра
  * тёмной темы Discord (SGR 38;2 / 48;2). Клетка: символ, цвет текста + атрибуты, цвет фона.
- * Код символа 0 — правая половина широкого символа слева. */
+ * Код символа 0 — продолжение широкого символа слева (одна или несколько клеток; клинопись — до 12). */
 #define AT_B 1                                   /* жирный */
 #define AT_U 2                                   /* подчёркнутый */
 #define AT_I 4                                   /* инверсия: курсор строки ввода */
@@ -1515,21 +1515,35 @@ static void grid_ensure(int w, int h) {
 /* Символ шириной cw (1 или 2) цветом fg с атрибутами a; фон клетки сохраняется. */
 static void g_put(int x, int y, u32 cp, int cw, u32 fg, int a) {
     if (y < 0 || y >= U.gh || x < 0 || x + cw > U.gw || cw < 1) return;
-    if (!GC(x, y).cp && x > 0) GC(x - 1, y).cp = ' ';
+    /* Если левый край попал в продолжение широкого символа (2+ клеток), его начало до x — в пробелы. */
+    if (!GC(x, y).cp && x > 0) {
+        int s = x;
+        while (s > 0 && !GC(s, y).cp) s--;
+        for (int i = s; i < x; i++) GC(i, y).cp = ' ';
+    }
     int last = x + cw - 1;
-    if (last + 1 < U.gw && !GC(last + 1, y).cp) GC(last + 1, y).cp = ' ';
+    /* Хвост чужого широкого символа правее нового: нули-продолжения — в пробелы. */
+    for (int i = last + 1; i < U.gw && !GC(i, y).cp; i++) GC(i, y).cp = ' ';
     GC(x, y).cp = cp;
     GC(x, y).fg = RGB_OF(fg) | (u32)a << 24;
-    if (cw == 2) { GC(x + 1, y).cp = 0; GC(x + 1, y).fg = GC(x, y).fg; GC(x + 1, y).bg = GC(x, y).bg; }
+    for (int k = 1; k < cw; k++) { GC(x + k, y).cp = 0; GC(x + k, y).fg = GC(x, y).fg; GC(x + k, y).bg = GC(x, y).bg; }
 }
 static void g_ch(int x, int y, char c, u32 fg, int a) { g_put(x, y, (u32)(unsigned char)c, 1, fg, a); }
 /* Прямоугольник фона (пробелы). */
 static void g_rect(int x, int y, int w, int h, u32 bg) {
-    for (int j = y; j < y + h; j++) for (int i = x; i < x + w; i++) {
-        if (i < 0 || j < 0 || i >= U.gw || j >= U.gh) continue;
-        if (!GC(i, j).cp && i > 0) GC(i - 1, j).cp = ' ';
-        if (i + 1 < U.gw && !GC(i + 1, j).cp && i + 1 >= x + w) GC(i + 1, j).cp = ' ';
-        GC(i, j) = (Cell){ ' ', C_TEXT, bg };
+    for (int j = y; j < y + h; j++) {
+        if (j < 0 || j >= U.gh) continue;
+        int xa = x < 0 ? 0 : x, xb = x + w > U.gw ? U.gw : x + w;
+        if (xa >= xb) continue;
+        /* Широкий символ (2+ клеток) на краю прямоугольника не режем: его клетки вне прямоугольника — в пробелы. */
+        if (!GC(xa, j).cp) {
+            int s = xa;
+            while (s > 0 && !GC(s, j).cp) s--;
+            for (int i = s; i < xa; i++) GC(i, j).cp = ' ';
+        }
+        if (xb < U.gw && !GC(xb, j).cp)
+            for (int i = xb; i < U.gw && !GC(i, j).cp; i++) GC(i, j).cp = ' ';
+        for (int i = xa; i < xb; i++) GC(i, j) = (Cell){ ' ', C_TEXT, bg };
     }
 }
 /* Только фон, символы остаются. */
@@ -1636,9 +1650,10 @@ static void g_line_out_from(Buf *b, int y, int x0, int lim) {
         if (!c.cp) continue;
         int a = AT_OF(c.fg) & (AT_B | AT_U | AT_I | AT_IT | AT_ST);
         u32 fg = RGB_OF(c.fg);
-        bool wide = x + 1 < U.gw && !GC(x + 1, y).cp;
+        int w = 1;
+        while (x + w < U.gw && !GC(x + w, y).cp) w++;          /* клетки широкого символа: 2 или больше */
         if (a != cur || fg != cfg || c.bg != cbg) { sgr_out(b, a, fg, c.bg); cur = a; cfg = fg; cbg = c.bg; }
-        if (wide && x + 1 >= lim) { buf_put(b, " ", 1); continue; }
+        if (w > 1 && x + w > lim) { buf_put(b, " ", 1); continue; }
         char e[4];
         int k = utf8_enc(c.cp, e);
         buf_put(b, e, (size_t)k);
@@ -12552,8 +12567,8 @@ static void render(void) {
             int e = sg;
             while (e < NSEG && (ch >> e & 1)) e++;
             int x0 = seg_x(sg, W), x1 = seg_x(e, W);
-            while (x0 > 0 && !GC(x0, y).cp) x0--;          /* правая половина широкого символа — с левой */
-            if (x1 < W && x1 > x0 && !GC(x1, y).cp) x1++;  /* широкий символ на границе — целиком */
+            while (x0 > 0 && !GC(x0, y).cp) x0--;          /* начало широкого символа, попавшего на левый край */
+            while (x1 < W && x1 > x0 && !GC(x1, y).cp) x1++; /* широкий символ на правом краю — целиком */
             if (x1 > lim) x1 = lim;
             buf_printf(f, "\x1b[%d;%dH", y + 1, x0 + 1);
             g_line_out_from(f, y, x0, x1);

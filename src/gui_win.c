@@ -51,6 +51,9 @@ static const WCHAR *const f_fb_faces[FB_MAX] = { /* запасные шрифт�
 static HFONT f_fb[FB_MAX];                      /* создаются лениво, по первому нужному символу */
 static u8 f_fb_state[FB_MAX];                   /* 0 — ещё не пробовали, 1 — шрифта нет, 2 — создан */
 static struct { u32 cp; u8 style; u8 res; } fb_cache[512];   /* кэш: cp+начертание -> шрифт (0 — основной, 1..FB_MAX — f_fb[res-1], 255 — нет ни в одном) */
+static u8 s_cun_w[0x550];                       /* клинопись U+12000..U+1254F: сколько клеток занимает глиф (0 — ещё не мерили) */
+static HDC s_width_dc;                          /* отдельный DC для измерения глифов вне BMP */
+static int gf_width(u32 cp);
 static HFONT f_small[5];                        /* мелкая сетка картинок: высота клетки / K, K = 2..4 */
 static const WCHAR *face_used = L"Consolas";
 static int cw = 8, chh = 16, asc = 12;          /* клетка и базовая линия, пикселы */
@@ -128,6 +131,8 @@ static void fonts_make(void) {
     for (int i = 0; i < FB_MAX; i++) { if (f_fb[i]) DeleteObject(f_fb[i]); f_fb[i] = NULL; }
     memset(f_fb_state, 0, sizeof f_fb_state);
     memset(fb_cache, 0, sizeof fb_cache);
+    memset(s_cun_w, 0, sizeof s_cun_w);
+    cp_width_hook(gf_width);
     if (f_ital) DeleteObject(f_ital);
     f_ital = NULL;
     f_norm = n;
@@ -459,6 +464,35 @@ static HFONT fb_pick(HDC dc, u32 cp, u8 style) {
     if (res >= 1 && res <= FB_MAX) return f_fb[res - 1];
     return mainf;
 }
+/* Ширина клинописи в клетках по реальному глифу запасного шрифта. В Segoe UI Historic знаки
+ * U+12000..U+1254F пропорциональные и намного шире клетки (до 60-70 px при клетке 8 px);
+ * без этого глиф рисовался в прямоугольнике одной-двух клеток и обрезался до нечитаемой полоски. */
+static int gf_width(u32 cp) {
+    if (cp < 0x12000 || cp > 0x1254F || !f_norm) return 0;
+    u32 i = cp - 0x12000;
+    if (s_cun_w[i]) return s_cun_w[i];
+    int cells = 0;
+    if (!s_width_dc) s_width_dc = CreateCompatibleDC(NULL);
+    HDC dc = s_width_dc;
+    if (dc) {
+        HFONT f = fb_pick(dc, cp, 0);
+        if (f) {
+            HGDIOBJ old = SelectObject(dc, f);
+            WCHAR w[2];
+            u32 v = cp - 0x10000;
+            w[0] = (WCHAR)(0xD800 + (v >> 10));
+            w[1] = (WCHAR)(0xDC00 + (v & 0x3FF));
+            SIZE sz;
+            if (GetTextExtentPoint32W(dc, w, 2, &sz) && sz.cx > 0 && cw > 0)
+                cells = (sz.cx + cw - 1) / cw;     /* вверх: глиф должен поместиться целиком */
+            SelectObject(dc, old);
+        }
+    }
+    if (cells < 2) cells = 2;                    /* блок уже в WIDE: минимум 2 клетки */
+    if (cells > 12) cells = 12;
+    s_cun_w[i] = (u8)cells;
+    return cells;
+}
 static int s_grey_cells, s_grey_x, s_grey_y;    /* диагностика: клетки с bg=0 (тема #313338) в кадре */
 static void draw_text(HDC dc, size_t ci, const RECT *r, const WCHAR *s, int n, const INT *dx) {
     u8 a = G.at[ci];
@@ -541,10 +575,10 @@ static void draw_row(HDC dc, int y) {
     int x = 0;
     while (x < G.cols) {
         u32 c = ch[x];
-        bool wide = x + 1 < G.cols && ch[x + 1] == 0;
-        if (c == 0 || wide || c > 0xFFFF) {
+        int w = 1;
+        if (c != 0) while (x + w < G.cols && ch[x + w] == 0) w++;   /* клетки символа: 1, 2 или больше (клинопись) */
+        if (c == 0 || w > 1 || c > 0xFFFF) {
             /* широкий символ, символ вне BMP или осиротевшая половина — по одному, в своих клетках */
-            int w = wide ? 2 : 1;
             RECT r = { x * cw, y * chh, (x + w) * cw, (y + 1) * chh };
             WCHAR s[2];
             int n = 1;

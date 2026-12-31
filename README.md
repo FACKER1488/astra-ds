@@ -4,7 +4,7 @@
 
 # Astra DS Video
 
-**Форк FACKER1488 · Windows x64 · 1.1.9 (Beta)**
+**Форк FACKER1488 · Windows x64 · 1.1.10 (Beta)**
 
 Клиент Discord на C: демонстрация экрана, просмотр чужих трансляций и камера. Без Electron и браузера.
 
@@ -28,7 +28,7 @@
 
 | Система | Файл |
 |---|---|
-| Windows 10/11, x64 | `astra-ds-video.exe` (Astra DS Video 1.1.9 Beta) |
+| Windows 10/11, x64 | `astra-ds-video.exe` (Astra DS Video 1.1.10 Beta) |
 
 - Один exe без установки. Сборка не подписана сертификатом, поэтому SmartScreen предупредит: «Подробнее», затем «Выполнить в любом случае».
 - Рядом с релизом лежит `SHA256SUMS.txt`; можно собрать и самому, см. ниже.

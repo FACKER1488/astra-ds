@@ -49,6 +49,7 @@ int utf8_dec(const char *s, u32 *cp);           /* длина символа (>=
 int utf8_enc(u32 cp, char *out);
 int cp_width(u32 cp);
 int str_width(const char *s);
+void cp_width_hook(int (*fn)(u32 cp));   /* gui_win.c: фактическая ширина глифа (клеток) для редких знаков вне BMP */
 /* Очистка текста из сети: вырезает управляющие символы (ESC и пр.) и смену направления
  * текста, чинит битый UTF-8. multiline: сохранять '\n'. Результат — новая строка. */
 char *san(const char *s, bool multiline);
@@ -538,7 +539,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.1.9"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.1.10"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
