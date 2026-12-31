@@ -2684,18 +2684,45 @@ static bool tr_hook(const char *url, const char *body, const char *hdr, Resp *ou
     return true;
 }
 static void tr_dummy_cb(Resp *r, void *ctx) { (void)r; (void)ctx; tr_d_n++; }
+static void tr_jstr(Buf *j, const char *s) {
+    for (const char *p = s ? s : ""; *p; p++) {
+        if (*p == '\\' || *p == '"') buf_put(j, "\\", 1);
+        if (*p == '\n') { buf_puts(j, "\\n"); continue; }
+        if (*p == '\r') { buf_puts(j, "\\r"); continue; }
+        buf_put(j, p, 1);
+    }
+}
 static void tr_inject(u64 id, u64 author, const char *content) {
     Buf j = {0};
     buf_printf(&j, "{\"id\":\"%llu\",\"channel_id\":\"%llu\",\"author\":{\"id\":\"%llu\",\"username\":\"u%llu\"},"
                "\"content\":\"", (unsigned long long)id, (unsigned long long)S.open_ch,
                (unsigned long long)author, (unsigned long long)author);
-    for (const char *p = content; *p; p++) {
-        if (*p == '\\' || *p == '"') buf_put(&j, "\\", 1);
-        if (*p == '\n') { buf_puts(&j, "\\n"); continue; }
-        if (*p == '\r') { buf_puts(&j, "\\r"); continue; }
-        buf_put(&j, p, 1);
-    }
+    tr_jstr(&j, content);
     buf_puts(&j, "\",\"timestamp\":\"2026-12-29T10:00:00+00:00\"}");
+    ev("MESSAGE_CREATE", j.p ? j.p : "{}");
+    buf_free(&j);
+}
+/* Сообщение с эмбедом (автор/заголовок/описание/поле/подвал) для проверки перевода карточек. */
+static void tr_inject_emb(u64 id, u64 author, const char *content, const char *author_name, const char *title,
+                          const char *desc, const char *fname, const char *fval, const char *footer) {
+    Buf j = {0};
+    buf_printf(&j, "{\"id\":\"%llu\",\"channel_id\":\"%llu\",\"author\":{\"id\":\"%llu\",\"username\":\"u%llu\"},"
+               "\"content\":\"", (unsigned long long)id, (unsigned long long)S.open_ch,
+               (unsigned long long)author, (unsigned long long)author);
+    tr_jstr(&j, content);
+    buf_puts(&j, "\",\"embeds\":[{\"author\":{\"name\":\"");
+    tr_jstr(&j, author_name);
+    buf_puts(&j, "\"},\"title\":\"");
+    tr_jstr(&j, title);
+    buf_puts(&j, "\",\"description\":\"");
+    tr_jstr(&j, desc);
+    buf_puts(&j, "\",\"fields\":[{\"name\":\"");
+    tr_jstr(&j, fname);
+    buf_puts(&j, "\",\"value\":\"");
+    tr_jstr(&j, fval);
+    buf_puts(&j, "\"}],\"footer\":{\"text\":\"");
+    tr_jstr(&j, footer);
+    buf_puts(&j, "\"}}],\"timestamp\":\"2026-12-29T10:00:00+00:00\"}");
     ev("MESSAGE_CREATE", j.p ? j.p : "{}");
     buf_free(&j);
 }
@@ -2811,6 +2838,106 @@ static void t_trans(void) {
         buf_free(&lc);
         check(lg, "переводчик: длинное сообщение (4 строки CJK, >4000 байт) уходит в запрос целиком, хвост на месте");
     }
+    /* маска ссылок/доменов/разметки Discord: плейсхолдеры в запросе, восстановление после перевода */
+    {
+        const char *src = "Смотри https://example.com/a?b=1 и discord.gg/incorrectly, <@123456789> <:cat:42> <a:dog:7> <t:1700000000:R> [x] [[0]]";
+        Buf mi = {0}, mo = {0};
+        TrMask mk = {0};
+        buf_puts(&mi, src);
+        bool m1 = trans_mask(mi.p, &mo, &mk) && mk.n == 6 && mk.depth == 3;
+        bool m2 = mo.p && !strstr(mo.p, "example.com") && !strstr(mo.p, "incorrectly") && !strstr(mo.p, "123456789") &&
+                  strstr(mo.p, "[[[0]]]") != NULL;
+        trans_unmask(&mo, &mk);
+        bool m3 = mo.p && !strcmp(mo.p, src);
+        trans_mask_free(&mk);
+        buf_free(&mi); buf_free(&mo);
+        /* сервис мог вставить пробелы внутрь плейсхолдера — восстановление это терпит */
+        mi = (Buf){0}; mo = (Buf){0}; mk = (TrMask){0};
+        buf_puts(&mi, "Ссылка https://example.com/path тут");
+        bool t1 = trans_mask(mi.p, &mo, &mk);
+        buf_free(&mi); buf_free(&mo);
+        mo = (Buf){0};
+        buf_puts(&mo, "Ссылка [[ 0 ]] тут");
+        trans_unmask(&mo, &mk);
+        bool t2 = mo.p && !strcmp(mo.p, "Ссылка https://example.com/path тут");
+        buf_free(&mo); trans_mask_free(&mk);
+        if (!(m1 && m2 && m3 && t1 && t2))
+            say("    отладка маски: m=%d%d%d n=%d depth=%d t=%d%d\n", m1, m2, m3, mk.n, mk.depth, t1, t2);
+        check(m1 && m2 && m3 && t1 && t2, "переводчик: маска ссылок/доменов (discord.gg/...) и разметки Discord, восстановление после перевода (в т.ч. с пробелами в плейсхолдере)");
+    }
+    msgs_clear();
+    trans_clear();
+    /* текст эмбедов: уходит в запрос вместе с сообщением, ссылки замаскированы, перевод восстанавливает их */
+    O.demo = true;
+    ui_open_channel(3001);
+    prefs()->trlang = 0; prefs()->trauto = false;
+    tr_inject_emb(750103, 1002, "", "Card Author", "English card title", "English card description https://example.com/keep",
+                  "FieldName", "Field value text", "English footer");
+    tr_h_status = 200;
+    tr_h_resp = "[[[\"Карточка: заголовок и описание [[0]]\",\"English card title and description\",null,null,10]],null,\"en\"]";
+    tr_h_calls = 0;
+    trans_clear();
+    trans_request(750103);
+    http_service();
+    bool em1 = trans_state(750103) == TRANS_OK && tr_h_calls == 1;
+    bool em2 = trans_text(750103) && !strcmp(trans_text(750103), "Карточка: заголовок и описание https://example.com/keep");
+    bool em3 = strstr(tr_h_body, "English%20card%20title") && strstr(tr_h_body, "English%20card%20description") &&
+               strstr(tr_h_body, "FieldName") && strstr(tr_h_body, "Field%20value%20text") &&
+               strstr(tr_h_body, "English%20footer") && strstr(tr_h_body, "Card%20Author") &&
+               !strstr(tr_h_body, "example.com") && strstr(tr_h_body, "%5B%5B0%5D%5D");
+    if (!(em1 && em2 && em3))
+        say("    отладка эмбедов: em=%d%d%d state=%d text=[%s] body=[%s]\n", em1, em2, em3, trans_state(750103),
+            trans_text(750103) ? trans_text(750103) : "(null)", tr_h_body);
+    check(em1 && em2 && em3, "переводчик: текст эмбедов (автор, заголовок, описание, поля, подвал) уходит в запрос, ссылки замаскированы, перевод показывается");
+    /* автоперевод видит эмбеды и без текста сообщения */
+    O.demo = false;
+    msgs_clear();
+    S.open_ch = 3001;
+    tr_inject_emb(750104, 1002, "", "", "English embed only", "", "", "", "");
+    trans_clear();
+    prefs()->trlang = 0; prefs()->trauto = true;
+    tr_h_status = 200; tr_h_resp = good; tr_h_calls = 0;
+    trans_tick();
+    bool ae1 = trans_state(750104) == TRANS_LOADING && tr_h_calls == 0;
+    http_service();
+    bool ae2 = trans_state(750104) == TRANS_OK && tr_h_calls == 1;
+    prefs()->trauto = false;
+    check(ae1 && ae2, "переводчик: автоперевод распознаёт язык текста эмбеда, даже если сообщение без своего текста");
+    /* HTTP 429: ручной перевод — ошибка и уведомление, общая пауза не пускает авто и повторные запросы */
+    prefs()->trauto = false;
+    msgs_clear();
+    trans_clear();
+    ui_open_channel(3001);
+    S.open_ch = 3001;
+    tr_inject(750500, 1002, "Rate limited source");
+    prefs()->trlang = 0;
+    prefs()->trauto = false;
+    tr_h_status = 429; tr_h_resp = NULL; tr_h_calls = 0;
+    trans_clear();
+    ui_notice_clear();
+    trans_request(750500);
+    http_service();
+    bool q1 = trans_state(750500) == TRANS_ERR && tr_h_calls == 1;
+    bool q2 = strstr(ui_notice_text(), "слишком много запросов перевода") != NULL;
+    trans_request(750500);
+    http_service();
+    bool q3 = tr_h_calls == 1 && trans_state(750500) == TRANS_ERR;
+    prefs()->trauto = true;
+    trans_tick();
+    bool q4 = tr_h_calls == 1;
+    i64 rw = trans_next_wake();
+    bool q5 = rw != INT64_MAX;
+    prefs()->trauto = false;
+    if (!(q1 && q2 && q3 && q4 && q5))
+        say("    отладка 429: q=%d%d%d%d%d calls=%d state=%d notice=[%s] wake=%lld\n",
+            q1, q2, q3, q4, q5, tr_h_calls, trans_state(750500), ui_notice_text(), (long long)rw);
+    check(q1 && q2 && q3 && q4 && q5, "переводчик: HTTP 429 — ошибка с понятным уведомлением, общая пауза запросов (ручной повтор и автоперевод ждут)");
+    trans_clear();
+    tr_h_status = 200; tr_h_resp = good; tr_h_calls = 0;
+    trans_request(750500);
+    http_service();
+    bool q6 = trans_state(750500) == TRANS_OK && tr_h_calls == 1;
+    check(q6, "переводчик: после сброса паузы (trans_clear) перевод снова работает");
     msgs_clear();
     trans_clear();
     /* ручной перевод: NONE → LOADING → OK → скрыть; запрос и ответ */

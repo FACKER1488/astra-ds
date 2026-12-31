@@ -392,7 +392,13 @@ static bool glyph_has(HDC dc, HFONT f, u32 cp) {
     if (cp <= 0xFFFF) {
         WCHAR w = (WCHAR)cp;
         WORD gi = 0xFFFF;
-        if (GetGlyphIndicesW(dc, &w, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR) ok = gi != 0xFFFF && gi != 0;
+        if (GetGlyphIndicesW(dc, &w, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR && gi != 0xFFFF && gi != 0) {
+            /* Пустой глиф (нулевой bbox) — не подходит: иначе ник из таких символов остаётся невидимым */
+            GLYPHMETRICS gm;
+            if (GetGlyphOutlineW(dc, w, GGO_METRICS, &gm, 0, NULL, NULL) != GDI_ERROR)
+                ok = gm.gmBlackBoxX > 0 && gm.gmBlackBoxY > 0;
+            else ok = true;
+        }
     } else {
         WCHAR w[2];
         u32 v = cp - 0x10000;
@@ -408,7 +414,17 @@ static bool glyph_has(HDC dc, HFONT f, u32 cp) {
             WORD gl[8], lc[8];
             SCRIPT_VISATTR va[8];
             int ng = 0;
-            if (SUCCEEDED(ScriptShape(dc, &sc, w, 2, 8, &sa, gl, lc, va, &ng)) && !sa.fNoGlyphIndex && ng > 0 && gl[0] != 0) ok = true;
+            if (SUCCEEDED(ScriptShape(dc, &sc, w, 2, 8, &sa, gl, lc, va, &ng)) && !sa.fNoGlyphIndex && ng > 0 && gl[0] != 0) {
+                bool ink = false, met = false;
+                for (int j = 0; j < ng; j++) {
+                    GLYPHMETRICS gm;
+                    if (GetGlyphOutlineW(dc, gl[j], GGO_METRICS | GGO_GLYPH_INDEX, &gm, 0, NULL, NULL) != GDI_ERROR) {
+                        met = true;
+                        if (gm.gmBlackBoxX > 0 && gm.gmBlackBoxY > 0) ink = true;
+                    }
+                }
+                ok = met ? ink : true;
+            }
         }
         if (sc) ScriptFreeCache(&sc);
     }
@@ -463,7 +479,11 @@ static void draw_text(HDC dc, size_t ci, const RECT *r, const WCHAR *s, int n, c
         SelectObject(dc, mainf);
         ExtTextOutW(dc, r->left, r->top, ETO_OPAQUE | ETO_CLIPPED, r, s, (UINT)n, dx);
     } else {
-        /* прогон режется на отрезки с одинаковым выбранным шрифтом; позиции клеток сохраняются */
+        /* прогон режется на отрезки с одинаковым выбранным шрифтом; позиции клеток сохраняются.
+         * Фон — сразу на весь прямоугольник, каждый отрезок рисуется без ETO_OPAQUE и клипом по
+         * всему прогону (не по своим клеткам): иначе широкие глифы запасных шрифтов обрезались
+         * по краям клеток, а ETO_OPAQUE следующего отрезка стирал вылезшую часть предыдущего. */
+        fill(dc, r, bg);
         int i = 0;
         while (i < n) {
             int start = i;
@@ -483,18 +503,10 @@ static void draw_text(HDC dc, size_t ci, const RECT *r, const WCHAR *s, int n, c
                 if (fb_pick(dc, c2, style) != use) break;
                 i += u2;
             }
-            RECT sr = *r;
-            const INT *sdx = dx;
-            if (dx) {
-                int off = 0, w = 0;
-                for (int k = 0; k < start; k++) off += dx[k];
-                for (int k = start; k < i; k++) w += dx[k];
-                sr.left = r->left + off;
-                sr.right = sr.left + w;
-                sdx = dx + start;
-            }
+            int off = 0;
+            if (dx) for (int k = 0; k < start; k++) off += dx[k];
             SelectObject(dc, use);
-            ExtTextOutW(dc, sr.left, sr.top, ETO_OPAQUE | ETO_CLIPPED, &sr, s + start, (UINT)(i - start), sdx);
+            ExtTextOutW(dc, r->left + off, r->top, ETO_CLIPPED, r, s + start, (UINT)(i - start), dx ? dx + start : NULL);
         }
     }
     if (a & A_UL) {

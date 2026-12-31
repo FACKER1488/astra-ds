@@ -25,6 +25,8 @@
 #define TR_FAIL_BASE_MS 15000                    /* первая пауза перед повтором ошибки автоперевода */
 #define TR_FAIL_CAP_MS 600000                    /* максимальная пауза повтора (10 мин) */
 #define TR_AUTO_BACKOFF_CAP_MS 30000             /* общая пауза после серии ошибок (до 30 с) */
+#define TR_RATE_BASE_MS 60000                    /* HTTP 429: общая пауза запросов перевода (с удвоением) */
+#define TR_RATE_CAP_MS 900000                    /* максимум общей паузы при 429 (15 мин) */
 
 /* Названия языков — по-русски (кириллица допустима в подписях, ui_en.h переводит их для EN-интерфейса). */
 static const struct { const char *code, *name; } LANGS[] = {
@@ -76,17 +78,13 @@ static int s_nvis;
 typedef struct { u64 id; i64 retry_at; u8 n; } TrFail;
 static TrFail s_fail[TR_FAIL_MAX];               /* ошибки автоперевода: id и время следующей попытки */
 static int s_nfail;
+static i64 s_rate_until;                         /* HTTP 429: до этого момента новые запросы не шлём */
+static i64 s_rate_pause;                         /* текущая длительность общей паузы (растёт при повторе 429) */
+static bool s_rate_notified;                     /* об уведомлении «слишком много запросов перевода» сказали один раз */
 
 static TrFail *fail_find(u64 id) {
     for (int i = 0; i < s_nfail; i++) if (s_fail[i].id == id) return &s_fail[i];
     return NULL;
-}
-static void fail_forget(u64 id) {
-    TrFail *f = fail_find(id);
-    if (!f) return;
-    int i = (int)(f - s_fail);
-    if (i >= 0 && i < s_nfail - 1) s_fail[i] = s_fail[s_nfail - 1];
-    if (s_nfail > 0) { s_nfail--; memset(&s_fail[s_nfail], 0, sizeof s_fail[s_nfail]); }
 }
 static void fail_note(u64 id) {
     TrFail *f = fail_find(id);
@@ -113,6 +111,21 @@ static i64 fail_next_wake(void) {
     i64 t = INT64_MAX;
     for (int i = 0; i < s_nfail; i++) if (s_fail[i].retry_at < t) t = s_fail[i].retry_at;
     return t;
+}
+static void fail_forget_all(void) {
+    s_nfail = 0;
+    memset(s_fail, 0, sizeof s_fail);
+}
+/* 429 от сервиса: общая пауза для всех запросов (растёт при повторах), уведомление один раз. */
+static void rate_hit(void) {
+    if (s_rate_pause <= 0) s_rate_pause = TR_RATE_BASE_MS;
+    else if (s_rate_pause < TR_RATE_CAP_MS) s_rate_pause *= 2;
+    if (s_rate_pause > TR_RATE_CAP_MS) s_rate_pause = TR_RATE_CAP_MS;
+    s_rate_until = now_ms() + s_rate_pause;
+    if (!s_rate_notified) {
+        s_rate_notified = true;
+        ui_notice("%s", ui_tr("слишком много запросов перевода"));
+    }
 }
 
 static TrEnt *ent_find(u64 id) {
@@ -203,6 +216,233 @@ bool trans_prepare(const char *in, Buf *out) {
     return out->len > 0;
 }
 
+/* Дописать строку эмбеда отдельной строкой запроса в пределах TR_TEXT_MAX (не рвать UTF-8). */
+static void tr_add_line(Buf *out, const char *s) {
+    if (!s || !*s || out->len >= TR_TEXT_MAX) return;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n')) len--;
+    if (!len) return;
+    if (out->len > 0) {
+        if (out->len + 1 >= TR_TEXT_MAX) return;
+        buf_put(out, "\n", 1);
+    }
+    size_t room = TR_TEXT_MAX - out->len;
+    size_t add = len > room ? room : len;
+    if (add < len) while (add > 0 && ((unsigned char)s[add] & 0xC0) == 0x80) add--;
+    if (add) buf_put(out, s, add);
+}
+/* Текст для перевода: содержимое сообщения (без строк-вложений) и видимые тексты эмбедов. */
+bool trans_prepare_msg(const Message *m, Buf *out) {
+    if (!m || !out) return false;
+    if (m->content) trans_prepare(m->content, out);
+    for (int ei = 0; ei < m->nemb; ei++) {
+        const Embed *e = &m->emb[ei];
+        if (!e) continue;
+        tr_add_line(out, embed_str(e, EM_PROVIDER));
+        tr_add_line(out, embed_str(e, EM_AUTHOR));
+        tr_add_line(out, embed_str(e, EM_TITLE));
+        tr_add_line(out, embed_str(e, EM_DESC));
+        for (int fi = 0; fi < e->nf; fi++) {
+            const char *nm = NULL, *val = NULL; bool inl = false;
+            if (!embed_field(e, fi, &nm, &val, &inl)) continue;
+            tr_add_line(out, nm);
+            tr_add_line(out, val);
+        }
+        tr_add_line(out, embed_str(e, EM_FOOTER));
+    }
+    return out->len > 0;
+}
+
+/* ---------- маска ссылок, доменов и разметки Discord ----------
+ * Сервис перевода не должен трогать адреса и токены (<@id>, <#id>, <:emoji:id>): на время запроса
+ * они заменяются плейсхолдерами из скобок и цифр ([[0]], [[1]], ...), а после ответа возвращаются
+ * как были. Глубина скобок — по максимальной серии '[' в исходнике + 1 (не короче двух), чтобы
+ * плейсхолдер не совпал с собственным текстом сообщения. */
+static bool tr_alnum(unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+static bool tr_hostch(unsigned char c) { return tr_alnum(c) || c == '-' || c == '_'; }
+static bool tr_urldelim(unsigned char c) {
+    return c == 0 || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '<' || c == '>' ||
+           c == '"' || c == '\'' || c == '`';
+}
+static bool tr_ci_prefix(const char *s, size_t n, size_t i, const char *pre) {
+    size_t l = strlen(pre);
+    if (i + l > n) return false;
+    for (size_t k = 0; k < l; k++) {
+        unsigned char a = (unsigned char)s[i + k], b = (unsigned char)pre[k];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32);
+        if (a != b) return false;
+    }
+    return true;
+}
+/* Разметка Discord: <@id>, <@!id>, <@&id>, <#id>, <:name:id>, <a:name:id>, <t:...:R>. */
+static bool tr_discord_tok(const char *s, size_t i, size_t n, size_t *end) {
+    if (i + 3 >= n || s[i] != '<') return false;
+    size_t j = i + 1;
+    if (s[j] == '@' || s[j] == '#') {
+        j++;
+        if (j < n && (s[j] == '!' || s[j] == '&')) j++;
+    } else if (s[j] == ':' || (s[j] == 't' && j + 1 < n && s[j + 1] == ':')) {
+        j++;
+    } else if (s[j] == 'a' && j + 1 < n && s[j + 1] == ':') {
+        j += 2;
+    } else return false;
+    size_t lim = i + 1 + 96;
+    if (lim > n) lim = n;
+    size_t k = j;
+    bool digit = false;
+    for (; k < lim; k++) {
+        unsigned char c = (unsigned char)s[k];
+        if (c == '>') break;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '<') return false;
+        if (c >= '0' && c <= '9') digit = true;
+        else if (!tr_alnum(c) && c != '_' && c != ':' && c != '-' && c != '+' && c != '.' && c != '~') return false;
+    }
+    if (k >= lim || s[k] != '>' || !digit) return false;
+    *end = k + 1;
+    return true;
+}
+/* Голый домен (discord.gg/incorrectly, example.com/a?b=1, www.site.ru): хост с точкой и буквенным
+ * TLD (или xn--), необязательные порт и путь/запрос до разделителя. */
+static bool tr_domain_at(const char *s, size_t i, size_t n, size_t *end) {
+    size_t k = i;
+    int labels = 0;
+    size_t last_len = 0;
+    const char *last = NULL;
+    while (k < n) {
+        size_t st = k;
+        while (k < n && (tr_alnum((unsigned char)s[k]) || s[k] == '-')) k++;
+        size_t l = k - st;
+        if (!l || l > 63 || s[st] == '-' || s[k - 1] == '-') return false;
+        labels++;
+        last = s + st;
+        last_len = l;
+        if (k < n && s[k] == '.' && k + 1 < n && tr_alnum((unsigned char)s[k + 1])) { k++; continue; }
+        break;
+    }
+    if (labels < 2 || last_len < 2 || last_len > 24) return false;
+    bool alpha = true;
+    for (size_t z = 0; z < last_len; z++)
+        if (!((last[z] >= 'a' && last[z] <= 'z') || (last[z] >= 'A' && last[z] <= 'Z'))) { alpha = false; break; }
+    if (!alpha) {
+        bool puny = last_len > 4 && (last[0] | 32) == 'x' && (last[1] | 32) == 'n' && last[2] == '-' && last[3] == '-';
+        if (!puny) return false;
+    }
+    size_t e = k;
+    if (e < n && s[e] == ':' && e + 1 < n && s[e + 1] >= '0' && s[e + 1] <= '9') {
+        e++;
+        while (e < n && s[e] >= '0' && s[e] <= '9') e++;
+    }
+    if (e < n && (s[e] == '/' || s[e] == '?' || s[e] == '#'))
+        while (e < n && !tr_urldelim((unsigned char)s[e])) e++;
+    *end = e;
+    return e > i;
+}
+bool trans_mask(const char *in, Buf *out, TrMask *mk) {
+    if (!in || !out || !mk) return false;
+    memset(mk, 0, sizeof *mk);
+    int depth = 2;
+    size_t run = 0;
+    for (const char *p = in; *p; p++) {
+        if (*p == '[') {
+            if (++run + 1 > (size_t)depth) depth = (int)run + 1;
+            if (depth > 8) depth = 8;
+        } else run = 0;
+    }
+    mk->depth = depth;
+    size_t n = strlen(in), i = 0;
+    while (i < n) {
+        size_t e = 0;
+        bool m = false;
+        if (in[i] == '<') m = tr_discord_tok(in, i, n, &e);
+        if (!m && (tr_ci_prefix(in, n, i, "http://") || tr_ci_prefix(in, n, i, "https://"))) {
+            e = i;
+            while (e < n && !tr_urldelim((unsigned char)in[e])) e++;
+            m = e > i;
+        }
+        if (!m) {
+            bool bnd = i == 0 || !(tr_hostch((unsigned char)in[i - 1]) || in[i - 1] == '.');
+            if (bnd && tr_alnum((unsigned char)in[i])) m = tr_domain_at(in, i, n, &e);
+        }
+        if (m && e > i) {
+            if (mk->n >= mk->cap) {
+                int nc = mk->cap ? mk->cap * 2 : 8;
+                char **nt = xrealloc(mk->tok, (size_t)nc * sizeof *nt);
+                mk->tok = nt; mk->cap = nc;
+            }
+            size_t tl = e - i;
+            char *tok = xmalloc(tl + 1);
+            memcpy(tok, in + i, tl); tok[tl] = 0;
+            int idx = mk->n;
+            mk->tok[mk->n++] = tok;
+            for (int k = 0; k < depth; k++) buf_put(out, "[", 1);
+            char num[24];
+            int ln = snprintf(num, sizeof num, "%d", idx);
+            if (ln > 0) buf_put(out, num, (size_t)ln);
+            for (int k = 0; k < depth; k++) buf_put(out, "]", 1);
+            i = e;
+            continue;
+        }
+        buf_put(out, in + i, 1);
+        i++;
+    }
+    return true;
+}
+void trans_mask_free(TrMask *mk) {
+    if (!mk) return;
+    for (int i = 0; i < mk->n; i++) free(mk->tok[i]);
+    free(mk->tok);
+    memset(mk, 0, sizeof *mk);
+}
+/* Плейсхолдер в переводе: скобки и цифры, между ними сервис мог вставить пробелы/переносы. */
+static bool tr_ph_at(const char *s, size_t len, size_t i, const TrMask *mk, size_t *adv, const char **tok) {
+    int depth = mk->depth > 0 ? mk->depth : 2;
+    size_t p = i;
+    int ob = 0;
+    while (p < len && ob < depth) {
+        if (s[p] == '[') { ob++; p++; }
+        else if (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r') p++;
+        else break;
+    }
+    if (ob < depth) return false;
+    while (p < len && s[p] == '[') p++;
+    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) p++;
+    int num = 0, nd = 0;
+    while (p < len && s[p] >= '0' && s[p] <= '9' && nd < 9) { num = num * 10 + (s[p] - '0'); p++; nd++; }
+    if (!nd || num < 0 || num >= mk->n) return false;
+    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) p++;
+    int cb = 0;
+    while (p < len && cb < depth) {
+        if (s[p] == ']') { cb++; p++; }
+        else if (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r') p++;
+        else break;
+    }
+    if (cb < depth) return false;
+    *adv = p - i;
+    *tok = mk->tok[num];
+    return true;
+}
+void trans_unmask(Buf *out, const TrMask *mk) {
+    if (!out || !out->p || !out->len || !mk || !mk->n || mk->depth < 2) return;
+    Buf r = {0};
+    const char *s = out->p;
+    size_t n = out->len;
+    for (size_t i = 0; i < n; ) {
+        if (s[i] == '[') {
+            size_t adv = 0;
+            const char *tok = NULL;
+            if (tr_ph_at(s, n, i, mk, &adv, &tok) && tok && adv > 0) {
+                buf_puts(&r, tok);
+                i += adv;
+                continue;
+            }
+        }
+        buf_put(&r, s + i, 1);
+        i++;
+    }
+    buf_free(out);
+    *out = r;
+}
+
 /* ---------- определение языка по письменности ---------- */
 enum { SC_LAT, SC_CYR, SC_HAN, SC_KANA, SC_HANG, SC_GREEK, SC_ARAB, SC_HEB, SC_THAI, SC_DEVA, SC_N };
 const char *trans_detect(const char *s) {
@@ -280,49 +520,62 @@ bool trans_parse_response(const char *text, size_t len, Buf *out, char *src, siz
 }
 
 /* ---------- запросы ---------- */
-typedef struct { u32 token; int epoch; } TrCtx;
+typedef struct { u32 token; int epoch; TrMask mk; } TrCtx;
+static void tr_ctx_free(TrCtx *c) {
+    if (!c) return;
+    trans_mask_free(&c->mk);
+    free(c);
+}
 
 static void tr_cb(Resp *r, void *ctx) {
     TrCtx *c = ctx;
     if (!c) return;
     int slot = -1;
     for (int i = 0; i < TR_FLIGHTS; i++) if (s_fl[i].used && s_fl[i].token == c->token) { slot = i; break; }
-    if (slot < 0 || c->epoch != s_epoch) { free(c); return; }
+    if (slot < 0 || c->epoch != s_epoch) { tr_ctx_free(c); return; }
     u64 id = s_fl[slot].id;
     s_fl[slot].used = false;
     s_fl[slot].token = 0;
     s_nfl--;
     TrEnt *e = ent_find(id);
-    if (!e || e->state != TRANS_LOADING || e->token != c->token) { free(c); return; }
+    if (!e || e->state != TRANS_LOADING || e->token != c->token) { tr_ctx_free(c); return; }
     Buf txt = {0};
     char src[24] = "";
+    bool limited = r && r->status == 429;
     bool ok = r && r->status == 200 && r->body.p &&
               trans_parse_response(r->body.p, r->body.len, &txt, src, sizeof src) && txt.len > 0;
-    if (ok) {
+    if (ok) trans_unmask(&txt, &c->mk);
+    if (ok && txt.len > 0) {
         ent_clear_text(e);
         e->text = xstrdup(txt.p ? txt.p : "");
         e->src = xstrdup(src);
         e->state = TRANS_OK;
         e->auto_req = false;
-        fail_forget(id);
+        s_rate_pause = 0;
+        s_rate_until = 0;
+        s_rate_notified = false;
+        fail_forget_all();                      /* сервис ожил: снимаем паузы повтора у всех */
         s_auto_fail = 0;
-    } else if (e->auto_req) {
-        /* автоперевод: ошибку строкой в ленте не показываем — убираем запись и позже пробуем снова;
-         * само сообщение на время паузы пропускается, чтобы ошибка не задерживала остальные */
-        ent_remove(e);
-        fail_note(id);
-        if (s_auto_fail < 15) s_auto_fail++;
-        i64 d = 2000LL * s_auto_fail;
-        if (d > TR_AUTO_BACKOFF_CAP_MS) d = TR_AUTO_BACKOFF_CAP_MS;
-        s_auto_next = now_ms() + d;
     } else {
-        ent_clear_text(e);
-        e->state = TRANS_ERR;
-        e->auto_req = false;
+        if (limited) rate_hit();
+        if (e->auto_req) {
+            /* автоперевод: ошибку строкой в ленте не показываем — убираем запись и позже пробуем снова;
+             * само сообщение на время паузы пропускается, чтобы ошибка не задерживала остальные */
+            ent_remove(e);
+            fail_note(id);
+            if (s_auto_fail < 15) s_auto_fail++;
+            i64 d = 2000LL * s_auto_fail;
+            if (d > TR_AUTO_BACKOFF_CAP_MS) d = TR_AUTO_BACKOFF_CAP_MS;
+            s_auto_next = now_ms() + d;
+        } else {
+            ent_clear_text(e);
+            e->state = TRANS_ERR;
+            e->auto_req = false;
+        }
     }
     buf_free(&txt);
     s_gen++;
-    free(c);
+    tr_ctx_free(c);
     ui_dirty();
 }
 
@@ -330,18 +583,34 @@ static bool tr_start(u64 id, bool auto_req) {
     Message *m = msg_find(id, NULL);
     if (!m) return false;
     Buf q = {0};
-    if (!trans_prepare(m->content ? m->content : "", &q) || q.len == 0) {
+    if (!trans_prepare_msg(m, &q) || q.len == 0) {
         buf_free(&q);
         if (!auto_req) ui_notice("%s", ui_tr("нечего переводить"));
         return false;
     }
     int lang = prefs()->trlang;
     if (lang < 0 || lang >= TRANS_LANG_COUNT) lang = 0;
+    if (now_ms() < s_rate_until) {              /* общая пауза после 429: не долбим сервис */
+        buf_free(&q);
+        if (!auto_req) {
+            TrEnt *e0 = ent_find(id);
+            if (!e0) e0 = ent_get(id);
+            if (e0 && e0->state != TRANS_OK) { e0->state = TRANS_ERR; e0->auto_req = false; }
+            s_gen++;
+            ui_notice("%s", ui_tr("слишком много запросов перевода"));
+            ui_dirty();
+        }
+        return false;
+    }
     if (!flight_room()) {
         buf_free(&q);
         if (!auto_req) ui_notice("%s", ui_tr("слишком много запросов перевода"));
         return false;
     }
+    TrMask mk = {0};
+    Buf masked = {0};
+    trans_mask(q.p ? q.p : "", &masked, &mk);
+    buf_free(&q);
     flight_cancel_id(id);
     TrEnt *e = ent_get(id);
     ent_clear_text(e);
@@ -356,18 +625,20 @@ static bool tr_start(u64 id, bool auto_req) {
     if (slot < 0) {
         if (auto_req) ent_remove(e); else e->state = TRANS_ERR;
         s_gen++;
-        buf_free(&q);
+        buf_free(&masked);
+        trans_mask_free(&mk);
         return false;
     }
     Buf body = {0};
     buf_puts(&body, "client=gtx&sl=auto&tl=");
     buf_puts(&body, trans_lang_code(lang));
     buf_puts(&body, "&dt=t&q=");
-    url_encode(q.p ? q.p : "", &body);
-    buf_free(&q);
+    url_encode(masked.p ? masked.p : "", &body);
+    buf_free(&masked);
     TrCtx *c = xmalloc(sizeof *c);
     c->token = e->token;
     c->epoch = s_epoch;
+    c->mk = mk;
     s_fl[slot] = (TrFlight){ .used = true, .auto_req = auto_req, .id = id, .token = e->token, .started = now_ms() };
     s_nfl++;
     bool queued = http_async_ext(TR_URL, body.p ? body.p : "", tr_cb, c);
@@ -380,7 +651,7 @@ static bool tr_start(u64 id, bool auto_req) {
             else { e2->state = TRANS_ERR; e2->auto_req = false; }
             s_gen++;
         }
-        free(c);
+        tr_ctx_free(c);
     }
     return true;
 }
@@ -424,6 +695,9 @@ void trans_clear(void) {
     s_gen++;
     s_auto_next = 0;
     s_auto_fail = 0;
+    s_rate_until = 0;
+    s_rate_pause = 0;
+    s_rate_notified = false;
 }
 
 /* ---------- автоперевод ---------- */
@@ -442,18 +716,18 @@ static int msg_index(u64 id) {
 static bool auto_ok(int i, const char *tcode, i64 now) {
     const Message *m = &S.msgs[i];
     if (!m->id || m->author_id == S.me_id || m->state != MS_SENT) return false;
-    const char *s = m->content;
-    if (!s || !s[0] || ent_find(m->id) || fail_blocked(m->id, now)) return false;
-    if (strchr(s, ATT_MARK)) {
-        Buf q = {0};
-        bool ok = trans_prepare(s, &q) && q.len > 0;
-        const char *det = ok ? trans_detect(q.p) : NULL;
-        bool same = det && !strcmp(det, tcode);
-        buf_free(&q);
-        return det && !same;
-    }
-    const char *det = trans_detect(s);
-    return det && strcmp(det, tcode) != 0;
+    if (ent_find(m->id) || fail_blocked(m->id, now)) return false;
+    Buf q = {0};
+    if (!trans_prepare_msg(m, &q) || q.len == 0) { buf_free(&q); return false; }
+    TrMask mk = {0};
+    Buf mq = {0};
+    trans_mask(q.p ? q.p : "", &mq, &mk);       /* язык — по тексту без ссылок и токенов */
+    const char *det = mq.len ? trans_detect(mq.p) : NULL;
+    bool ok = det && strcmp(det, tcode) != 0;
+    trans_mask_free(&mk);
+    buf_free(&mq);
+    buf_free(&q);
+    return ok;
 }
 static bool auto_candidate(i64 now, int *out_i) {
     if (!prefs()->trauto || O.demo || O.cli || S.nmsgs <= 0) return false;
@@ -491,6 +765,7 @@ void trans_tick(void) {
     if (!prefs()->trauto || O.demo || O.cli || S.nmsgs <= 0) return;
     if (s_nfl > 0) return;                      /* один запрос перевода за раз (и автоперевод ждёт ручной) */
     i64 now = now_ms();
+    if (now < s_rate_until) return;             /* 429: общая пауза всех запросов */
     if (now < s_auto_next) return;
     int idx = -1;
     if (!auto_candidate(now, &idx)) return;
@@ -500,6 +775,7 @@ i64 trans_next_wake(void) {
     if (!prefs()->trauto || O.demo || O.cli || S.nmsgs <= 0) return INT64_MAX;
     if (s_nfl > 0) return INT64_MAX;
     i64 now = now_ms();
+    if (s_rate_until > now) return s_rate_until;
     if (s_auto_next > now) return s_auto_next;
     int idx = -1;
     if (auto_candidate(now, &idx)) return s_auto_next;

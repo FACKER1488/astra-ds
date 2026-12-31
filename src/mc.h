@@ -538,7 +538,7 @@ bool mod_voice_mute(u64 gid, u64 uid, bool mute, bool deaf, char *err, size_t er
 /* ---- Автообновление (update.c; SECURITY.md «Автообновление») ----
  * Проверка — при запуске не чаще раза в сутки (если включено; дата — в хранилище секретов) или по кнопке.
  * Загрузка и замена — только после явного «Обновить» (update_apply). Затем «Перезапустить» (update_restart). */
-#define ASTRA_VERSION "1.1.8"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
+#define ASTRA_VERSION "1.1.9"                    /* версия этой сборки: релиз поднимает её (обновление — только на строго большую) */
 #ifdef ASTRA_VIDEO
 #define ASTRA_VERSION_DISPLAY ASTRA_VERSION " (Beta)"
 #else
@@ -1135,9 +1135,16 @@ void trans_set_view(const u64 *ids, int n);      /* видимые в ленте
 int trans_gen(void);                             /* номер поколения кэша (для lay_hash) */
 void trans_tick(void);                           /* автоперевод (из ui_tick) */
 i64 trans_next_wake(void);                       /* когда разбудить trans_tick */
-bool trans_prepare(const char *in, Buf *out);    /* текст для перевода: без вложений, <= 4000 байт */
+bool trans_prepare(const char *in, Buf *out);    /* текст для перевода: без вложений, <= 16000 байт */
+bool trans_prepare_msg(const Message *m, Buf *out); /* текст сообщения и его эмбедов */
 const char *trans_detect(const char *s);         /* язык по письменности ("ru", "en", ...) или NULL */
 bool trans_parse_response(const char *text, size_t len, Buf *out, char *src, size_t srcn);
+/* Маска ссылок/доменов/разметки Discord на время запроса: плейсхолдеры вида [[0]] (глубина скобок
+ * подбирается по исходнику, чтобы не совпасть с его текстом), восстановление после перевода. */
+typedef struct { char **tok; int n, cap, depth; } TrMask;
+bool trans_mask(const char *in, Buf *out, TrMask *mk);
+void trans_unmask(Buf *out, const TrMask *mk);
+void trans_mask_free(TrMask *mk);
 
 /* ======================= demo.c ======================= */
 void demo_load(void);
