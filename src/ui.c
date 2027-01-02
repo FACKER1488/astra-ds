@@ -6961,6 +6961,15 @@ static struct {
 } s_scr, s_scr_pv;
 static int s_scr_n;                              /* сколько лент нарисовано в кадре (2 — не листаем) */
 static u8 s_scr_keep[SCR_MAX];
+/* Якорь прокрутки: верхняя видимая строка ленты (сообщение + вид строки) в прошлом кадре.
+ * Когда раскладка меняется (перевод добавил строки, пришло новое сообщение), окно держится
+ * за эту строку, а не за число строк от низа: иначе перевод сообщения ВЫШЕ окна сдвигал
+ * ленту вверх на высоту перевода (приходилось листать вниз обратно). */
+static struct {
+    bool ok;
+    u64 oc, mid;
+    int tw, frows, row, kind, off, len, occ, mscroll;
+} s_anc;
 
 static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
     if (is_forum(oc) || (oc && arch_view == oc->id)) { draw_forum(cx, cw, H, oc); return; }
@@ -6981,40 +6990,13 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
      * наведение и кадры анимации раскладку не меняют - 25 мс на кадр уходят. */
     u64 lhash = lay_hash(tw);
     int nml;
+    bool rebuilt = false;
     if (lhash == s_ml_hash) nml = s_ml_n;
     else {
+        rebuilt = true;
         nml = build_mlines(tw);
         s_ml_hash = lhash;
         s_ml_n = nml;
-    }
-    /* Новое сообщение дописано в конец ленты, а пользователь прокрутил вверх: v_start считается
-     * от низа (total вырос - видимое окно поехало вниз, хотя строки не двигались). Компенсируем
-     * ростом msg_scroll, чтобы верхняя строка осталась на месте. Рост индексов сверху (подгрузка
-     * старых) и смена ширины (другой перенос) компенсации не требуют - их отсекают pv_first/tw. */
-    {
-        static int pv_nml, pv_tw, pv_nmsgs, pv_tgen = -1;
-        static u64 pv_first, pv_last;
-        (void)pv_first;
-        int tgen = trans_gen();
-        bool has_last = false;                   /* прежнее последнее сообщение ещё в ленте */
-        for (int i = 0; i < S.nmsgs && !has_last; i++) if (S.msgs[i].id == pv_last) has_last = true;
-        /* дописано снизу (в т.ч. когда сверху уже вытесняли старые): последнее сменилось, старое на месте */
-        bool appended = pv_last && has_last && S.nmsgs > pv_nmsgs && S.msgs[S.nmsgs - 1].id != pv_last;
-        if (appended && tw == pv_tw && U.msg_scroll > 0 && nml > pv_nml) U.msg_scroll += nml - pv_nml;
-        /* перевод добавил/убрал строки в той же ленте: при прокрутке вверх держим верхнюю видимую
-         * строку на месте (иначе окно уезжает вниз и переводы «проскакивают» мимо экрана) */
-        else if (pv_tgen >= 0 && tgen != pv_tgen && U.msg_scroll > 0 && tw == pv_tw &&
-                 S.nmsgs == pv_nmsgs && pv_last && S.nmsgs && S.msgs[S.nmsgs - 1].id == pv_last &&
-                 nml != pv_nml) {
-            U.msg_scroll += nml - pv_nml;
-            if (U.msg_scroll < 0) U.msg_scroll = 0;
-        }
-        pv_tgen = tgen;
-        pv_nml = nml;
-        pv_tw = tw;
-        pv_nmsgs = S.nmsgs;
-        pv_first = S.nmsgs ? S.msgs[0].id : 0;
-        pv_last = S.nmsgs ? S.msgs[S.nmsgs - 1].id : 0;
     }
     bool empty_ok = !U.loading && (!U.hist_state[0] || !strcmp(U.hist_state, "в канале пока нет сообщений"));
     bool welcome = oc && (S.history_end || (!nml && empty_ok));
@@ -7051,6 +7033,60 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
     }
     bool chset = welcome && oc->guild_id;          /* кнопка «Настроить канал» под приветствием канала */
     int pre = !oc ? 0 : welcome ? 3 + nwl + 1 + (chset ? 2 : 0) : 1;   /* приветствие или «загрузить старые» */
+    /* Прокрутка вверх: держим верхнюю видимую строку на месте при перестройке раскладки
+     * (перевод добавил/убрал строки в любом месте ленты, пришло новое сообщение, подгрузились
+     * старые). Якорь — конкретная строка сообщения (id + вид + смещение), а не разница числа
+     * строк: вставка выше окна раньше сдвигала окно вверх на высоту перевода. */
+    {
+        static int pv_nml, pv_tw, pv_nmsgs, pv_tgen = -1;
+        static u64 pv_last, pv_oc;
+        int tgen = trans_gen();
+        bool has_last = false;
+        for (int i = 0; i < S.nmsgs && !has_last; i++) if (S.msgs[i].id == pv_last) has_last = true;
+        bool appended = pv_last && has_last && S.nmsgs > pv_nmsgs && S.msgs[S.nmsgs - 1].id != pv_last;
+        bool did = false;
+        if (rebuilt && s_anc.ok && oc && s_anc.oc == oc->id && s_anc.tw == tw && s_anc.frows == frows &&
+            s_anc.mscroll > 0 && U.msg_scroll > 0) {
+            int found = -1, seen = 0;
+            for (int i = 0; i < nml; i++) {
+                const MLine *l = &U.ml[i];
+                if (l->kind != s_anc.kind || l->off != s_anc.off || l->len != s_anc.len) continue;
+                if (l->mi < 0 || l->mi >= S.nmsgs || S.msgs[l->mi].id != s_anc.mid) continue;
+                if (seen == s_anc.occ) { found = i; break; }
+                seen++;
+            }
+            if (found >= 0) {
+                int total0 = pre + nml;
+                int want_v = pre + found - s_anc.row;   /* желаемый индекс верхней видимой строки */
+                int rb = frows > 1 ? frows - 1 : 1;     /* полоса «выше ещё N строк» занимает строку */
+                int s = total0 - rb - want_v;
+                if (s < 1) {                            /* окно вернулось к низу: полосы нет */
+                    s = total0 - frows - want_v;
+                    if (s < 0) s = 0;
+                }
+                int maxs = total0 - rb;
+                if (maxs < 0) maxs = 0;
+                if (s > maxs) s = maxs;
+                U.msg_scroll = s;
+                did = true;
+            }
+        }
+        if (!did && pv_tgen >= 0) {
+            /* запасной путь, если якоря нет (например, верхняя строка — приветствие канала) */
+            if (appended && tw == pv_tw && pv_oc == (oc ? oc->id : 0) && U.msg_scroll > 0 && nml > pv_nml) U.msg_scroll += nml - pv_nml;
+            else if (tgen != pv_tgen && U.msg_scroll > 0 && tw == pv_tw && pv_oc == (oc ? oc->id : 0) &&
+                     S.nmsgs == pv_nmsgs && pv_last && S.nmsgs && S.msgs[S.nmsgs - 1].id == pv_last && nml != pv_nml) {
+                U.msg_scroll += nml - pv_nml;
+                if (U.msg_scroll < 0) U.msg_scroll = 0;
+            }
+        }
+        pv_tgen = tgen;
+        pv_nml = nml;
+        pv_tw = tw;
+        pv_nmsgs = S.nmsgs;
+        pv_last = S.nmsgs ? S.msgs[S.nmsgs - 1].id : 0;
+        pv_oc = oc ? oc->id : 0;
+    }
     int rows = frows;
     /* полоса «Вы просматриваете старые сообщения» занимает строку ленты: ограничивать прокрутку надо уже по
      * высоте без неё, иначе лента останавливается на строку ниже верха, U.at_top не наступает и старые
@@ -7245,6 +7281,35 @@ static void draw_chat(int cx, int cw, int H, Channel *oc, bool panel) {
             }
         }
         trans_set_view(nv ? vis : NULL, nv);
+    }
+    /* запомнить якорь (верхнюю видимую строку сообщения) для следующего кадра */
+    s_anc.ok = false;
+    if (!panel && cn == 0 && oc && rows > 0) {
+        int av = v_start < pre ? pre : v_start;
+        int ai = av - pre;
+        if (ai >= 0 && ai < nml) {
+            const MLine *l = &U.ml[ai];
+            if (l->mi >= 0 && l->mi < S.nmsgs && S.msgs[l->mi].id) {
+                u64 mid = S.msgs[l->mi].id;
+                int occ = 0;
+                for (int j = 0; j < ai; j++) {
+                    const MLine *q = &U.ml[j];
+                    if (q->kind == l->kind && q->off == l->off && q->len == l->len &&
+                        q->mi >= 0 && q->mi < S.nmsgs && S.msgs[q->mi].id == mid) occ++;
+                }
+                s_anc.ok = true;
+                s_anc.oc = oc->id;
+                s_anc.mid = mid;
+                s_anc.tw = tw;
+                s_anc.frows = frows;
+                s_anc.row = av - v_start;
+                s_anc.kind = l->kind;
+                s_anc.off = l->off;
+                s_anc.len = l->len;
+                s_anc.occ = occ;
+                s_anc.mscroll = U.msg_scroll;
+            }
+        }
     }
     /* геометрия ленты для листания сдвигом пикселей (render() сверит с прошлым кадром) */
     s_scr_n++;

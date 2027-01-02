@@ -3184,6 +3184,48 @@ static void t_trans(void) {
     bool s3 = scr_has(&cur, "Scrolled old English message") && scr_has(&cur, "Привет, мир!");
     if (!(s1 && s2 && s3)) { say("    отладка автоперевода прокрутки: s=%d%d%d sc=%d rec=%d calls=%d\n", s1, s2, s3, trans_state(sc_id), trans_state(sc_rec), tr_h_calls); if (!s3) scr_print(&cur); }
     check(s1 && s2 && s3, "переводчик: прокрутка ленты вверх — автоперевод переводит видимое старое сообщение раньше свежих, окно не уезжает");
+    /* перевод сообщения ВЫШЕ видимого окна не сдвигает ленту вверх: верхняя видимая строка остаётся на месте */
+    msgs_clear();
+    trans_clear();
+    prefs()->trlang = 0; prefs()->trauto = false;
+    u64 anc_base = 790000;
+    for (int i = 0; i < 90; i++) {
+        char tt[80];
+        snprintf(tt, sizeof tt, "Сообщение номер %02d для якоря", i + 1);
+        tr_inject(anc_base + (u64)i + 1, 1002, tt);
+    }
+    tr_h_status = 200; tr_h_resp = good; tr_h_calls = 0;
+    cur_take();
+    for (int i = 0; i < 100; i++) mouse_at(5, 90, 15);   /* к низу ленты */
+    cur_take();
+    for (int i = 0; i < 8; i++) mouse_at(4, 90, 15);     /* и немного вверх */
+    cur_take();
+    int ty0 = -1, tn = -1;
+    for (int y = 0; y < cur.n && ty0 < 0; y++) {
+        const char *p = strstr(cur.ln[y], "Сообщение номер ");
+        if (p) { tn = atoi(p + (int)strlen("Сообщение номер ")); ty0 = y; }
+    }
+    bool anc_pre = ty0 >= 0 && tn > 10;
+    int anc_tn = tn - 8;
+    char anc_mark[80] = "", anc_above[80] = "";
+    if (anc_pre) {
+        snprintf(anc_mark, sizeof anc_mark, "Сообщение номер %02d для якоря", tn);
+        snprintf(anc_above, sizeof anc_above, "Сообщение номер %02d для якоря", anc_tn);
+    }
+    bool anc_off = anc_pre && !scr_has(&cur, anc_above);
+    if (anc_off) {
+        trans_clear();
+        trans_request(anc_base + (u64)(anc_tn - 1));
+        http_service();
+        cur_take();
+    }
+    int ty1 = -1;
+    if (anc_off) for (int y = 0; y < cur.n && ty1 < 0; y++) if (strstr(cur.ln[y], anc_mark)) ty1 = y;
+    bool anc_ok = anc_off && trans_state(anc_base + (u64)(anc_tn - 1)) == TRANS_OK && ty1 == ty0;
+    if (!anc_ok) say("    отладка якоря перевода: pre=%d off=%d tn=%d anc=%d ty=%d->%d st=%d\n",
+                     anc_pre, anc_off, tn, anc_tn, ty0, ty1, anc_pre ? trans_state(anc_base + (u64)(anc_tn - 1)) : -1);
+    check(anc_ok, "переводчик: перевод сообщения выше окна не закидывает ленту вверх (верхняя строка на месте)");
+    prefs()->trauto = true;
     /* ошибка одного сообщения не блокирует остальные: оно пропускается на паузу повтора */
     msgs_clear();
     trans_clear();
